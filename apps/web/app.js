@@ -1,28 +1,52 @@
+import {consumeRoomEvents} from './room-event-client.js';
+import { RoomVoiceSession } from './room-voice-session.js';
+import { roomList, roomChat } from './room-ui.js';
+import { journalView } from './journal-ui.js';
+import { interactionSelection, interactionActivity } from './interaction-ui.js';
 import { CHARACTER_PORTRAITS, portraitById, loadPortraitId, savePortraitId } from './character-appearance.js';
 import { clearEncryptedSession, loadEncryptedSession, saveEncryptedSession } from './encrypted-session.js';
 import { MAX_RECORDING_MS, MIN_HOLD_MS, createPcmWavRecorder, recordingBlobToWav, selectRecordingMimeType, shouldCancelHold } from './media-input.js';
 import { AudioOutPipeline } from './call-client.js';
-import { RealtimeCallClient } from './realtime-call-client.js?v=20261021-polish-v25';
-import { lifeEventCandidateSheet, collectLifeEventCandidateFields, memoryReferenceSheet, lifeEventTimelineCard, lifeEventReviseForm, fromLocalInputValue } from './memory-panel.js?v=20261107-memory-review-v34';
+import { RealtimeCallClient } from './realtime-call-client.js?v=20261112-playback-v45';
+import { lifeEventCandidateSheet, collectLifeEventCandidateFields, memoryReferenceSheet, memoryThreadPanel, memoryTopicPanel, lifeEventTimelineCard, lifeEventReviseForm, fromLocalInputValue } from './memory-panel.js?v=20261112-playback-v45';
 import { companionCardShell, companionCardBody, companionCardFallback, eventCardSheet, planPageCard } from './companion-cards.js';
 
-import { apricotNav, apricotHome, apricotProfile, apricotFrame, apricotHeader, apricotChatMenu, formatVoiceDuration, apricotAvatar, apricotMemoryReview, pendingMemoryCandidates, APRICOT_ACTIONS, replyTextMarkup, apricotBackButton, apricotPersonaEditor, apricotPersonaVersions, apricotSettingsPage, personaFeedbackPrefix } from "./apricot-ui.js?v=20261107-memory-review-v34";
+import { apricotNav, apricotHome, apricotProfile, apricotFrame, apricotHeader, apricotChatMenu, formatVoiceDuration, apricotAvatar, apricotMemoryReview, pendingMemoryCandidates, APRICOT_ACTIONS, replyTextMarkup, apricotBackButton, apricotPersonaEditor, apricotPersonaVersions, apricotSettingsPage, personaFeedbackPrefix } from "./apricot-ui.js?v=20261126-email-login";
 
 const API_BASE = "/api/v1";
 const DEVELOPMENT_BEARER_TOKEN = "dev-alice-token";
 const TRIAL_SESSION_STORAGE_KEY = "qiyu.closed-trial.session.v1";
 const app = document.querySelector("#app");
 
-// Only opaque closed-trial tokens live in browser storage (persisted so the
-// invite code is entered once per device; cleared only on explicit logout).
+// Keep the existing storage key so invited users can bind their account.
 // Product facts and personal interaction data are always reloaded from the API.
 const state = {
   booting: true,
   busy: false,
+  chatSendOperation: null,
+  pendingConversationRefresh: new Map(),
+  conversationNotices: new Map(),
   error: null,
   notices: [],
   age: null,
   character: null,
+  characters: [],
+  characterManagement: null,
+  activityCatalog: null,
+  activityView: null,
+  roomVoiceSession: null,
+  roomVoice: null,
+  roomView: null,
+  roomCapability: null,
+  roomDrafts: new Map(),
+  roomFailedSends: new Map(),
+  journalJobs: new Map(),
+  journalCapability: null,
+  journalView: null,
+  journalDrafts: new Map(),
+  characterCreationDraft: null,
+  characterCreationOrigin: null,
+  characterDrafts: new Map(),
   worldState: null,
   conversation: null,
   messages: [],
@@ -51,6 +75,7 @@ const state = {
   personaFeedbackDraft: {},
   theme: "day",
   chatMenuOpen: false,
+  characterPickerOpen: false,
   portraitDraft: "original",
   portraitReturnRoute: "chat",
   portraitSelections: new Map(),
@@ -58,6 +83,7 @@ const state = {
   selectedCandidate: null,
   confirmEdit: "",
   memoryRefsPanel: null,
+  memoryThreads: null,
   revisingEvent: null,
   eventDraft: null,
   // 六项能力 A2：改期联动撤销提醒后的「为新时间重新开启」待确认状态。
@@ -100,6 +126,7 @@ const state = {
   lastComplaintId: null,
   trialAccess: null,
   trialSession: null,
+  emailLogin: { email: "", challengeId: null, error: "" },
   trialFeedback: [],
   notifications: [],
   lastRejectedCandidate: null,
@@ -151,6 +178,20 @@ async function saveTrialSession(tokens) {
 }
 
 function clearTrialSession() {
+  if(state.roomVoiceSession)endRoomVoice();
+  state.roomView = null;
+  state.roomCapability = null;
+  state.roomDrafts?.clear();
+  state.roomFailedSends?.clear();
+  state.journalDrafts.clear();
+  state.journalJobs?.clear();
+  state.journalCapability = null;
+  state.journalView = null;
+  state.activityView = null;
+  state.activityCatalog = null;
+  state.characterDrafts.clear();
+  state.pendingConversationRefresh.clear();
+  state.conversationNotices.clear();
   state.trialSession = null;
   clearEncryptedSession(TRIAL_SESSION_STORAGE_KEY);
 }
@@ -164,7 +205,7 @@ function bearerToken() {
 
 function authenticatedHeaders(accept) {
   const token = bearerToken();
-  if (!token) throw apiError("试用会话已失效，请重新输入邀请码。", 401);
+  if (!token) throw apiError("登录已过期，请使用邮箱重新登录。", 401);
   const headers = new Headers({ Accept: accept });
   headers.set("Authorization", `Bearer ${token}`);
   if (!isClosedTrial()) headers.set("X-Qiyu-Client-Environment", "local-development-synthetic");
@@ -178,7 +219,7 @@ async function api(path, options = {}) {
   const headers = new Headers(options.headers);
   headers.set("Accept", "application/json");
   if (!options.public) {
-    const auth = authenticatedHeaders("application/json");
+    const auth = options.sessionToken ? new Headers({ Authorization: `Bearer ${options.sessionToken}`, "X-Qiyu-Client-Environment": "local-development-synthetic" }) : authenticatedHeaders("application/json");
     headers.set("Authorization", auth.get("Authorization"));
     if (auth.has("X-Qiyu-Client-Environment")) headers.set("X-Qiyu-Client-Environment", auth.get("X-Qiyu-Client-Environment"));
   }
@@ -189,6 +230,7 @@ async function api(path, options = {}) {
     response = await fetch(`${API_BASE}${path}`, {
       method: options.method ?? "GET",
       headers,
+      signal: options.signal,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
   } catch {
@@ -270,33 +312,59 @@ async function uploadContextImage(file) {
   if (!file || !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size === 0 || file.size > CONTEXT_IMAGE_MAX_BYTES) {
     setToast("请选择不超过 10MB 的 JPEG、PNG 或 WebP 静态图片。"); return;
   }
+  const selected = state.character;
+  const token = bearerToken();
+  let conversation = null;
+  const isCurrent = () => state.character === selected && bearerToken() === token &&
+    (!conversation || state.conversation === conversation);
   setBusy(true);
   try {
     const prepared = await downscaleContextImage(file);
-    await ensureConversation();
+    if (!isCurrent()) return;
+    conversation = await ensureConversation();
+    if (!isCurrent()) return;
     const bytes = new Uint8Array(await prepared.arrayBuffer()); let binary = "";
     for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    if (!isCurrent()) return;
     const payload = await api(`/conversations/${encodeURIComponent(conversationId())}/context-images`, { method: "POST", idempotent: uuid(), body: { mime_type: prepared.type, image_base64: btoa(binary), user_confirms_upload_rights: true } });
+    if (!isCurrent()) return;
     state.contextImageAsset = payload.media_asset;
     if (state.contextImagePreviewUrl) URL.revokeObjectURL(state.contextImagePreviewUrl);
     state.contextImagePreviewUrl = payload.media_asset?.state === "AVAILABLE" ? URL.createObjectURL(prepared) : null;
     // 图片要随消息发送，而语音模式没有发送键；上传成功即回到文字模式。
     state.composerVoice = false;
     setToast(payload.media_asset?.state === "AVAILABLE" ? "图片已私密上传并通过审核，可随消息发送。" : `图片未通过发送门禁：${payload.media_asset?.state ?? "FAILED"}`);
-  } catch (error) { setToast(serverMessage(error)); }
-  finally { setBusy(false); }
+  } catch (error) { if (isCurrent()) setToast(serverMessage(error)); }
+  finally { if (isCurrent()) setBusy(false); }
 }
 
 async function removePendingContextImage() {
-  const assetId = state.contextImageAsset?.asset_id;
+  const asset = state.contextImageAsset;
+  const assetId = asset?.asset_id;
   if (!assetId) return;
+  const selected = state.character;
+  const token = bearerToken();
+  const preview = state.contextImagePreviewUrl;
+  const isCurrent = () => state.character === selected && bearerToken() === token && state.contextImageAsset === asset;
   setBusy(true);
-  try { await api(`/media-assets/${encodeURIComponent(assetId)}`, { method: "DELETE", idempotent: uuid() }); }
-  catch (error) { setToast(serverMessage(error)); }
-  finally {
-    if (state.contextImagePreviewUrl) URL.revokeObjectURL(state.contextImagePreviewUrl);
-    state.contextImagePreviewUrl = null; state.contextImageAsset = null; setBusy(false);
-  }
+  try {
+    await api(`/media-assets/${encodeURIComponent(assetId)}`, { method: "DELETE", idempotent: uuid() });
+    if (bearerToken() !== token) return;
+    // A switch may have saved this attachment in the original role's draft.
+    const draft = state.characterDrafts?.get(selected?.character_id);
+    if (draft?.contextImageAsset?.asset_id === assetId) {
+      const draftPreview = draft.contextImagePreviewUrl;
+      draft.contextImageAsset = null;
+      draft.contextImagePreviewUrl = null;
+      if (draftPreview && draftPreview !== preview) URL.revokeObjectURL(draftPreview);
+    }
+    if (preview) URL.revokeObjectURL(preview);
+    if (!isCurrent()) return;
+    state.contextImagePreviewUrl = null;
+    state.contextImageAsset = null;
+    setBusy(false);
+  } catch (error) { if (isCurrent()) setToast(serverMessage(error)); }
+  finally { if (isCurrent()) setBusy(false); }
 }
 
 async function deleteAttachedContextImage(assetId) {
@@ -324,12 +392,22 @@ function setToast(text) {
   setToast.timer = window.setTimeout(() => { state.toast = null; render(); }, 3200);
 }
 
-function setBusy(busy) { state.busy = busy; app.setAttribute('aria-busy', String(busy)); render(); }
+function setBusy(busy) {
+  state.busy = busy;
+  app.setAttribute('aria-busy', String(busy));
+  render();
+  if (!busy) {
+    showConversationNotice();
+    const id = state.conversation?.conversation_id ?? state.conversation?.id;
+    const pending = state.pendingConversationRefresh.get(id);
+    if (pending) void refreshReturnedConversation(pending.conversation, pending.token);
+  }
+}
 
 function serverMessage(error) {
   if (error.status === 428) return "服务端仍要求完成必要告知；请刷新告知状态后继续。";
   if (error.status === 401) {
-    if (isClosedTrial()) return error.payload?.error?.message || "试用会话已失效，请重新输入邀请码。";
+    if (isClosedTrial()) return error.payload?.error?.message || "登录已过期，请使用邮箱重新登录。";
     return "开发 Token 未被本地 API 接受；请检查 API 的合成账户配置。";
   }
   if (error.status === 403) return "服务端策略拒绝此操作（可能不是 AGE_PASS 或资源不属于当前账户）。";
@@ -382,32 +460,115 @@ async function markNotificationRead(notificationId) {
 }
 
 async function refreshMemoryAndAssets() {
-  if (!characterId()) return;
+  const roleId = characterId();
+  const token = bearerToken();
+  const filter = state.timelineFilter ?? "all";
+  if (!roleId) return;
+  const scope = `character_id=${encodeURIComponent(roleId)}`;
   const [candidates, assets, timeline] = await Promise.all([
-    api("/memory-candidates"),
-    api("/relationship-assets"),
-    api(`/timeline?filter=${state.timelineFilter ?? "all"}`),
+    api(`/memory-candidates?${scope}`),
+    api(`/relationship-assets?${scope}`),
+    api(`/timeline?filter=${encodeURIComponent(filter)}&${scope}`),
   ]);
+  if (characterId() !== roleId || bearerToken() !== token || (state.timelineFilter ?? "all") !== filter) return;
   state.candidates = unwrap(candidates, "candidates", "candidates") ?? [];
   state.assets = unwrap(assets, "assets", "assets") ?? [];
   state.timeline = unwrap(timeline, "entries", "entries") ?? [];
+  if (state.route === "assets") await loadMemoryThreads();
+}
+
+async function loadMemoryThreads(append = false) {
+  const roleId = characterId();
+  const previous = state.memoryThreads;
+  if (!roleId || (append && !previous?.nextCursor)) return;
+  const view = { roleId, threads: append ? previous.threads : [], topics: append ? previous.topics : [],
+    openTopic: append ? previous.openTopic : null, nextCursor: null, detail: null, source: null };
+  state.memoryThreads = view;
+  const token = bearerToken();
+  const cursor = append ? `&cursor=${encodeURIComponent(previous.nextCursor)}` : '';
+  const isCurrent = () => state.memoryThreads === view && characterId() === roleId && bearerToken() === token;
+  const topicLoad = append ? Promise.resolve() : api(`/memory-topics?character_id=${encodeURIComponent(roleId)}`).then((result) => {
+    if (isCurrent() && Array.isArray(result.topics)) view.topics = result.topics;
+  }).catch((error) => {
+    if (isCurrent() && error.status !== 404 && state.route === 'assets') setToast(serverMessage(error));
+  });
+  try {
+    const result = await api(`/memory-threads?character_id=${encodeURIComponent(roleId)}${cursor}`);
+    if (state.memoryThreads !== view || characterId() !== roleId || bearerToken() !== token) return;
+    view.threads = [...new Map([...view.threads, ...result.threads].map((item) => [item.thread_id, item])).values()];
+    view.nextCursor = result.next_cursor;
+  } catch (error) {
+    if (state.memoryThreads !== view || characterId() !== roleId || bearerToken() !== token) return;
+    if (append) view.nextCursor = previous.nextCursor;
+    if (error.status !== 404 && state.route === 'assets') setToast(serverMessage(error));
+  } finally { await topicLoad; }
+}
+
+async function loadMemoryThreadDetail(threadId, append = false) {
+  const view = state.memoryThreads;
+  if (!view || view.roleId !== characterId() || !view.threads.some((item) => item.thread_id === threadId)) return;
+  const previous = view.detail;
+  view.source = null;
+  if (!append && previous?.thread.thread_id === threadId) { view.detail = null; render(); return; }
+  if (append && !previous?.next_cursor) return;
+  const cursor = append ? `&cursor=${encodeURIComponent(previous.next_cursor)}` : '';
+  const token = bearerToken();
+  setBusy(true);
+  try {
+    const result = await api(`/memory-threads/${encodeURIComponent(threadId)}?character_id=${encodeURIComponent(view.roleId)}${cursor}`);
+    if (state.memoryThreads !== view || characterId() !== view.roleId || bearerToken() !== token) return;
+    const entries = [...(append ? previous.entries : []), ...result.entries];
+    view.detail = { ...result, entries: [...new Map(entries.map((item) => [item.asset_id, item])).values()] };
+    view.threads = view.threads.map((item) => item.thread_id === threadId ? result.thread : item);
+  } catch (error) {
+    if (state.memoryThreads !== view || characterId() !== view.roleId || bearerToken() !== token) return;
+    if (error.status === 404) await loadMemoryThreads();
+    setToast(serverMessage(error));
+  } finally { setBusy(false); }
+}
+
+async function openMemoryThreadSource(id, fromTopic = false) {
+  const view = state.memoryThreads;
+  const entries = fromTopic ? view?.topics.find((topic) => topic.topic_key === view.openTopic)?.entries : view?.detail?.entries;
+  if (!view || view.roleId !== characterId() || !id || !entries?.some((entry) => entry.message_id === id)) return;
+  const token = bearerToken();
+  view.source = null;
+  setBusy(true);
+  try {
+    const { message } = await api(`/messages/${encodeURIComponent(id)}`);
+    if (state.memoryThreads === view && characterId() === view.roleId && bearerToken() === token) view.source = { messageId: id, text: message.text, fromTopic };
+  } catch (error) {
+    if (state.memoryThreads === view && characterId() === view.roleId && bearerToken() === token) {
+      if (error.status === 404) await loadMemoryThreads();
+      setToast(serverMessage(error));
+    }
+  } finally { setBusy(false); }
 }
 
 async function refreshWorldState() {
+  const selected = state.character;
+  const token = bearerToken();
   if (!characterId()) return;
   const payload = await api(`/characters/${encodeURIComponent(characterId())}/world-state`);
+  if (state.character !== selected || bearerToken() !== token) return;
   state.worldState = payload?.world_state ?? null;
 }
 
 async function setTimelineFilter(filter) {
+  const selected = state.character;
+  const token = bearerToken();
+  const roleId = characterId();
+  if (!roleId) return;
   state.timelineFilter = filter;
+  const isCurrent = () => state.character === selected && bearerToken() === token && state.timelineFilter === filter;
   setBusy(true);
   try {
-    const timeline = await api(`/timeline?filter=${filter}`);
+    const timeline = await api(`/timeline?filter=${encodeURIComponent(filter)}&character_id=${encodeURIComponent(roleId)}`);
+    if (!isCurrent()) return;
     state.timeline = unwrap(timeline, "entries", "entries") ?? [];
   } catch (error) {
-    setToast(serverMessage(error));
-  } finally { setBusy(false); }
+    if (isCurrent()) setToast(serverMessage(error));
+  } finally { if (isCurrent()) setBusy(false); }
 }
 
 async function reviseTimelineAsset(entry) {
@@ -428,22 +589,104 @@ async function reviseTimelineAsset(entry) {
 }
 
 async function restoreSession() {
+  const token = bearerToken();
+  const previous = state.character;
   const characters = await api("/characters");
+  if (bearerToken() !== token || state.character !== previous) return;
   const list = unwrap(characters, "characters", "characters") ?? [];
+  state.characters = list;
+  state.characterManagement = characters.character_management ?? null;
   state.character = list.find((item) => item.status === "ACTIVE") ?? list[list.length - 1] ?? null;
   if (!characterId()) return;
+  await loadSelectedCharacterSession();
+}
+
+async function loadSelectedCharacterSession() {
+  const token = bearerToken();
+  const selected = state.character;
+  const isCurrent = () => state.character === selected && bearerToken() === token;
   await refreshWorldState();
+  if (!isCurrent()) return;
   await restoreReferenceImage();
+  if (!isCurrent()) return;
   const conversations = await api("/conversations");
+  if (!isCurrent()) return;
   const conversationList = unwrap(conversations, "conversations", "conversations") ?? [];
-  state.conversation = conversationList.filter((item) => item.status === "OPEN" && item.character_id === characterId()).pop() ?? null;
+  const conversation = conversationList.filter((item) => item.status === "OPEN" && item.character_id === characterId()).pop() ?? null;
+  state.conversation = conversation;
+  state.messages = [];
   if (conversationId()) {
     const history = await api(`/conversations/${encodeURIComponent(conversationId())}/messages?limit=50`);
+    if (!isCurrent() || state.conversation !== conversation) return;
     state.messages = unwrap(history, "messages", "messages") ?? [];
-    hydrateContextImages().catch(() => {});
-    await refreshMemoryAndAssets();
+    if (state.trialAccess?.public_profile !== 'email-text') hydrateContextImages().catch(() => {});
   }
+  await refreshMemoryAndAssets();
+  if (!isCurrent()) return;
   await refreshTrialFeedback();
+}
+
+async function switchCharacter(id) {
+  if(state.roomVoiceSession)await endRoomVoice();
+  const next = state.characters.find(item => item.character_id === id && item.status === "ACTIVE");
+  if (!next || next === state.character) return;
+  if (callClient || state.asrRecording) {
+    setToast("请先结束通话或录音，再切换角色。");
+    return;
+  }
+  const token = bearerToken();
+  const input = app.querySelector('[name="message"]');
+  if (characterId()) state.characterDrafts.set(characterId(), {
+    text: input?.value ?? state.pendingTranscript,
+    contextImageAsset: state.contextImageAsset,
+    contextImagePreviewUrl: state.contextImagePreviewUrl,
+    asrFile: state.asrFile,
+  });
+  for (const audio of app.querySelectorAll('.voice-audio')) audio.pause();
+  if (state.messageAudioStream) {
+    state.messageAudioStream.controller.abort();
+    state.messageAudioStream.player.stopAll();
+    state.messageAudioStream = null;
+  }
+  state.chatSendOperation = null;
+  state.character = next;
+  state.conversation = null;
+  state.messages = [];
+  state.candidates = [];
+  state.assets = [];
+  state.timeline = [];
+  state.worldState = null;
+  state.referenceImageAsset = null;
+  state.referenceRightsReview = null;
+  state.referenceImageFile = null;
+  state.imageJob = null;
+  state.generatedImage = null;
+  state.lastTtsJob = null;
+  state.synthesizingMessageId = null;
+  state.asrJob = null;
+  state.asrEdit = "";
+  state.selectedCandidate = null;
+  state.memoryRefsPanel = null;
+  state.memoryThreads = null;
+  state.revisingEvent = null;
+  state.cardSheet = null;
+  state.chatMenuOpen = false;
+  state.profileDraft = null;
+  state.personaRestore = null;
+  state.preferences = null;
+  const draft = state.characterDrafts.get(id);
+  state.pendingTranscript = draft?.text ?? "";
+  state.contextImageAsset = draft?.contextImageAsset ?? null;
+  state.contextImagePreviewUrl = draft?.contextImagePreviewUrl ?? null;
+  state.asrFile = draft?.asrFile ?? null;
+  state.route = "chat";
+  // Avoid the retained composer DOM carrying the prior character's text forward.
+  if (input) input.value = state.pendingTranscript;
+  state.busy = true;
+  render();
+  try { await loadSelectedCharacterSession(); }
+  catch (error) { if (state.character === next && bearerToken() === token) setToast(serverMessage(error)); }
+  finally { if (state.character === next && bearerToken() === token) setBusy(false); }
 }
 
 async function refreshTrialFeedback() {
@@ -452,7 +695,11 @@ async function refreshTrialFeedback() {
 }
 
 async function restoreReferenceImage() {
+  const selectedCharacter = state.character;
+  const token = bearerToken();
+  if (!characterId()) return;
   const payload = await api(`/characters/${encodeURIComponent(characterId())}/reference-images`);
+  if (state.character !== selectedCharacter || bearerToken() !== token) return;
   const references = unwrap(payload, "media_assets", "media_assets") ?? [];
   const approved = references.find((asset) => asset.state === "AVAILABLE"
     && asset.confirmation_state === "USER_CONFIRMED"
@@ -469,16 +716,22 @@ async function bootstrap() {
   try {
     state.trialAccess = await api("/trial-access", { public: true });
     // 1:1 通话灰度开关随能力发现接口透出；关闭时聊天页不出现拨打入口。
+    if (state.trialAccess?.public_profile === 'email-text') document.querySelector('.dev-banner')?.remove();
     state.voiceCallEnabled = state.trialAccess?.voice_call_enabled === true;
     if (isClosedTrial()) {
-      if (!state.trialSession?.refresh_token) {
+      if (!state.trialSession?.refresh_token || (emailLoginEnabled() && legacyLoginToken())) {
         state.route = "trial-login";
         return;
       }
       try {
-        const refreshed = await api("/auth/trial-sessions/refresh", { method: "POST", public: true, body: { refresh_token: state.trialSession.refresh_token } });
+        const refreshed = await api(emailLoginEnabled() ? "/auth/email-sessions/refresh" : "/auth/trial-sessions/refresh", { method: "POST", public: true, body: { refresh_token: state.trialSession.refresh_token } });
         await saveTrialSession(refreshed.tokens);
-      } catch {
+        if (emailLoginEnabled()) {
+          state.trialAccess = await api("/trial-access");
+          state.voiceCallEnabled = state.trialAccess.voice_call_enabled === true;
+        }
+      } catch (error) {
+        if (error.status !== 401) throw error;
         clearTrialSession();
         state.route = "trial-login";
         return;
@@ -500,6 +753,8 @@ async function bootstrap() {
   }
 }
 
+function emailLoginEnabled() { return state.trialAccess?.authentication === "email-otp"; }
+
 async function submitTrialLogin(form) {
   const inviteCode = form.elements.invite_code.value.trim();
   if (!inviteCode) return;
@@ -513,8 +768,44 @@ async function submitTrialLogin(form) {
   finally { setBusy(false); }
 }
 
+function legacyLoginToken() {
+  const token = state.trialSession?.refresh_token;
+  return token?.startsWith("trial_rt_") ? token : null;
+}
+
+async function submitEmailLogin(form, resend = false) {
+  if (state.busy) return;
+  const login = state.emailLogin;
+  login.email = form.elements.email.value.trim();
+  const code = form.elements.code?.value.trim();
+  const email = login.email;
+  login.error = "";
+  setBusy(true);
+  try {
+    if (!login.challengeId || resend) {
+      const result = await api("/auth/email-challenges", { method: "POST", public: true, body: { email } });
+      if (!result.challenge_id) throw new Error("服务未返回验证码请求，请重试。");
+      login.challengeId = result.challenge_id;
+    } else {
+      const body = { email, challenge_id: login.challengeId, code };
+      const legacy = legacyLoginToken();
+      if (legacy) body.legacy_refresh_token = legacy;
+      const result = await api("/auth/email-sessions", { method: "POST", public: true, body });
+      await saveTrialSession(result.tokens);
+      state.emailLogin = { email: "", challengeId: null, error: "" };
+      await bootstrap();
+    }
+  } catch (error) {
+    login.error = error.payload?.error?.code === "LEGACY_SESSION_INVALID"
+      ? "原账号登录已过期，请使用仍登录的原设备绑定邮箱，或联系运营者找回原账号。"
+      : error.message || "登录失败，请重试。";
+  } finally { setBusy(false); }
+}
+
 function logoutTrial() {
+  if(state.roomVoiceSession)endRoomVoice();
   clearTrialSession();
+  state.memoryThreads = null;
   window.clearInterval(state.heartbeatTimer);
   state.heartbeatTimer = null;
   state.notices = [];
@@ -549,13 +840,17 @@ async function submitNotices() {
 
 async function submitAge(form) {
   const birthDate = form.elements.birth_date.value;
-  const adultConfirmed = form.elements.adult_confirmed.checked;
-  if (!birthDate || !adultConfirmed) return;
+  if (!birthDate || state.busy) return;
+  const declaration = { date_of_birth: birthDate };
+  if (!emailLoginEnabled()) {
+    if (!form.elements.adult_confirmed.checked) return;
+    declaration.confirmed_18_plus = true;
+  }
   setBusy(true);
   try {
     await api("/age/declarations", {
       method: "POST", idempotent: uuid(),
-      body: { date_of_birth: birthDate, confirmed_18_plus: adultConfirmed },
+      body: declaration,
     });
     await refreshAge();
     state.route = isAgePass() ? "character" : "age";
@@ -653,27 +948,35 @@ function personaFromForm(form) {
   };
 }
 
+async function finishCharacterCreation(payload, token, owner) {
+  if (bearerToken() !== token || state.character !== owner) return;
+  const created = unwrap(payload, "character", null) ?? payload;
+  await refreshCharacterManagement();
+  if (bearerToken() !== token || state.character !== owner) return;
+  if (!state.characters.some(item => item.character_id === created.character_id)) state.characters.push(created);
+  if (created.character_id && state.portraitDraft !== "original") {
+    state.portraitSelections.set(created.character_id, state.portraitDraft);
+    try { if (!savePortraitId(created.character_id, state.portraitDraft, window.localStorage)) setToast("形象已切换；浏览器未能保存，下次打开需重新选择。"); } catch { setToast("形象已切换；浏览器未能保存，下次打开需重新选择。"); }
+  }
+  state.characterCreationDraft = null;
+  state.characterCreationOrigin = null;
+  await switchCharacter(created.character_id);
+}
+
 async function createCharacter(form) {
   const name = form.elements.character_name.value.trim();
   if (!name || !form.elements.rights_confirmed.checked) return;
+  const token = bearerToken(), owner = state.character;
   setBusy(true);
   try {
     const payload = await api("/characters", {
       method: "POST", idempotent: uuid(),
       body: { name, persona: personaFromForm(form) },
     });
-    state.character = unwrap(payload, "character", null) ?? payload;
-    state.conversation = null;
-    state.messages = [];
-    if (characterId() && state.portraitDraft !== "original") {
-      state.portraitSelections.set(characterId(), state.portraitDraft);
-      try { if (!savePortraitId(characterId(), state.portraitDraft, window.localStorage)) setToast("形象已切换；浏览器未能保存，下次打开需重新选择。"); } catch { setToast("形象已切换；浏览器未能保存，下次打开需重新选择。"); }
-    }
-    state.route = "chat";
-    await refreshMemoryAndAssets();
+    await finishCharacterCreation(payload, token, owner);
   } catch (error) {
-    setToast(serverMessage(error));
-  } finally { setBusy(false); }
+    if (bearerToken() === token) setToast(serverMessage(error));
+  } finally { if (bearerToken() === token) setBusy(false); }
 }
 
 async function submitOcImport(form) {
@@ -727,40 +1030,47 @@ async function createCharacterFromApprovedOcImport() {
   if (state.ocRightsReview?.state !== "APPROVED" || !state.ocImport?.import_id) return;
   const name = window.prompt("为通过审核的 OC 设置角色名称（最多 80 字）：");
   if (!name?.trim()) return;
+  const token = bearerToken(), owner = state.character;
   setBusy(true);
   try {
     const payload = await api("/characters", {
       method: "POST", idempotent: uuid(), body: { name: name.trim(), import_id: state.ocImport.import_id },
     });
-    state.character = unwrap(payload, "character", null) ?? payload;
-    state.conversation = null;
-    state.messages = [];
-    state.route = "chat";
-    await refreshMemoryAndAssets();
-    setToast("已使用服务端审核通过的 OC 候选创建角色；人格字段仍可在档案页修改。 ");
-  } catch (error) { setToast(serverMessage(error)); }
-  finally { setBusy(false); }
+    await finishCharacterCreation(payload, token, owner);
+    if (bearerToken() === token) setToast("已使用服务端审核通过的 OC 候选创建角色；人格字段仍可在档案页修改。");
+  } catch (error) { if (bearerToken() === token) setToast(serverMessage(error)); }
+  finally { if (bearerToken() === token) setBusy(false); }
 }
 
 async function openCharacterProfile() {
   if (!characterId()) return;
+  let owner = state.character;
+  const token = bearerToken();
+  const roleId = characterId();
+  const isCurrent = () => state.character === owner && bearerToken() === token;
   setBusy(true);
   try {
-    const payload = await api(`/characters/${encodeURIComponent(characterId())}`);
-    state.character = unwrap(payload, "character", null) ?? payload;
+    const payload = await api(`/characters/${encodeURIComponent(roleId)}`);
+    if (!isCurrent()) return;
+    owner = unwrap(payload, "character", null) ?? payload;
+    state.character = owner;
     try {
-      const preferences = await api(`/characters/${encodeURIComponent(characterId())}/preferences`);
+      const preferences = await api(`/characters/${encodeURIComponent(roleId)}/preferences`);
+      if (!isCurrent()) return;
       state.preferences = preferences.preferences ?? null;
-    } catch { state.preferences = null; }
+    } catch { if (!isCurrent()) return; state.preferences = null; }
     state.profileStep = 0;
     state.profileDraft = null;
     state.route = "character-profile";
   } catch (error) {
-    setToast(serverMessage(error));
-  } finally { setBusy(false); }
+    if (isCurrent()) setToast(serverMessage(error));
+  } finally { if (isCurrent()) setBusy(false); }
 }
 
 async function savePreferences(form) {
+  const selected = state.character;
+  const token = bearerToken();
+  const isCurrent = () => state.character === selected && bearerToken() === token;
   setBusy(true);
   try {
     const payload = await api(`/characters/${encodeURIComponent(characterId())}/preferences`, {
@@ -775,10 +1085,11 @@ async function savePreferences(form) {
         style: { reply_length: form.elements.pref_reply_length.value || null, emoji_enabled: form.elements.pref_emoji.checked },
       } },
     });
+    if (!isCurrent()) return;
     state.preferences = payload.preferences ?? null;
     setToast("偏好已保存，从下一轮对话开始生效。");
-  } catch (error) { setToast(serverMessage(error)); }
-  finally { setBusy(false); }
+  } catch (error) { if (isCurrent()) setToast(serverMessage(error)); }
+  finally { if (isCurrent()) setBusy(false); }
 }
 
 // 高光沉淀（方向二）：点赞最新回复 → 服务端提炼行为模式候选 → 回忆页确认。
@@ -801,30 +1112,39 @@ async function saveCharacterProfile(form) {
     app.querySelector('[name="character_name"]')?.focus();
     return;
   }
+  let selected = state.character;
+  const roleId = characterId();
+  const token = bearerToken();
+  const isCurrent = () => state.character === selected && bearerToken() === token;
   setBusy(true);
   try {
     const nextName = form.elements.character_name.value.trim();
     if (nextName !== state.character.name) {
-      const renamed = await api(`/characters/${encodeURIComponent(characterId())}`, {
+      const renamed = await api(`/characters/${encodeURIComponent(roleId)}`, {
         method: "PATCH", idempotent: uuid(), body: { expected_version: state.character.version, name: nextName, note: "角色档案页改名" },
       });
-      state.character = unwrap(renamed, "character", null) ?? renamed;
+      if (!isCurrent()) return;
+      selected = unwrap(renamed, "character", null) ?? renamed;
+      state.character = selected;
     }
     const persona = personaFromForm(form);
     const changed = Object.entries(persona).some(([key, value]) => JSON.stringify(value) !== JSON.stringify(state.character.persona?.[key] ?? (Array.isArray(value) ? [] : key === 'gender' ? 'unspecified' : '')));
     if (changed) {
-      const saved = await api(`/characters/${encodeURIComponent(characterId())}/persona-versions`, {
+      const saved = await api(`/characters/${encodeURIComponent(roleId)}/persona-versions`, {
         method: "POST", idempotent: uuid(), body: { expected_version: state.character.version, persona, note: "角色档案页修改人格" },
       });
-      state.character = unwrap(saved, "character", null) ?? state.character;
+      if (!isCurrent()) return;
+      selected = unwrap(saved, "character", null) ?? selected;
+      state.character = selected;
     }
     // 保持在分步编辑器，避免丢失另一份尚未保存的偏好草稿；人格仍立即生效。
     state.route = "character-profile";
     await refreshWorldState();
+    if (!isCurrent()) return;
     setToast(`档案已保存，当前人格 v${state.character.active_persona_version ?? state.character.version}；对话和语音按当前设定生效。`);
   } catch (error) {
-    setToast(serverMessage(error));
-  } finally { setBusy(false); }
+    if (isCurrent()) setToast(serverMessage(error));
+  } finally { if (isCurrent()) setBusy(false); }
 }
 
 function captureProfileDraft() {
@@ -836,16 +1156,23 @@ function captureProfileDraft() {
 
 async function openPersonaVersions() {
   if (!characterId()) return;
+  let owner = state.character;
+  const token = bearerToken();
+  const roleId = characterId();
+  const isCurrent = () => state.character === owner && bearerToken() === token;
   setBusy(true);
   try {
-    const payload = await api(`/characters/${encodeURIComponent(characterId())}`);
-    state.character = payload.character;
+    const payload = await api(`/characters/${encodeURIComponent(roleId)}`);
+    if (!isCurrent()) return;
+    owner = payload.character;
+    state.character = owner;
     await refreshTrialFeedback();
+    if (!isCurrent()) return;
     state.personaRestore = null;
     state.personaFeedbackDraft = {};
     state.route = 'persona-versions';
-  } catch (error) { setToast(serverMessage(error)); }
-  finally { setBusy(false); }
+  } catch (error) { if (isCurrent()) setToast(serverMessage(error)); }
+  finally { if (isCurrent()) setBusy(false); }
 }
 
 async function restorePersonaVersion(form) {
@@ -854,17 +1181,24 @@ async function restorePersonaVersion(form) {
   const reason = form.elements.restore_reason.value.trim();
   if (!reason || reason.length > 120) return;
   selected.reason = reason;
+  let owner = state.character;
+  const token = bearerToken();
+  const roleId = characterId();
+  const isCurrent = () => state.character === owner && bearerToken() === token;
   setBusy(true);
   try {
-    const payload = await api(`/characters/${encodeURIComponent(characterId())}/persona-versions/${selected.version}/restore`, {
+    const payload = await api(`/characters/${encodeURIComponent(roleId)}/persona-versions/${selected.version}/restore`, {
       method: 'POST', idempotent: uuid(), body: { expected_version: selected.expectedVersion, confirm: true, reason }
     });
-    state.character = payload.character;
+    if (!isCurrent()) return;
+    owner = payload.character;
+    state.character = owner;
     state.personaRestore = null;
     await refreshWorldState();
+    if (!isCurrent()) return;
     setToast(`已恢复 v${selected.version} 的设定，当前生效版本为 v${state.character.active_persona_version}。`);
-  } catch (error) { setToast(serverMessage(error)); }
-  finally { setBusy(false); }
+  } catch (error) { if (isCurrent()) setToast(serverMessage(error)); }
+  finally { if (isCurrent()) setBusy(false); }
 }
 
 async function submitPersonaVersionFeedback(form) {
@@ -885,12 +1219,16 @@ async function submitPersonaVersionFeedback(form) {
 
 async function ensureConversation() {
   const selectedCharacterId = characterId();
-  if (conversationId() && state.conversation.character_id === selectedCharacterId) return state.conversation;
+  const selectedCharacter = state.character;
+  const selectedToken = bearerToken();
+  const expiresAt = Date.parse(state.conversation?.retention_expires_at ?? '');
+  const expired = Number.isFinite(expiresAt) && expiresAt <= Date.now();
+  if (conversationId() && state.conversation.character_id === selectedCharacterId && !expired) return state.conversation;
   state.conversation = null;
   state.messages = [];
   const payload = await api("/conversations", { method: "POST", idempotent: uuid(), body: { character_id: selectedCharacterId } });
   const conversation = unwrap(payload, "conversation", null) ?? payload;
-  if (characterId() !== selectedCharacterId || conversation.character_id !== selectedCharacterId) throw new Error("角色会话不匹配，请重试。");
+  if (state.character !== selectedCharacter || bearerToken() !== selectedToken || state.conversation !== null || characterId() !== selectedCharacterId || conversation.character_id !== selectedCharacterId) throw new Error("角色会话不匹配，请重试。");
   state.conversation = conversation;
   return state.conversation;
 }
@@ -899,7 +1237,7 @@ async function consumeSseStream(url, onChunk) {
   // `stream_url` is an API-relative path already returned by the server.
   // Keep accepting ordinary caller-relative API paths for local helper reuse,
   // but never turn `/api/v1/...` into `/api/v1/api/v1/...`.
-  const streamPath = String(url || "").startsWith(`${API_BASE}/`) ? url : `${API_BASE}${url}`;
+  const streamPath = API_BASE + String(url).replace(/^\/api\/v1\//, "/");
   const response = await fetch(streamPath, {
     headers: authenticatedHeaders("text/event-stream")
   });
@@ -931,14 +1269,51 @@ async function sendMessage(form) {
   // Unlock once in the send gesture, before asynchronous reply generation.
   // Prewarming itself never starts playback or requests autoplay permission.
   primeMessageAudioContext();
+  const requestCharacterId = characterId();
+  const requestToken = bearerToken();
+  let requestConversation = null;
+  let requestMessages = null;
+  const isCurrent = () => characterId() === requestCharacterId && bearerToken() === requestToken &&
+    (!requestConversation || (state.conversation === requestConversation && state.messages === requestMessages));
+  const operation = { character: state.character };
+  state.chatSendOperation = operation;
   setBusy(true);
   try {
-    await ensureConversation();
+    requestConversation = await ensureConversation();
+    requestMessages = state.messages;
+    if (!isCurrent()) return;
     // stream:true：服务端配置了流式生成器时返回 202+一次性令牌，SSE 为真流式
     // （逐句审核后下发）；未配置时服务端回退 201 同步合同，走同一渲染路径。
-    const payload = await api(`/conversations/${encodeURIComponent(conversationId())}/messages`, {
-      method: "POST", idempotent: uuid(), body: { content: { text: content }, attachments: imageAsset ? [{ asset_id: imageAsset.asset_id, purpose: "CONTEXT_IMAGE" }] : [], stream: true },
+    let grantId, noticeVersion;
+    if (state.trialAccess?.chat_training_notice) {
+      const usePrivate = state.trialAccess.private_chat_notice && form.elements.replyModel?.value !== 'deepseek';
+      noticeVersion = usePrivate ? state.trialAccess.private_chat_notice : state.trialAccess.chat_training_notice;
+      if (!window.confirm(usePrivate ? '阿里云百炼通义将接收本条文字及生成回复所需的角色设定、历史和记忆。百炼声明不会使用客户数据训练模型。腾讯云将审核内容，可能使用审核偏差样本改进服务。取消可放弃发送，可在“我的账号”撤回待发送授权。确认本次发送？' : '腾讯云将审核本句和回复，并可能使用审核偏差样本改进服务。DeepSeek 将根据本句生成回复，并可能将去标识化的输入和输出用于训练。发送范围为本句普通话题，不附加角色、历史或记忆。取消可放弃发送。在“我的账号”可撤回尚未发出的请求。确认本次发送？')) return;
+      const grant = await api('/chat-provider-grants', {method:'POST', body:{conversation_id:conversationId(), text:content, notice_version:noticeVersion}});
+      grantId = grant.grant_id;
+    }
+    const payload = await api(`/conversations/${encodeURIComponent(requestConversation.conversation_id ?? requestConversation.id)}/messages`, {
+      method: "POST", idempotent: uuid(), body: { grant_id: grantId, notice_version: noticeVersion, content: { text: content }, attachments: imageAsset ? [{ asset_id: imageAsset.asset_id, purpose: "CONTEXT_IMAGE" }] : [], stream: true },
     });
+    if (bearerToken() === requestToken && payload?.user_message) {
+      const draft = state.characterDrafts?.get(requestCharacterId);
+      if (draft && draft.text?.trim() === content && (draft.contextImageAsset?.asset_id ?? null) === (imageAsset?.asset_id ?? null)) {
+        draft.text = "";
+        if (draft.contextImagePreviewUrl && imageAsset) state.imageUrls.set(imageAsset.asset_id, draft.contextImagePreviewUrl);
+        draft.contextImageAsset = null;
+        draft.contextImagePreviewUrl = null;
+      }
+    }
+    if (!isCurrent()) {
+      // Live acceptance persists the user message but generation starts only
+      // when its one-use stream is consumed. Switching views is not cancellation.
+      if (bearerToken() === requestToken && payload?.status === "ACCEPTED" && payload?.stream?.mode === "live") {
+        let completed = false;
+        await consumeSseStream(payload.stream.stream_url, event => { if (event === "message.completed") completed = true; });
+        if (!completed) rememberConversationFailure(requestConversation, requestToken);
+      }
+      return;
+    }
     input.value = "";
     state.pendingTranscript = "";
     autosizeMessageInput(input);
@@ -958,11 +1333,9 @@ async function sendMessage(form) {
       let failure = null;
       try {
         await consumeSseStream(payload.stream.stream_url, (event, data) => {
-          if (event === "message.chunk" && typeof data.text === "string") {
-            streaming.text += data.text;
-            render();
-          }
-          if (event === "message.accepted" && data.assistant_message_id) streaming.message_id = data.assistant_message_id;
+          // Live fragments can still be replaced by persona repair or output review.
+          // Keep the pending bubble until the persisted final reply is available.
+          // Do not expose its provisional ID as a playable message either.
           if (event === "message.replaced") { terminalEvent = "replaced"; }
           if (event === "message.failed") { terminalEvent = "failed"; failure = data; }
           if (event === "message.completed") completedId = data.message_id;
@@ -970,9 +1343,14 @@ async function sendMessage(form) {
       } catch {
         terminalEvent = terminalEvent ?? "failed";
       }
+      if (!isCurrent()) {
+        if (!completedId) rememberConversationFailure(requestConversation, requestToken);
+        return;
+      }
       if (completedId) {
         // 拉取持久化终稿（含 replaced 安全文案），确保展示与库内一致。
         const finalPayload = await api(`/messages/${encodeURIComponent(completedId)}`);
+        if (!isCurrent()) return;
         const finalMessage = unwrap(finalPayload, "message", null) ?? finalPayload;
         const index = state.messages.indexOf(streaming);
         if (index >= 0) state.messages[index] = finalMessage;
@@ -995,6 +1373,7 @@ async function sendMessage(form) {
       if (payload?.stream?.stream_url) {
         try {
           await consumeSseStream(payload.stream.stream_url, (event, data) => {
+            if (!isCurrent()) return;
             if (event === "message.chunk" && typeof data.text === "string") {
               streaming.text += data.text;
               render();
@@ -1004,17 +1383,21 @@ async function sendMessage(form) {
           streaming.text = assistant.text;
         }
       }
+      if (!isCurrent()) return;
       if (!streaming.text) streaming.text = assistant.text;
       prewarmLatestMessageAudio(assistant);
       render();
     }
+    if (!isCurrent()) return;
     await refreshMemoryAndAssets();
+    if (!isCurrent()) return;
     const sentMessageId = payload?.user_message?.message_id;
     if (sentMessageId && /^(?:请|帮我)?记住/.test(content) &&
         pendingMemoryCandidates(state.candidates).some(candidate => candidate.source_message_id === sentMessageId)) {
       setToast("这条可以在「回忆」里确认。");
     }
   } catch (error) {
+    if (!isCurrent()) { rememberConversationFailure(requestConversation, requestToken); return; }
     if (error.payload?.error?.code === "USER_PAUSED") {
       // 退出意图已暂停普通互动：保留输入内容，提供显式恢复入口（AC-10：不以话术阻碍退出，也不困住用户）。
       state.userPaused = true;
@@ -1023,7 +1406,56 @@ async function sendMessage(form) {
       return;
     }
     setToast(serverMessage(error));
-  } finally { setBusy(false); }
+  } finally {
+    if (state.chatSendOperation === operation) state.chatSendOperation = null;
+    if (isCurrent()) setBusy(false);
+    else {
+      await refreshReturnedConversation(requestConversation, requestToken);
+      showConversationNotice();
+    }
+  }
+}
+
+// A completed old send may belong to the view selected again in the meantime.
+function rememberConversationFailure(conversation, token) {
+  const id = conversation?.conversation_id ?? conversation?.id;
+  if (!id || bearerToken() !== token) return;
+  state.conversationNotices ??= new Map();
+  state.conversationNotices.set(id, { token, text: "上一条回复未能确认完成，请查看本会话记录后重试。" });
+}
+
+function showConversationNotice() {
+  if (state.busy || state.route !== "chat") return;
+  const id = state.conversation?.conversation_id ?? state.conversation?.id;
+  const notice = state.conversationNotices?.get(id);
+  if (!notice || notice.token !== bearerToken()) return;
+  state.conversationNotices.delete(id);
+  setToast(notice.text);
+}
+
+async function refreshReturnedConversation(original, token) {
+  const selected = state.character;
+  const conversation = state.conversation;
+  const messages = state.messages;
+  const id = original?.conversation_id ?? original?.id;
+  if (!id || bearerToken() !== token) return;
+  state.pendingConversationRefresh ??= new Map();
+  const pending = { conversation: original, token };
+  state.pendingConversationRefresh.set(id, pending);
+  const isCurrent = () => Boolean(id) && bearerToken() === token && state.character === selected &&
+    state.conversation === conversation && state.messages === messages && !state.busy && state.route === "chat" &&
+    (conversation?.conversation_id ?? conversation?.id) === id;
+  if (!isCurrent()) return;
+  try {
+    const history = await api(`/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    if (!isCurrent()) return;
+    if (state.pendingConversationRefresh.get(id) !== pending) return;
+    state.pendingConversationRefresh.delete(id);
+    state.messages = unwrap(history, "messages", "messages") ?? [];
+    render();
+  } catch (error) {
+    if (isCurrent()) setToast(`会话刷新失败：${serverMessage(error)}`);
+  }
 }
 
 async function resumeInteraction() {
@@ -1046,6 +1478,13 @@ function messageId(message) { return message?.message_id ?? message?.id; }
 let preparedMessageAudio = null;
 let lastAutomaticAudioKey = null;
 let messagePlaybackContext = null;
+function stopPrivateAudioPlayback() {
+  const active=state.messageAudioStream;
+  state.messageAudioStream=null;state.synthesizingMessageId=null;
+  active?.controller.abort();active?.player.stopAll();
+  preparedMessageAudio?.controller.abort();preparedMessageAudio=null;
+  for(const audio of document.querySelectorAll('.voice-audio'))audio.pause();
+}
 function primeMessageAudioContext() {
   try {
     const player = new AudioOutPipeline();
@@ -1109,6 +1548,7 @@ function prepareMessageAudio(message, automatic = false) {
           if (bufferedBytes > 4 * 1024 * 1024) throw apiError('语音过长，请手动重试', 413);
           task.events.push({ event, data }); task.wake?.();
           if (event === 'tts.completed') task.job = data.tts_job;
+          if (event === 'message.failed') throw Object.assign(apiError('语音生成失败', 503), { payload: { error: { code: data.code ?? 'TTS_REQUEST_FAILED' } } });
         }
       }
       if (task.job?.state === 'COMPLETED' && task.job.result_asset_id) {
@@ -1152,6 +1592,7 @@ function prewarmLatestMessageAudio(message) {
 }
 
 async function synthesizeMessageAudio(message) {
+  if(state.route!=='chat'||state.roomVoiceSession||callClient)return;
   const id = messageId(message);
   if (!id) return;
   if (state.messageAudioStream?.messageId === id && (state.messageAudioStream.player.audible || state.synthesizingMessageId === id)) {
@@ -1185,6 +1626,8 @@ async function synthesizeMessageAudio(message) {
   messagePlaybackContext = player.context;
   player.beginTurn();
   const controller = new AbortController();
+  const token=bearerToken(),roleId=characterId(),chatId=conversationId();
+  const isCurrent=()=>!controller.signal.aborted&&state.messageAudioStream?.controller===controller&&state.route==='chat'&&!state.roomVoiceSession&&!callClient&&bearerToken()===token&&characterId()===roleId&&conversationId()===chatId;
   state.messageAudioStream?.controller.abort();
   state.messageAudioStream?.player.stopAll();
   state.messageAudioStream = { messageId: id, player, controller };
@@ -1200,6 +1643,7 @@ async function synthesizeMessageAudio(message) {
     controller.signal.addEventListener('abort', () => task.controller.abort(), { once: true });
     let job = null, streamed = false;
     for await (const { event, data } of preparedAudioEvents(task)) {
+        if(!isCurrent())return;
         if (event === 'tts.audio') {
           streamed = true;
           if (firstAudioAt === null) firstAudioAt = performance.now();
@@ -1215,6 +1659,7 @@ async function synthesizeMessageAudio(message) {
         }
     }
     await player.decodeChain;
+    if(!isCurrent())return;
     player.endTurn();
     if (job?.state !== "COMPLETED" || !job.result_asset_id) {
       state.lastTtsJob = { messageId: id, state: job?.state ?? "FAILED", failure_code: job?.failure_code ?? "TTS_NOT_DELIVERED" };
@@ -1227,6 +1672,7 @@ async function synthesizeMessageAudio(message) {
     }
     state.lastTtsJob = null;
     const cached = task.cached ?? await apiAudio(`/media-assets/${encodeURIComponent(job.result_asset_id)}/content`, { includeBytes: true });
+    if(!isCurrent()){if(!task.cached&&cached.url)URL.revokeObjectURL(cached.url);return;}
     const { url, bytes } = cached;
     const previous = state.audioUrls.get(id);
     if (previous?.url && previous.url !== url) URL.revokeObjectURL(previous.url);
@@ -1236,29 +1682,35 @@ async function synthesizeMessageAudio(message) {
       firstAudioAt = performance.now();
       // 已解锁的 AudioContext 也承载服务端缓存命中；移动端不能等异步下载后
       // 再创建一个未获用户手势许可的 HTMLAudioElement 作为首次播放。
-      for (let offset = 0; offset < bytes.length; offset += 65536) await player.enqueueMp3(bytes.subarray(offset, offset + 65536));
+      for (let offset = 0; offset < bytes.length; offset += 65536) {if(!isCurrent())return;await player.enqueueMp3(bytes.subarray(offset, offset + 65536));}
       player.endTurn();
     }
     const audioEntry = state.audioUrls.get(id);
     if (audioEntry) audioEntry.duration = player.holdDuration || undefined;
     window.__qiyuMessageAudioTiming = { messageId: id, firstAudioMs: firstAudioAt === null ? null : Math.round(firstAudioAt - startedAt), firstAudibleMs: firstAudibleAt === null ? null : Math.round(firstAudibleAt - startedAt), completedMs: Math.round(performance.now() - startedAt) };
-    setToast("AI 生成语音已准备好播放。");
+    // Playback already starts from this click; no second action or prompt is needed.
   } catch (error) {
     player.stopAll();
-    if (error.name === 'AbortError') return;
+    if (error.name === 'AbortError'||!isCurrent()) return;
     const failureCode = error.payload?.error?.code ?? "TTS_REQUEST_FAILED";
     if (failureCode === "RESOURCE_NOT_FOUND" && conversationId()) {
       // 服务更新或旧版流式异常可能在页面里留下未落库的临时回复。不能把客户端
       // 文本直接交给 TTS；重新读取服务端终稿，避免继续展示一个永远无法合成的按钮。
       try {
         const history = await api(`/conversations/${encodeURIComponent(conversationId())}/messages?limit=50`);
+        if(!isCurrent())return;
         state.messages = unwrap(history, "messages", "messages") ?? [];
       } catch { /* 原始 TTS 错误仍是主错误。 */ }
       state.lastTtsJob = null;
       setToast("这条旧回复未完成保存，已同步服务端对话。请发送一条新消息后播放语音。");
     } else {
       state.lastTtsJob = { messageId: id, state: "FAILED", failure_code: failureCode };
-      setToast(`${serverMessage(error)}；文字回复仍可正常阅读。`);
+      const reason = failureCode === 'TTS_OUTPUT_REVIEW_REQUIRED'
+        ? '这条回复的语音内容待审核，暂时无法播放'
+        : failureCode === 'TTS_OUTPUT_BLOCKED' ? '这条回复未通过语音内容审核，无法播放'
+        : failureCode === 'TTS_TEXT_UNSUITABLE_FOR_SPEECH' ? '这条回复没有可朗读的台词'
+        : serverMessage(error);
+      setToast(`${reason}；文字回复仍可正常阅读。`);
     }
   } finally {
     if (state.messageAudioStream?.controller === controller && state.synthesizingMessageId === id) state.synthesizingMessageId = null;
@@ -1267,6 +1719,7 @@ async function synthesizeMessageAudio(message) {
 }
 
 async function toggleMessageAudio(messageIdValue, forcePlay = false) {
+  if(state.route!=='chat'||state.roomVoiceSession||callClient)return;
   const message = state.messages.find((item) => String(messageId(item)) === String(messageIdValue));
   if (message && state.audioUrls.get(messageId(message))?.bytes) return synthesizeMessageAudio(message);
   state.messageAudioStream?.controller.abort();
@@ -1283,6 +1736,7 @@ async function toggleMessageAudio(messageIdValue, forcePlay = false) {
   if (shouldPlay) {
     try {
       await audio.play();
+      if(state.route!=='chat'||state.roomVoiceSession||callClient){audio.pause();return;}
       setVoiceControlState(control, true);
       audio.onended = () => setVoiceControlState(control, false);
       audio.onpause = () => setVoiceControlState(control, false);
@@ -1530,8 +1984,206 @@ async function openDataCenter() {
     state.rawInteractionRetentionDays = payload?.raw_interaction_retention_days ?? null;
     state.automaticMemoryEnabled = automaticMemory?.enabled === true;
     state.route = "data";
+    if (isClosedTrial()) refreshTrialBehaviorPreference();
   } catch (error) { setToast(serverMessage(error)); } finally { setBusy(false); }
 }
+
+let trialBehaviorPreference = null;
+let trialBehaviorView = null;
+let trialBehaviorObserver = null;
+let trialBehaviorLastRoute = null;
+const trialBehaviorBuild = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
+const trialBehaviorQueue = [];
+let trialBehaviorQueueToken = null;
+let trialBehaviorFlushTimer = null;
+let trialBehaviorInFlight = null;
+
+function discardTrialBehaviorQueue() {
+  trialBehaviorQueue.length = 0;
+  trialBehaviorQueueToken = null;
+  clearTimeout(trialBehaviorFlushTimer);
+  trialBehaviorFlushTimer = null;
+  trialBehaviorInFlight?.abort();
+}
+
+function scheduleTrialBehaviorFlush() {
+  if (trialBehaviorFlushTimer === null && !trialBehaviorInFlight && trialBehaviorQueue.length) {
+    trialBehaviorFlushTimer = setTimeout(flushTrialBehavior, 250);
+  }
+}
+
+function queueTrialBehavior(token, event) {
+  if (trialBehaviorQueueToken !== token) {
+    discardTrialBehaviorQueue();
+    trialBehaviorQueueToken = token;
+  }
+  if (trialBehaviorQueue.length >= 20) {
+    console.warn('栖语试用分析队列已满');
+    return;
+  }
+  trialBehaviorQueue.push(event);
+  scheduleTrialBehaviorFlush();
+}
+
+async function flushTrialBehavior() {
+  trialBehaviorFlushTimer = null;
+  const token = trialBehaviorQueueToken;
+  if (!token || token !== bearerToken() || !isClosedTrial() || !trialBehaviorEnabled()) {
+    discardTrialBehaviorQueue();
+    return;
+  }
+  const events = trialBehaviorQueue.splice(0, 10);
+  const controller = new AbortController();
+  trialBehaviorInFlight = controller;
+  try {
+    for (const delay of [0, 500]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (controller.signal.aborted || token !== bearerToken() || !trialBehaviorEnabled()) return;
+      try {
+        await api('/trial-behavior-events', { method: 'POST', body: { events },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]) });
+        return;
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (delay || (error.status !== 0 && error.status < 500)) {
+          console.warn('栖语试用分析批次未完成', error.status ?? 0);
+          return;
+        }
+      }
+    }
+  } finally {
+    trialBehaviorInFlight = null;
+    scheduleTrialBehaviorFlush();
+  }
+}
+
+function trialBehaviorEnabled() {
+  const token = bearerToken();
+  return trialBehaviorPreference?.token === token ? trialBehaviorPreference.enabled : null;
+}
+
+async function refreshTrialBehaviorPreference() {
+  const token = bearerToken();
+  const previous = trialBehaviorPreference;
+  try {
+    const result = await api('/privacy/trial-behavior');
+    if (bearerToken() !== token || trialBehaviorPreference !== previous) return;
+    trialBehaviorPreference = { token, enabled: result.enabled === true, processing: result.relationship_processing_enabled === true };
+    if (state.route === 'data') render();
+  } catch (error) {
+    console.warn('栖语试用分析设置读取未完成', error.status ?? 0);
+  }
+}
+
+async function setTrialBehavior(enabled) {
+  const token = bearerToken();
+  if (!enabled) discardTrialBehaviorQueue();
+  setBusy(true);
+  try {
+    const result = await api('/privacy/trial-behavior', { method: 'POST', body: enabled ? { enabled, include_relationship_actions: true } : { enabled } });
+    if (bearerToken() === token) trialBehaviorPreference = { token, enabled: result.enabled === true, processing: result.relationship_processing_enabled === true };
+  } catch (error) {
+    if (bearerToken() === token) setToast(serverMessage(error));
+  } finally {
+    setBusy(false);
+  }
+}
+
+function observeTrialBehaviorView() {
+  trialBehaviorObserver?.disconnect();
+  const token = bearerToken();
+  if (trialBehaviorQueueToken && trialBehaviorQueueToken !== token) discardTrialBehaviorQueue();
+  const route = state.route;
+  const role = route === 'assets' ? characterId() : null;
+  const lastRoute = trialBehaviorLastRoute;
+  trialBehaviorLastRoute = route;
+  if (!isClosedTrial() || !token || state.booting || state.error ||
+      (route !== 'subscription' && (route !== 'assets' || !role))) {
+    trialBehaviorView = null;
+    return;
+  }
+  if (trialBehaviorView?.token !== token || trialBehaviorView?.route !== route || trialBehaviorView?.role !== role) {
+    const entry = ['home', 'chat', 'profile', 'data', 'assets', 'subscription'].includes(lastRoute) ? lastRoute : 'other';
+    trialBehaviorView = { token, route, role, entry, sent: false };
+  }
+  const view = trialBehaviorView;
+  if (view.sent || document.visibilityState !== 'visible' || trialBehaviorEnabled() === false) return;
+  const target = app.querySelector(route === 'assets' ? '.timeline-entry' : 'h1');
+  if (!target) return;
+  const current = () => trialBehaviorView === view && bearerToken() === token && state.route === route &&
+    (route !== 'assets' || characterId() === role) && document.visibilityState === 'visible';
+  const observer = new IntersectionObserver(async (entries) => {
+    if (!target.isConnected || !entries.some(entry => entry.isIntersecting) || !current() || view.sent) return;
+    const observedAt = new Date().toISOString();
+    view.sent = true;
+    observer.disconnect();
+    try {
+      if (trialBehaviorEnabled() === null) {
+        const result = await api('/privacy/trial-behavior');
+        if (!current()) return;
+        if (trialBehaviorEnabled() === null) trialBehaviorPreference = { token, enabled: result.enabled === true, processing: result.relationship_processing_enabled === true };
+      }
+      const eventId = globalThis.crypto?.randomUUID?.();
+      if (!current() || !trialBehaviorEnabled() || !eventId) return;
+      const body = route === 'assets'
+        ? { event_id: eventId, event_type: 'relationship_action', character_id: role }
+        : { event_id: eventId, event_type: 'access_info_viewed' };
+      body.metadata = { entry_surface: view.entry, client_build: trialBehaviorBuild, observed_at: observedAt };
+      queueTrialBehavior(token, body);
+    } catch (error) {
+      console.warn('栖语试用分析请求未完成', error.status ?? 0);
+    }
+  });
+  trialBehaviorObserver = observer;
+  observer.observe(target);
+}
+
+document.addEventListener('visibilitychange', observeTrialBehaviorView);
+
+let developmentOfferView = null;
+let developmentOfferObserver = null;
+
+function observeDevelopmentOffers() {
+  developmentOfferObserver?.disconnect();
+  const token = bearerToken();
+  if (state.route !== 'subscription' || !state.developmentOfferTracking || !isLocalDevelopment() ||
+      isClosedTrial() || state.error || state.booting || !token) {
+    developmentOfferView = null;
+    return;
+  }
+  if (developmentOfferView?.token !== token) developmentOfferView = { token, offers: new Map() };
+  const view = developmentOfferView;
+  if (document.visibilityState !== 'visible') return;
+  const candidates = [...app.querySelectorAll('[data-action="purchase-plan"][data-autorenew="false"]')]
+    .filter(button => !button.disabled)
+    .map(button => ({ button, price: button.closest('section')?.querySelector('h2') }))
+    .filter(candidate => candidate.price);
+  const visible = new Set();
+  developmentOfferObserver = new IntersectionObserver(entries => {
+    if (developmentOfferView !== view || state.route !== 'subscription' || bearerToken() !== token ||
+        document.visibilityState !== 'visible') return;
+    for (const entry of entries) {
+      if (entry.isIntersecting) visible.add(entry.target);
+      else visible.delete(entry.target);
+    }
+    for (const { button, price } of candidates) {
+      const sku = button.dataset.sku;
+      const exposureId = globalThis.crypto?.randomUUID?.();
+      if (!button.isConnected || !visible.has(button) || !visible.has(price) || view.offers.has(sku) || !exposureId) continue;
+      const offer = { exposureId, recorded: false };
+      view.offers.set(sku, offer);
+      api('/development/offer-events', { method: 'POST', body: { sku, exposure_id: exposureId, event_type: 'offer_viewed' } })
+        .then(result => { offer.recorded = result.accepted === true; })
+        .catch(error => console.warn('栖语开发报价事件未完成', error.status ?? 0));
+    }
+  });
+  for (const { button, price } of candidates) {
+    developmentOfferObserver.observe(button);
+    developmentOfferObserver.observe(price);
+  }
+}
+
+document.addEventListener('visibilitychange', observeDevelopmentOffers);
 
 async function setAutomaticMemory(enabled) {
   setBusy(true);
@@ -1552,6 +2204,7 @@ async function openSubscription() {
     ]);
     if (!Array.isArray(catalog?.catalog?.plans)) throw apiError("服务端未返回有效订阅目录。", 502);
     state.subscriptionCatalog = catalog.catalog;
+    state.developmentOfferTracking = catalog.development_offer_tracking === true;
     state.currentSubscription = current?.subscription ?? null;
     state.trial = current?.trial ?? null;
     state.entitlements = entitlements?.entitlements ?? [];
@@ -1560,9 +2213,18 @@ async function openSubscription() {
 }
 
 async function purchasePlan(sku, autoRenew) {
+  if (state.trialAccess?.authentication === "email-otp") return;
+  const offer = developmentOfferView?.token === bearerToken() && developmentOfferView.offers.get(sku);
+  const exposureId = offer?.recorded ? offer.exposureId : null;
+  if (exposureId) {
+    api('/development/offer-events', { method: 'POST', body: { sku, exposure_id: exposureId, event_type: 'checkout_clicked' } })
+      .catch(error => console.warn('栖语开发购买点击事件未完成', error.status ?? 0));
+  }
   setBusy(true);
   try {
-    const checkout = await api("/checkout-sessions", { method: "POST", idempotent: uuid(), body: { sku, auto_renew: autoRenew } });
+    const checkout = await api("/checkout-sessions", { method: "POST", idempotent: uuid(), body: {
+      sku, auto_renew: autoRenew, ...(exposureId ? { development_exposure_id: exposureId } : {})
+    } });
     const payment = checkout?.development_payment;
     if (!payment?.callback_path) throw apiError("服务端未返回开发支付凭据。", 502);
     // 开发模拟渠道：执行服务端预签名的回调（密钥不出服务端；真实渠道未接入）。
@@ -1583,7 +2245,7 @@ async function purchasePlan(sku, autoRenew) {
 async function startTrial() {
   setBusy(true);
   try {
-    const result = await api('/subscription-trials', { method: 'POST', idempotent: uuid() });
+    const result = await api('/subscription-trials', { method: 'POST', idempotent: uuid(), body: {} });
     state.currentSubscription = result?.subscription ?? null;
     state.trial = result?.subscription ?? null;
     await openSubscription();
@@ -1725,6 +2387,7 @@ async function deleteAccount() {
     state.candidates = [];
     state.assets = [];
     state.timeline = [];
+    state.memoryThreads = null;
     state.conversation = null;
     state.character = null;
     state.route = "notices";
@@ -1877,6 +2540,7 @@ async function deleteCurrentConversation() {
     state.messages = [];
     state.candidates = [];
     state.assets = [];
+    state.memoryThreads = null;
     state.conversation = null;
     for (const audio of state.audioUrls.values()) URL.revokeObjectURL(audio.url);
     state.audioUrls.clear();
@@ -1920,14 +2584,24 @@ async function base64Audio(file) {
 }
 
 async function createAsrJob() {
-  if (!state.asrFile) return;
+  const input = state.asrFile;
+  if (!input) return;
+  const selected = state.character;
+  const token = bearerToken();
+  let conversation = null;
+  const isCurrent = () => state.character === selected && bearerToken() === token &&
+    (!conversation || state.conversation === conversation);
   setBusy(true);
   try {
-    await ensureConversation();
-    const { file, mimeType } = state.asrFile;
+    conversation = await ensureConversation();
+    if (!isCurrent() || state.asrFile !== input) return;
+    const { file, mimeType } = input;
+    const audio = await base64Audio(file);
+    if (!isCurrent() || state.asrFile !== input) return;
     const payload = await api(`/conversations/${encodeURIComponent(conversationId())}/asr-jobs`, {
-      method: "POST", idempotent: uuid(), body: { mime_type: mimeType, audio_base64: await base64Audio(file) },
+      method: "POST", idempotent: uuid(), body: { mime_type: mimeType, audio_base64: audio },
     });
+    if (!isCurrent() || state.asrFile !== input) return;
     // Clear browser-held raw audio as soon as the server has accepted the task.
     state.asrFile = null;
     state.asrJob = payload?.asr_job ?? payload;
@@ -1938,12 +2612,18 @@ async function createAsrJob() {
       await confirmAsrTranscript();
     }
   } catch (error) {
-    setToast(serverMessage(error));
-  } finally { setBusy(false); }
+    if (isCurrent()) setToast(serverMessage(error));
+  } finally { if (isCurrent()) setBusy(false); }
 }
 
 async function confirmAsrTranscript() {
-  const jobId = state.asrJob?.job_id;
+  const job = state.asrJob;
+  const jobId = job?.job_id;
+  const selected = state.character;
+  const token = bearerToken();
+  const conversation = state.conversation;
+  const isCurrent = () => state.character === selected && bearerToken() === token &&
+    state.conversation === conversation;
   const text = state.asrEdit.trim();
   if (!jobId || !text) return;
   setBusy(true);
@@ -1951,6 +2631,8 @@ async function confirmAsrTranscript() {
     const payload = await api(`/asr-jobs/${encodeURIComponent(jobId)}/confirm`, {
       method: "POST", idempotent: uuid(), body: { text },
     });
+    if (!isCurrent()) return;
+    if (state.asrJob !== job) return;
     state.asrJob = payload?.asr_job ?? state.asrJob;
     state.pendingTranscript = state.asrJob?.transcript?.text ?? text;
     // 转写落到文字输入框、自动回到文字模式即完成；确认 toast 是噪声
@@ -1958,8 +2640,8 @@ async function confirmAsrTranscript() {
     state.composerVoice = false;
     state.route = "chat";
   } catch (error) {
-    setToast(serverMessage(error));
-  } finally { setBusy(false); }
+    if (isCurrent()) setToast(serverMessage(error));
+  } finally { if (isCurrent()) setBusy(false); }
 }
 
 async function deleteFailedAsrInput() {
@@ -2062,6 +2744,7 @@ async function resolveCandidate(kind) {
       ? { expected_version: expectedVersion, life_event: collectLifeEventCandidateFields() }
       : { expected_version: expectedVersion, display_text: editedText };
   }
+  if (body && candidate.revision_target) body.accept_revision = true;
   setBusy(true);
   try {
     const payload = await api(path, body === undefined ? { method: "POST", idempotent: uuid() } : { method: "POST", idempotent: uuid(), body });
@@ -2137,8 +2820,8 @@ function renderNotices() {
   const allChecked = pending.length > 0 && pending.every((notice) => state.noticeChecks.has(String(notice.notice_id)));
   const facts = [
     ["spark", "你正在与 AI 互动", "角色的文字、语音与图片均由人工智能生成并标识。"],
-    ["shield", "仅面向 18 岁以上用户", "年龄风险较高时，会进入增强核验；未成年人不可使用虚拟伴侣服务。"],
-    ["archive", "回忆由你掌握", "重要记忆由你确认；你也可以选择开启自动记忆，随时管理。"]
+    ["shield", "仅面向 18 岁以上用户", "首次使用时请如实填写出生日期。"],
+    ["archive", "回忆由你掌握", "系统会按你的设置记录日常偏好，重要记忆由你确认。你可以随时管理。"]
   ].map(([icon, title, copy]) => `<article class="fact"><span class="fact-icon">${prototypeIcon(icon)}</span><div><strong>${title}</strong><small>${copy}</small></div></article>`).join("");
   const noticeChecks = pending.map((notice) => {
     const id = String(notice.notice_id);
@@ -2151,22 +2834,23 @@ function renderAge() {
   const status = ageStatus();
   const reasons = state.age?.reason_codes ?? [];
   const reviewDetail = ({
-    DECLARATION_INVALID: "上一次声明无效（日期不完整或未勾选确认），可直接重新填写提交。",
+    DECLARATION_INVALID: emailLoginEnabled() ? "年龄声明需要复核。" : "上一次填写的日期无效，请重新填写。",
     SELF_REPORTED_MINOR: "对话中出现自报未成年的风险信号，已进入增强核验；复核前普通互动保持关闭。",
-    DATE_OF_BIRTH_CHANGED: "出生日期修改触发过复核；现在可以直接修正后重新声明。",
+    DATE_OF_BIRTH_CHANGED: "出生日期修改触发过复核；可以提交年龄复核。",
   })[reasons[0]] ?? "等待服务端复核结论；复核前普通互动保持关闭。";
   const detail = status === "AGE_PASS" ? "账号已获得 18+ 服务访问资格。" : status === "AGE_REVIEW" ? reviewDetail : status === "AGE_DENIED_MINOR" ? "未成年人不可使用虚拟伴侣服务；数据权利不因此被阻断。" : "信息只提交给服务端进行确定性年龄判断。";
-  const declareForm = `<form id="age-form"><label class="check-row"><input name="adult_confirmed" type="checkbox" required><span>我确认本人已满 18 周岁，并提交年龄声明供服务端判断。</span></label><button class="btn btn-primary" ${state.busy ? "disabled" : ""}>提交年龄声明 ${prototypeIcon("arrow", 18)}</button></form>`;
+  const declarationConfirmation = emailLoginEnabled() ? "" : '<label class="check-row"><input name="adult_confirmed" type="checkbox" required><span>我确认本人已满 18 周岁。</span></label>';
+  const declareForm = `<form id="age-form">${declarationConfirmation}<button class="btn btn-primary" ${state.busy ? "disabled" : ""}>提交年龄声明 ${prototypeIcon("arrow", 18)}</button></form>`;
   const appealButtons = '<div class="flow-actions"><button class="btn btn-line" data-action="request-age-appeal">提交年龄复核</button><button class="btn btn-line" data-action="reload-age">刷新服务端状态</button></div>';
   const form = status === "AGE_PASS"
     ? `<button class="btn btn-primary" data-action="continue-character">创建我的角色 ${prototypeIcon("arrow", 18)}</button>`
     : status === "AGE_REVIEW"
-      ? `${declareForm}${appealButtons}`
+      ? `${emailLoginEnabled() ? "" : declareForm}${appealButtons}`
       : status === "AGE_DENIED_MINOR"
         ? appealButtons
         : declareForm;
-  const showBirthInput = ["AGE_UNVERIFIED", "AGE_REVIEW"].includes(status);
-  return prototypeShell(`<div class="content"><h1 id="app-title">年龄保障</h1><p class="lead">先完成基础年龄判断。只有出现账号或行为风险信号时，才会请求更强的核验。</p><section class="verify-card"><h3>${status === "AGE_PASS" ? "核验已通过" : "基础信息"}</h3><p class="page-sub">${detail}</p>${showBirthInput ? `<label class="field"><span>出生日期</span><input form="age-form" name="birth_date" type="date" required></label>` : ""}<div class="status-row"><span class="status-dot ${status === "AGE_PASS" ? "pass" : ""}"></span>${AGE_STATUS_LABELS[status] ?? status} · ${escapeHtml(reasons.map((reason) => AGE_REASON_LABELS[reason]).filter(Boolean).join("、") || "等待服务端结果")}</div></section><div class="rights">${prototypeIcon("lock", 17)}<span>栖语不保存证件原图；增强年龄核验的供应商接入与结果以服务端状态为准。</span></div></div><div class="bottom-action">${form}<div class="note">浏览器不自行判定年龄结果，也不展示原型模拟的核验成功。</div></div>`, "02 / 03");
+  const showBirthInput = status === "AGE_UNVERIFIED" || (!emailLoginEnabled() && status === "AGE_REVIEW");
+  return prototypeShell(`<div class="content"><h1 id="app-title">填写出生日期</h1><p class="lead">栖语面向年满 18 周岁的用户。请如实填写本人的出生日期。</p><section class="verify-card"><h3>${status === "AGE_PASS" ? "年龄声明已通过" : "年龄声明"}</h3><p class="page-sub">${detail}</p>${showBirthInput ? `<label class="field"><span>出生日期</span><input form="age-form" name="birth_date" type="date" autocomplete="bday" required></label>` : ""}<div class="status-row"><span class="status-dot ${status === "AGE_PASS" ? "pass" : ""}"></span>${AGE_STATUS_LABELS[status] ?? status} · ${escapeHtml(reasons.map((reason) => AGE_REASON_LABELS[reason]).filter(Boolean).join("、") || "等待服务端结果")}</div></section></div><div class="bottom-action">${form}</div>`, "02 / 03");
 }
 
 function personaFields(persona = {}) {
@@ -2185,7 +2869,7 @@ function personaFields(persona = {}) {
 
 function renderCharacter() {
   const templateButtons = PERSONA_TEMPLATES.map((template) => `<button type="button" class="chip ${state.personaTemplateId === template.id ? "on" : ""}" data-template="${template.id}" aria-pressed="${state.personaTemplateId === template.id}" ${state.busy ? "disabled" : ""}>${escapeHtml(template.label)}</button>`).join("");
-  return prototypeShell(`<form id="character-form"><div class="content"><h1 id="app-title">让 TA 有清楚的底色</h1><p class="lead">先从一个角色开始。人格设定会版本化保存，并经过行为回归测试减少升级后的陌生感。</p><div class="mode-switch"><button type="button" class="on">快速创建</button><button type="button" data-action="open-oc-import">导入原创 OC</button></div><button type="button" class="portrait-editor portrait-picker-entry" data-action="open-portrait-picker" aria-label="选择角色头像"><img src="${selectedPortrait().src}" alt="原创成年 AI 角色示意"><span class="aigc">AI 生成形象 · 点击更换</span></button><label class="field"><span>角色名字</span><input name="character_name" maxlength="80" required placeholder="例如：林默"></label><div class="field"><span>人格模板</span><div class="chips" role="group" aria-label="人格模板（单选）">${templateButtons}</div></div>${personaFields({})}<label class="check-row"><input name="rights_confirmed" type="checkbox" required><span>我确认角色设定为原创或已获授权，不复刻真人、明星或未授权 IP。</span></label><div class="rights">${prototypeIcon("shield", 17)}<span>人格、年龄、安全和关系记忆均由服务端分别治理；此表单不能覆盖系统安全边界。</span></div></div><div class="bottom-action"><button class="btn btn-primary" ${state.busy ? "disabled" : ""}>创建并开始相处 ${prototypeIcon("arrow", 18)}</button><div class="note">参考图、音色和内容权益会经过相应的受控审核流程。</div></div></form>`, "03 / 03");
+  return prototypeShell(`<form id="character-form"><div class="content">${state.characterCreationOrigin ? '<button type="button" class="btn btn-line" data-action="cancel-character-creation">取消创建</button>' : ''}${state.characters.some(item => item.status === "ARCHIVED") ? '<button type="button" class="btn btn-line" data-action="open-character-picker">管理已有角色</button>' : ''}<h1 id="app-title">让 TA 有清楚的底色</h1><p class="lead">先从一个角色开始。人格设定会版本化保存，并经过行为回归测试减少升级后的陌生感。</p><div class="mode-switch"><button type="button" class="on">快速创建</button><button type="button" data-action="open-oc-import">导入原创 OC</button></div><button type="button" class="portrait-editor portrait-picker-entry" data-action="open-portrait-picker" aria-label="选择角色头像"><img src="${selectedPortrait().src}" alt="原创成年 AI 角色示意"><span class="aigc">AI 生成形象 · 点击更换</span></button><label class="field"><span>角色名字</span><input name="character_name" maxlength="80" required placeholder="例如：林默"></label><div class="field"><span>人格模板</span><div class="chips" role="group" aria-label="人格模板（单选）">${templateButtons}</div></div>${personaFields({})}<label class="check-row"><input name="rights_confirmed" type="checkbox" required><span>我确认角色设定为原创或已获授权，不复刻真人、明星或未授权 IP。</span></label><div class="rights">${prototypeIcon("shield", 17)}<span>人格、年龄、安全和关系记忆均由服务端分别治理；此表单不能覆盖系统安全边界。</span></div></div><div class="bottom-action"><button class="btn btn-primary" ${state.busy ? "disabled" : ""}>创建并开始相处 ${prototypeIcon("arrow", 18)}</button><div class="note">参考图、音色和内容权益会经过相应的受控审核流程。</div></div></form>`, "03 / 03");
 }
 
 function renderOcImport() {
@@ -2208,7 +2892,7 @@ function selectedPortrait() {
 
 function renderPortraitPicker() {
   const current = selectedPortrait();
-  const groups = ['男性', '女性', '经典'].map((group) => `<section class="portrait-group"><h2>${group === '经典' ? '原有形象' : `${group}形象`}</h2><div class="portrait-options">${CHARACTER_PORTRAITS.filter((portrait) => portrait.group === group).map((portrait) => `<button type="button" class="portrait-option ${current.id === portrait.id ? 'selected' : ''}" data-action="choose-portrait" data-portrait-id="${portrait.id}" aria-pressed="${current.id === portrait.id}"><img src="${portrait.src}" alt="${portrait.group} · ${portrait.label}"><span>${portrait.label}</span>${current.id === portrait.id ? '<small>已选择</small>' : '<small>点击选择</small>'}</button>`).join('')}</div></section>`).join('');
+  const groups = ['男性', '女性', '经典'].map((group) => `<section class="portrait-group"><h2>${group === '经典' ? '原有形象' : `${group}形象`}</h2><div class="portrait-options">${CHARACTER_PORTRAITS.filter((portrait) => portrait.group === group).map((portrait) => `<button type="button" class="portrait-option ${current.id === portrait.id ? 'selected' : ''}" data-action="choose-portrait" data-portrait-id="${portrait.id}" aria-pressed="${current.id === portrait.id}"><img src="${portrait.src}" alt="${portrait.group} · ${portrait.label}"><span>${portrait.label}</span>${current.id === portrait.id ? '<small>已选择</small>' : ''}</button>`).join('')}</div></section>`).join('');
   return `<section class="screen qiyu-prototype paper portrait-picker"><header class="app-header"><span class="header-spacer" aria-hidden="true"></span><button type="button" class="btn btn-line portrait-confirm" data-action="close-portrait-picker">确认</button></header><div class="page-content"><h1 id="app-title" class="page-title">选一个心动的模样</h1><p class="page-sub">AI 生成形象。夜间对话会以所选形象作为背景；选择保存在当前设备，不改变角色设定与音色。</p><div class="portrait-current"><img src="${current.src}" alt="当前形象：${current.label}"><span>当前 · ${current.label}</span></div>${groups}</div></section>`;
 }
 
@@ -2306,7 +2990,98 @@ function renderWorldState() {
 function renderHome() {
   return apricotHome({ name: state.character?.name ?? "当前角色", portrait: selectedPortrait().src, assets: state.assets, candidates: state.candidates, canCall: Boolean(realtimeCallAvailable() && characterId()), createdAt: state.character?.created_at, night: state.theme === "night", busy: state.busy, icon: prototypeIcon });
 }
-function renderProfile() { return apricotProfile({ pendingCount: pendingMemoryCandidates(state.candidates).length, name: state.character?.name ?? "当前角色", portrait: selectedPortrait().src, night: state.theme === "night", icon: prototypeIcon }); }
+function renderProfile() {
+  if (state.trialAccess?.public_profile === 'email-text') {
+    const settings = apricotHeader('我的账号') + (state.trialAccess?.chat_training_notice ? '<p>模型训练与数据权利说明：<a href="https://cdn.deepseek.com/policies/zh-CN/deepseek-open-platform-privacy-policy.html" target="_blank" rel="noopener noreferrer">DeepSeek 开放平台</a> · <a href="https://cloud.tencent.com/document/product/301/120087" target="_blank" rel="noopener noreferrer">腾讯云内容安全</a></p><button class="apricot-setting" data-action="revoke-chat-grant">撤回待发送的模型授权</button>' : '') + '<button class="apricot-setting" data-action="open-subscription">账号权益</button><button class="apricot-setting" data-action="trial-logout">退出登录</button>';
+    return apricotFrame(settings, 'profile', state.theme === 'night');
+  }
+  return apricotProfile({ pendingCount: pendingMemoryCandidates(state.candidates).length, name: state.character?.name ?? "当前角色", portrait: selectedPortrait().src, night: state.theme === "night", icon: prototypeIcon }); }
+async function loadActivityCapability() {
+  if (isClosedTrial()) return;
+  const token = bearerToken();
+  try {
+    const result = await api('/activities/catalog');
+    if (bearerToken() === token && !isClosedTrial()) { state.activityCatalog = result.development ? result.catalog : null; render(); }
+  } catch { if (bearerToken() === token) state.activityCatalog = null; }
+}
+
+async function openActivities() {
+  if (isClosedTrial() || !state.activityCatalog || !characterId()) return;
+  const view = { characterId: characterId(), token: bearerToken(), activity: null, busy: true, error: '', draft: '' };
+  state.activityView = view; state.route = 'activities'; render();
+  try {
+    const result = await api(`/activities?character_id=${encodeURIComponent(view.characterId)}`);
+    if (activityViewCurrent(view)) { view.activity = result.activity; view.chainJob=result.job??null; }
+  } catch (error) { if (activityViewCurrent(view)) view.error = serverMessage(error); }
+  finally { if (activityViewCurrent(view)) { view.busy = false; render(); scheduleChainPoll(view); } }
+}
+
+function activityViewCurrent(view) {
+  return state.activityView === view && characterId() === view.characterId && bearerToken() === view.token && !isClosedTrial();
+}
+
+function scheduleChainPoll(view) {
+  if(!activityViewCurrent(view)||state.route!=='activities'||view.activity?.type!=='CHAIN'||view.activity.state!=='ACTIVE')return;
+  if(['FAILED','CANCELLED'].includes(view.chainJob?.state)){view.error=view.chainJob.error_code==='CHAIN_RESULT_UNKNOWN'?'角色接续结果未知，请退出本次活动。':view.chainJob.state==='FAILED'?'角色接续失败，可退出本次活动。':'角色接续已取消，可退出本次活动。';render();return;}
+  if(!view.chainJob||!['PENDING','RUNNING','COMPLETED'].includes(view.chainJob.state))return;
+  window.clearTimeout(view.chainTimer);
+  view.chainTimer=window.setTimeout(()=>{if(activityViewCurrent(view)&&state.route==='activities'&&!view.busy)pollChainJob(view);},1200);
+}
+async function pollChainJob(view=state.activityView) {
+  if(!view?.chainJob||!activityViewCurrent(view)||state.route!=='activities'||view.busy||view.activity?.state!=='ACTIVE')return;
+  const job=view.chainJob,epoch=view.chainPollEpoch??0,version=view.activity.version;
+  const current=()=>activityViewCurrent(view)&&state.route==='activities'&&(view.chainPollEpoch??0)===epoch&&view.activity.version===version;
+  try{
+    const result=await api(`/companion-jobs/${encodeURIComponent(job.job_id)}`);
+    if(!current())return;
+    view.chainJob=result.job;
+    if(result.job.state==='COMPLETED'){
+      const latest=await api(`/activities/${encodeURIComponent(view.activity.activity_id)}`);
+      if(!current())return;
+      view.activity=latest.activity;view.chainJob=null;view.error='';
+    }else if(['FAILED','CANCELLED'].includes(result.job.state))view.error=result.job.state==='FAILED'?'角色接续失败，可退出本次活动。':'角色接续已取消，可退出本次活动。';
+    render();scheduleChainPoll(view);
+  }catch(error){if(current()){view.error=serverMessage(error);render();scheduleChainPoll(view);}}
+}
+
+async function mutateActivity(action, payload = {}, contentId = null) {
+  const view = state.activityView;
+  if (!view || view.busy || !activityViewCurrent(view)) return;
+  const content = contentId && state.activityCatalog?.find(item => item.content_id === contentId);
+  if (contentId && !content) return;
+  const activity = view.activity;
+  if (!content && !activity) return;
+  const key = uuid();
+  view.chainPollEpoch=(view.chainPollEpoch??0)+1;
+  view.busy = true; view.error = ''; render();
+  try {
+    const result = await api(content ? '/activities' : `/activities/${activity.activity_id}/actions`, {
+      method: 'POST', idempotent: key,
+      body: content ? { character_id: view.characterId, content_id: content.content_id, type: content.type }
+        : { expected_version: activity.version, client_action_id: key, action, payload: { round: activity.round, ...payload } }
+    });
+    if (activityViewCurrent(view)) { view.activity = result.activity; view.chainJob=result.job??null; view.draft = ''; }
+  } catch (error) {
+    if (activityViewCurrent(view)) {
+      view.error = serverMessage(error);
+      // Refresh authoritative progress after conflict or an ambiguous network failure; never replay a choice automatically.
+      try { const latest = await api(`/activities?character_id=${encodeURIComponent(view.characterId)}`); if (activityViewCurrent(view) && latest.activity) {view.activity = latest.activity;view.chainJob=latest.job??null;} } catch { /* Keep the visible original failure and draft. */ }
+    }
+  } finally { if (activityViewCurrent(view)) { view.busy = false; render(); scheduleChainPoll(view); } }
+}
+
+function renderActivities() {
+  const view = state.activityView;
+  if (!view || !activityViewCurrent(view)) return screen('<button class="icon-btn" data-action="open-chat" aria-label="返回陪伴"><span aria-hidden="true">‹</span></button>');
+  return screen(`<button class="icon-btn" data-action="open-chat" aria-label="返回陪伴"><span aria-hidden="true">‹</span></button>${view.activity ? interactionActivity({ activity: view.activity, busy: view.busy, error: view.error, draft: view.draft }) : `${view.error ? `<p role="alert">${escapeHtml(view.error)}</p>` : ''}${interactionSelection({ catalog: state.activityCatalog, characterName: state.character?.name, busy: view.busy, development: true })}`}`);
+}
+
+function renderCompanionMenu() {
+  const base = apricotChatMenu(prototypeIcon);
+  const menu = !isClosedTrial() && state.roomCapability?.enabled ? base.replace('<div class="apricot-chat-menu-items">','<div class="apricot-chat-menu-items"><button class="apricot-setting" data-action="room-list">文字房间</button>') : base;
+  return !isClosedTrial() && state.activityCatalog?.length ? menu.replace('<div class="apricot-chat-menu-items">', '<div class="apricot-chat-menu-items"><button type="button" class="apricot-setting" data-action="open-activities">一起玩</button>') : menu;
+}
+
 function renderChat() {
   const characterName = state.character?.name ?? "当前角色";
   const ttsFailure = state.lastTtsJob ? `<section class="rights" data-media-type="TTS" data-state="${escapeHtml(state.lastTtsJob.state)}">${prototypeIcon("shield", 17)}<span><b>角色语音未生成</b><br>${state.lastTtsJob.failure_code === "ENTITLEMENT_QUOTA_EXCEEDED" ? '需先领取 7 天完整体验，或当前语音额度已用完。' : `文字回复仍可正常阅读。失败码：${escapeHtml(state.lastTtsJob.failure_code ?? "未返回")}。`}${state.lastTtsJob.failure_code === "ENTITLEMENT_QUOTA_EXCEEDED" ? `<br><button class="btn btn-line" data-action="open-subscription">查看权益与领取试用</button>` : ""}</span></section>` : "";
@@ -2326,10 +3101,10 @@ function renderChat() {
     : `<button type="button" class="icon-btn" data-action="enter-voice-mode" aria-label="切换到语音输入">${prototypeIcon("mic", 26)}</button>`;
   const inputArea = voiceMode
     ? `<button type="button" class="hold-pill" data-action="hold-asr" aria-label="按住说话，手指上滑取消"></button>`
-    : `<textarea name="message" rows="1" maxlength="2000" autocomplete="off" placeholder="和${escapeHtml(characterName)}说点什么…" ${state.busy ? "disabled" : ""}>${escapeHtml(state.pendingTranscript)}</textarea>`;
+     : `${state.trialAccess?.private_chat_notice ? '<label>回复模型<select name="replyModel"><option value="qwen">通义 · 自由聊天</option><option value="deepseek">DeepSeek · 普通话题</option></select></label>' : ''}<textarea name="message" rows="1" maxlength="2000" autocomplete="off" placeholder="和${escapeHtml(characterName)}说点什么…" ${state.busy ? "disabled" : ""}>${escapeHtml(state.pendingTranscript)}</textarea>`;
   const sendButton = voiceMode ? "" : `<button class="icon-btn send" aria-label="发送" ${state.busy ? "disabled" : ""}>${prototypeIcon("send", 25)}</button>`;
   const latestAssistantId = messageId([...state.messages].reverse().find((item) => (item.actor ?? item.role) === "ASSISTANT") ?? {});
-  return `<section class="screen qiyu-prototype app-screen apricot-chat ${state.theme === "night" ? "night" : "paper"}"><header class="app-header"><div class="identity"><button type="button" class="avatar-picker-trigger" data-action="open-portrait-picker" aria-label="更换角色头像">${apricotAvatar(selectedPortrait().src, characterName)}</button><div><b title="${escapeHtml(characterName)}">${escapeHtml(characterName)}</b></div></div><div class="header-actions">${realtimeCallAvailable() && characterId() ? `<button class="icon-btn soft" data-action="start-call" aria-label="发起语音通话">${prototypeIcon("phone",26)}</button>` : ""}<button class="icon-btn soft" data-action="open-chat-menu" aria-label="陪伴设置" aria-haspopup="dialog" aria-controls="chat-menu-dialog" aria-expanded="${state.chatMenuOpen}">${prototypeIcon("more",26)}</button></div></header><div class="chat-scroll"><div class="date-rule">今天</div>${paused}${ttsFailure}<section aria-label="对话消息">${state.messages.map((message) => messageMarkup(message, latestAssistantId)).join("") || '<div class="empty-state">从一句问候开始，让这段关系慢慢展开。</div>'}</section></div><div class="bottom-dock"><form id="message-form" class="composer-wrap">${asrPanel}${imagePanel}${recordingIndicator}<div class="composer">${inputToggle}${inputArea}<label class="icon-btn context-image-picker" aria-label="上传聊天图片">${prototypeIcon("plus", 26)}<input id="context-image-file" type="file" accept="image/jpeg,image/png,image/webp" hidden></label>${sendButton}</div></form>${prototypeNav("chat")}</div></section>`;
+  return `<section class="screen qiyu-prototype app-screen apricot-chat ${state.theme === "night" ? "night" : "paper"}"><img class="companion-backdrop" src="${escapeHtml(selectedPortrait().src)}" alt="" aria-hidden="true"><header class="app-header"><div class="identity"><button type="button" class="avatar-picker-trigger" data-action="open-portrait-picker" aria-label="更换角色头像">${apricotAvatar(selectedPortrait().src, characterName)}</button><div><button type="button" class="character-name-trigger" title="${escapeHtml(characterName)}" data-action="open-character-picker" aria-label="切换角色，当前${escapeHtml(characterName)}" aria-haspopup="dialog" aria-controls="character-picker-dialog" aria-expanded="${state.characterPickerOpen}">${escapeHtml(characterName)} <span aria-hidden="true">⌄</span></button></div></div><div class="header-actions">${realtimeCallAvailable() && characterId() ? `<button class="icon-btn soft" data-action="start-call" aria-label="发起语音通话">${prototypeIcon("phone",26)}</button>` : ""}<button class="icon-btn soft" data-action="open-chat-menu" aria-label="陪伴设置" aria-haspopup="dialog" aria-controls="chat-menu-dialog" aria-expanded="${state.chatMenuOpen}">${prototypeIcon("more",26)}</button></div></header><div class="chat-scroll"><div class="date-rule">今天</div>${paused}${ttsFailure}<section aria-label="对话消息">${state.messages.map((message) => messageMarkup(message, latestAssistantId)).join("") || '<div class="empty-state">从一句问候开始，让这段关系慢慢展开。</div>'}</section></div><div class="bottom-dock"><form id="message-form" class="composer-wrap">${asrPanel}${imagePanel}${recordingIndicator}<div class="composer">${inputToggle}${inputArea}<label class="icon-btn context-image-picker" aria-label="上传聊天图片">${prototypeIcon("plus", 26)}<input id="context-image-file" type="file" accept="image/jpeg,image/png,image/webp" hidden></label>${sendButton}</div></form>${prototypeNav("chat")}</div></section>`;
 }
 
 // ---- 1:1 通话页（route="call"，豆包式免提）----
@@ -2353,7 +3128,7 @@ function renderCall() {
   const call = state.call;
   if (!call) { state.route = "chat"; return renderChat(); }
   const characterName = state.character?.name ?? "当前角色";
-  return `<section class="screen qiyu-prototype call-screen ${state.theme === "night" ? "night" : "paper"}" aria-label="语音通话"><header class="call-top"><span class="wordmark">语音通话</span><span id="call-timer" class="call-timer">00:00</span></header><div class="call-stage"><div class="call-avatar">${apricotAvatar(selectedPortrait().src, characterName)}<span id="call-pulse" class="call-pulse" aria-hidden="true"></span></div><h2>${escapeHtml(characterName)}</h2><p class="call-status" id="call-status">${escapeHtml(call.notice ?? CALL_PHASE_STATUS[call.phase ?? "ringing"] ?? "正在接通…")}</p><p class="call-quota" id="call-quota">${escapeHtml(call.quotaText ?? "")}</p></div><div class="call-controls"><button type="button" class="call-key mute ${callClient?.muted ? "muted" : ""}" data-action="call-mute"><span class="call-key-icon">${prototypeIcon("mic", 26)}</span><span class="call-key-label" id="call-mute-label">静音</span></button><button type="button" class="call-key interrupt" data-action="call-interrupt"><span class="call-key-icon">${prototypeIcon("wave",26)}</span><span class="call-key-label">打断</span></button><button type="button" class="call-key hangup" data-action="call-hangup"><span class="call-key-icon">${prototypeIcon("phone", 26)}</span><span class="call-key-label">结束</span></button></div></section>`;
+  return `<section class="screen qiyu-prototype call-screen ${state.theme === "night" ? "night" : "paper"}" aria-label="语音通话"><img class="companion-backdrop" src="${escapeHtml(selectedPortrait().src)}" alt="" aria-hidden="true"><header class="call-top"><span class="wordmark">语音通话</span><span id="call-timer" class="call-timer">00:00</span></header><div class="call-stage"><p class="call-status" id="call-status">${escapeHtml(call.notice ?? CALL_PHASE_STATUS[call.phase ?? "ringing"] ?? "正在接通…")}</p></div><div class="call-controls"><button type="button" class="call-key mute ${callClient?.muted ? "muted" : ""}" data-action="call-mute"><span class="call-key-icon">${prototypeIcon("mic", 26)}</span><span class="call-key-label" id="call-mute-label">静音</span></button><button type="button" class="call-key interrupt" data-action="call-interrupt"><span class="call-key-icon">${prototypeIcon("wave",26)}</span><span class="call-key-label">打断</span></button><button type="button" class="call-key hangup" data-action="call-hangup"><span class="call-key-icon">${prototypeIcon("phone", 26)}</span><span class="call-key-label">结束</span></button></div></section>`;
 }
 
 function realtimeCallAvailable() {
@@ -2369,6 +3144,7 @@ function updateCallHud() {
   const muteLabel = document.getElementById("call-mute-label");
   if (muteLabel) muteLabel.textContent = callClient.muted ? "取消静音" : "静音";
   document.querySelector('[data-action="call-mute"]')?.classList.toggle("muted", callClient.muted);
+  document.querySelector('[data-action="call-mute"]')?.setAttribute("aria-pressed", String(callClient.muted));
   const pulse = document.getElementById("call-pulse");
   if (pulse) pulse.dataset.active = phase === "recording" || phase === "responding" ? "true" : "false";
 }
@@ -2406,6 +3182,7 @@ function handleCallEvent(event) {
     }
     startCallTimer();
   } else if (event.type === "muted") {
+    updateCallHud();
     setCallNotice(event.muted ? "已静音 · 取消后继续说话" : "在听，请讲");
     return; // 静音提示展示期内不被阶段状态覆盖
   } else if (event.type === "turn-failed") {
@@ -2420,11 +3197,13 @@ function handleCallEvent(event) {
 }
 
 function startVoiceCall() {
+  if(state.roomVoiceSession){setToast('请先结束房间通话。');return;}
   if (callClient) return;
   const selectedCharacterId = characterId();
   if (!selectedCharacterId) { setToast("请先创建角色，再发起通话。"); return; }
   if (conversationId() && state.conversation.character_id !== selectedCharacterId) { setToast("会话与当前角色不匹配，请刷新后重试。"); return; }
   if (!realtimeCallAvailable()) { setToast('语音通话暂不可用，请稍后重试。'); return; }
+  stopPrivateAudioPlayback();
   const mode = 'native-realtime';
   state.call = { phase: "ringing", mode, quotaText: '实时语音通话 · 使用每日对话额度' };
   state.route = "call";
@@ -2462,6 +3241,10 @@ function toggleCallMute() {
 
 async function hangupCall() {
   const client = callClient;
+  const selected = state.character;
+  const conversation = state.conversation;
+  const token = bearerToken();
+  const isCurrent = () => !callClient && state.character === selected && state.conversation === conversation && bearerToken() === token;
   const lastError = state.call?.lastError;
   if (!client) { state.route = "chat"; render(); return; }
   callClient = null;
@@ -2469,23 +3252,32 @@ async function hangupCall() {
   window.clearInterval(callTimerTimer);
   callTimerTimer = null;
   const ended = await client.hangup().catch(() => null);
-  if (callClient) return; // Ending the prior session must not reset a newly dialled call.
+  if (!isCurrent()) return; // Ending the prior session must not reset a newly dialled call.
   state.call = null;
   state.route = "chat";
   try {
     const history = await api(`/conversations/${encodeURIComponent(conversationId())}/messages?limit=50`);
+    if (!isCurrent()) return;
     state.messages = unwrap(history, "messages", "messages") ?? [];
   } catch { /* 挂断本身已成功；消息刷新失败不阻断返回 */ }
-  if (callClient) return;
+  if (!isCurrent()) return;
   render();
   if (lastError) setToast(lastError);
   else if (ended) setToast(CALL_END_REASON_LABELS[ended.end_reason] ?? "通话已结束");
 }
 
 function renderSubscription() {
+  if (state.trialAccess?.public_profile === 'email-text') {
+    const trial = state.trial;
+    const status = trial?.state === 'CLOSED_TRIAL' ? '原封测账号权益已保留。'
+      : trial?.eligible ? '<button class="btn btn-primary" data-action="start-trial">开启体验</button>'
+      : trial?.period_end ? '体验期至 ' + escapeHtml(new Date(trial.period_end).toLocaleDateString('zh-CN')) : '';
+    return apricotSettingsPage('账号权益', '<section class="card"><h2>文字陪伴</h2><p>可创建角色并进行文字对话。</p>' + status + '</section>',
+      { night: state.theme === 'night', backAction: 'open-profile' });
+  }
   if (isClosedTrial() && state.trial?.state === "CLOSED_TRIAL") {
-    const rows = (state.entitlements ?? []).map((item) => `<article class="asset"><div><b>${{ IMAGE_GENERATION: "情境图", SYNTHESIZE_TTS: "角色语音", TRANSCRIBE_ASR: "语音输入" }[item.capability] ?? escapeHtml(item.capability)}</b><small>封闭试用期间开放 · 无需领取 · 不限体验天数</small></div></article>`).join("");
-    return apricotSettingsPage("试用与可用能力", `<section class="card"><h2>已自动开通</h2><p class="muted">完成登录与年龄准入即可使用，无需领取 7 天体验，无需订阅或付费。封闭试用期间不设体验到期日，语音和情境图不受订阅额度限制。</p></section><div class="stack">${rows}</div><section class="card"><h2>陪伴功能</h2><p class="muted">文字对话、角色设定、记忆与时间线、主动关心、共同计划和成果卡片均已开放。提醒和行动由你确认后开启，可随时关闭。</p></section>`, { night: state.theme === "night" });
+    const rows = (state.entitlements ?? []).map((item) => `<article class="asset"><div><b>${{ IMAGE_GENERATION: "情境图", SYNTHESIZE_TTS: "角色语音", TRANSCRIBE_ASR: "语音输入" }[item.capability] ?? escapeHtml(item.capability)}</b><small>试用期间开放 · 无需领取 · 不限体验天数</small></div></article>`).join("");
+    return apricotSettingsPage("试用与可用能力", `<section class="card"><h2>已自动开通</h2><p class="muted">完成登录与年龄准入即可使用，无需领取 7 天体验，无需订阅或付费。试用期间不设体验到期日，语音和情境图不受订阅额度限制。</p></section><div class="stack">${rows}</div><section class="card"><h2>陪伴功能</h2><p class="muted">文字对话、角色设定、记忆与时间线、主动关心、共同计划和成果卡片均已开放。提醒和行动由你确认后开启，可随时关闭。</p></section>`, { night: state.theme === "night" });
   }
   const plans = state.subscriptionCatalog?.plans ?? [];
   const subscription = state.currentSubscription;
@@ -2502,10 +3294,13 @@ function renderSubscription() {
     ? `<section class="card"><h2>当前订阅：${escapeHtml(subscription.sku)} · ${escapeHtml(subscription.state)}</h2><p class="muted">周期：${subscription.period_start ? escapeHtml(new Date(subscription.period_start).toLocaleDateString()) : "未开始"} 至 ${subscription.period_end ? escapeHtml(new Date(subscription.period_end).toLocaleDateString()) : "—"}；自动续费：${subscription.auto_renew ? "已开启" : "未开启"}。</p>${["ACTIVE", "BILLING_RETRY", "GRACE_PERIOD"].includes(subscription.state) ? `<button class="btn btn-line" data-action="cancel-renewal" ${state.busy ? "disabled" : ""}>关闭自动续费</button>` : ""}</section>`
     : '<section class="card"><h2>当前无有效订阅</h2><p class="muted">到期或未订阅时，文字对话、人格、记忆与数据权利保持可用；不会用降低角色态度或遗忘关系促使付费。</p></section>';
   const trialCard = trial?.state === "TRIAL"
-    ? `<section class="card"><h2>${trial.phase === "ENDING" ? "7 天完整体验即将结束" : "7 天完整体验进行中"}</h2><p class="muted">至 ${escapeHtml(new Date(trial.period_end).toLocaleDateString())}；包含 3 张情境图，角色语音、语音输入与语音通话在试用期间不限量。到期不自动扣费，也不会影响关系资产和数据权利。</p>${trial.phase === "ENDING" ? '<p class="muted">如果要继续使用多媒体服务，请主动选择订阅方案；不选择不会产生任何扣费。</p>' : ""}</section>`
+    ? `<section class="card"><h2>${trial.phase === "ENDING" ? "7 天完整体验即将结束" : "7 天完整体验进行中"}</h2><p class="muted">至 ${escapeHtml(new Date(trial.period_end).toLocaleDateString())}；包含 3 张情境图，角色语音、语音输入与语音通话在试用期间不限量。到期不自动扣费，也不会影响关系资产和数据权利。</p>${trial.phase === "ENDING" && !emailLoginEnabled() ? '<p class="muted">如果要继续使用多媒体服务，请主动选择订阅方案；不选择不会产生任何扣费。</p>' : ""}</section>`
     : trial?.state === "EXPIRED"
       ? '<section class="card"><h2>7 天完整体验已结束</h2><p class="muted">不会自动扣费。文字、人格、关系资产、导出与删除仍可用。</p></section>'
       : `<section class="card"><h2>先体验，再决定</h2><p class="muted">可领取一次 7 天完整体验：3 张情境图，角色语音、语音输入与语音通话在试用期间不限量；到期不自动扣费。</p><button class="btn btn-primary" data-action="start-trial" ${state.busy ? "disabled" : ""}>开始 7 天完整体验</button></section>`;
+  if (emailLoginEnabled()) {
+    return apricotSettingsPage("试用与可用能力", `${trial ? trialCard : ""}${subscriptionCard}<section class="settings-group"><h2>权益余额</h2>${entitlementRows || '<div class="empty-state">暂无权益记录。</div>'}</section>`, { night: state.theme === "night" });
+  }
   const planCards = plans.map((plan) => `<section class="card"><h2>${escapeHtml(plan.label)} · ¥${(plan.price_fen / 100).toFixed(0)}/${plan.billing_cycle === "MONTH" ? "月" : "季度"}</h2><p class="muted">单角色、文本公平使用、${plan.image_quota} 张情境图、${plan.tts_minutes} 分钟角色语音、${plan.asr_minutes} 分钟语音输入。</p><div class="button-row"><button class="btn btn-primary" data-action="purchase-plan" data-sku="${escapeHtml(plan.sku)}" data-autorenew="false" ${state.busy ? "disabled" : ""}>购买（默认不续费）</button><button class="btn btn-line" data-action="purchase-plan" data-sku="${escapeHtml(plan.sku)}" data-autorenew="true" ${state.busy ? "disabled" : ""}>购买并开启续费</button></div></section>`).join("");
   return apricotSettingsPage("试用与可用能力", `${trialCard}${subscriptionCard}<section class="settings-group"><h2>权益余额</h2>${entitlementRows || '<div class="empty-state">暂无权益记录。</div>'}</section>${planCards || '<div class="empty-state">服务端未返回订阅目录；不会显示本地猜测价格。</div>'}<section class="card"><h2>续费规则</h2><p class="muted">自动续费默认${state.subscriptionCatalog?.auto_renew_default === false ? "不勾选" : "未确认"}；需要用户主动选择，并在付款前显示周期、金额和取消方式。到期后文字、人格、关系资产、导出与删除仍可用。</p></section><div class="flow-actions"><p class="muted">当前为开发模拟支付渠道：签名由服务端生成、回调经验签后发放权益；真实支付宝/微信支付需商户与渠道密钥接入后启用。</p></div>`, { night: state.theme === "night" });
 }
@@ -2549,7 +3344,9 @@ function renderCandidate() {
   if (!candidate) { state.route = "chat"; return renderChat(); }
   const text = candidate.display_text ?? candidate.normalized_value ?? "服务端未返回候选文本";
   const conflicts = candidate.conflicts_with ?? [];
-  const conflictMarkup = conflicts.length > 0 ? `<div class="rights">${prototypeIcon("shield", 17)}<span>与已有关系资产可能冲突。确认不会自动覆盖旧内容，请在时间线中单独修订。</span></div>` : "";
+  const conflictMarkup = candidate.revision_target
+    ? `<div class="rights">${prototypeIcon("shield", 17)}<span>将替换「${escapeHtml(candidate.revision_target.display_text)}」</span></div>`
+    : conflicts.length > 0 ? `<div class="rights">${prototypeIcon("shield", 17)}<span>与已有关系资产可能冲突。确认不会自动覆盖旧内容，请在时间线中单独修订。</span></div>` : "";
   const characterName = state.character?.name ?? "当前角色";
   // 生活事件（六项能力 A1）：日期确认走专用 sheet（含糊时间补全 + 完整字段集提交）。
   const sheet = candidate.type === "life_event"
@@ -2566,6 +3363,258 @@ function deletionMarkup() {
   return `<section class="card deletion" data-state="${escapeHtml(status)}"><b>删除任务：${DELETION_STATE_LABELS[status] ?? escapeHtml(status)}</b><small>任务 ID：${escapeHtml(id)} · 撤销纪元：${escapeHtml(epoch)}</small><p class="muted">此状态完全来自 API；除非服务端返回 COMPLETED，界面不会称删除完成。</p><button class="btn btn-line" data-action="refresh-deletion" ${state.busy ? "disabled" : ""}>刷新删除任务</button></section>`;
 }
 
+function roomCurrent(view) { return state.roomView===view && bearerToken()===view.token && !isClosedTrial(); }
+function roomDraftKey(view) { return JSON.stringify([view.token,view.room?.room_id]); }
+async function loadRoomCapability() {
+  if(isClosedTrial()) return;
+  const token=bearerToken();
+  try { const result=await api('/rooms/catalog'); if(bearerToken()===token && !isClosedTrial()) { state.roomCapability=result.enabled&&result.development?result:null; render(); } }
+  catch { if(bearerToken()===token) state.roomCapability=null; }
+}
+async function openRooms(roomId=null) {
+  if(state.roomVoiceSession)await endRoomVoice();
+  if(!state.roomCapability?.enabled || isClosedTrial()) return;
+  if(callClient){setToast('请先结束当前通话。');return;}
+  stopPrivateAudioPlayback();
+  const view={token:bearerToken(),room:null,rooms:[],messages:[],busy:true,error:'',mode:'NATURAL',mentioned:[],selected:[],creating:false};
+  state.roomView=view;state.route='room';render();
+  try {
+    const result=await api(roomId?`/rooms/${encodeURIComponent(roomId)}`:'/rooms');
+    if(!roomCurrent(view))return;
+    if(roomId){view.room=result.room;view.messages=result.messages??[];view.pending=result.pending_turn??result.last_turn??null;view.turnId=view.pending?.turn_id??view.turnId;view.draft=state.roomDrafts.get(roomDraftKey(view))??'';}
+    else {view.rooms=result.rooms??[];view.nextCursor=result.next_cursor??null;}
+  } catch(error){if(roomCurrent(view))view.error=serverMessage(error);}
+  finally{if(roomCurrent(view)){view.busy=false;render();scheduleRoomRefresh(view);}}
+}
+function scheduleRoomRefresh(view) {
+  if(!roomCurrent(view)||state.route!=='room'||!view.room)return;
+  window.clearTimeout(view.pollTimer);
+  view.pollTimer=window.setTimeout(()=>{if(roomCurrent(view)&&state.route==='room'&&!view.busy)pollRoomEvents(view);},2000);
+}
+async function pollRoomEvents(view) {
+ if(!roomCurrent(view)||state.route!=='room'||view.eventBusy)return;view.eventBusy=true;
+ const previewRevision=view.previewRevision??0;
+ const currentPoll=()=>roomCurrent(view)&&state.route==='room'&&(view.previewRevision??0)===previewRevision;
+ try{
+  const response=await fetch(API_BASE+'/rooms/'+encodeURIComponent(view.room.room_id)+'/events?after_seq='+(view.eventCursor??0),{headers:{authorization:'Bearer '+view.token}});
+  if(!currentPoll())return;
+  if(response.status===410){view.replyPreviews=[];if(!await refreshRoom(view)||!currentPoll())return;view.eventCursor=Math.max(0,(view.room.next_event_seq??1)-1);return;}
+  if(!response.ok)throw Error('房间事件读取失败');
+  const replay=consumeRoomEvents(await response.text(),{roomId:view.room.room_id,afterSeq:view.eventCursor??0});
+  if(!currentPoll())return;
+  if(replay.changed){if(!await refreshRoom(view)||!currentPoll())return;}
+  view.eventCursor=replay.cursor;
+  const temporary=await api(`/rooms/${encodeURIComponent(view.room.room_id)}/reply-streams`);
+  if(!currentPoll())return;
+  view.replyPreviews=(temporary.streams||[]).flatMap(stream=>{const events=stream.events||[];if(!events.length)return[];const first=events[0];if(first.epoch!==view.room.epoch)return[];const unique=[...new Map(events.map(event=>[event.seq,event])).values()].sort((a,b)=>a.seq-b.seq);return[{speaker_id:first.speaker_id,text:unique.map(event=>event.payload.text).join('')}];});render();
+
+ }catch(error){if(currentPoll()){view.replyPreviews=[];if(error.message==='ROOM_EVENT_GAP'){if(await refreshRoom(view)&&currentPoll())view.eventCursor=Math.max(0,(view.room.next_event_seq??1)-1);}else{view.error=serverMessage(error);render();}}}
+ finally{view.eventBusy=false;if(roomCurrent(view))scheduleRoomRefresh(view);}
+}
+async function refreshRoom(view=state.roomView) {
+  if(!view?.room || !roomCurrent(view))return;
+  const refreshEpoch=view.refreshEpoch=(view.refreshEpoch??0)+1;
+  try {const result=await api(`/rooms/${encodeURIComponent(view.room.room_id)}${view.turnId?`?turn_id=${encodeURIComponent(view.turnId)}`:''}`);if(roomCurrent(view)&&view.refreshEpoch===refreshEpoch){view.room=result.room;view.messages=result.messages??[];view.pending=result.pending_turn??result.last_turn??view.pending??null;view.turnId=view.pending?.turn_id??view.turnId;render();scheduleRoomRefresh(view);return true;}}
+  catch(error){if(roomCurrent(view)){view.error=serverMessage(error);render();}}
+}
+async function mutateRoom(kind) {
+  const view=state.roomView;
+  if(!view||view.busy||!roomCurrent(view))return;
+  if(kind==='create'&&(view.selected.length<2||view.selected.length>3))return;
+  if(kind==='message'&&(!view.draft?.trim()||view.mode==='MENTION'&&!view.mentioned.length))return;
+  const draft=view.draft;
+  const fingerprint=JSON.stringify([draft,view.mode,view.mentioned]);
+  const pendingByRoom=state.roomFailedSends??=new Map();
+  const roomKey=roomDraftKey(view);
+  let pending=pendingByRoom.get(roomKey);
+  if(kind==='message'&&!pending){pending=new Map();pendingByRoom.set(roomKey,pending);}
+  const key=kind==='message' ? (pending.get(fingerprint)??uuid()) : uuid();
+  if(kind==='message')pending.set(fingerprint,key);
+  view.replyPreviews=[];view.previewRevision=(view.previewRevision??0)+1;view.refreshEpoch=(view.refreshEpoch??0)+1;view.busy=true;view.error='';render();
+  try {
+    const result=await api(kind==='create'?'/rooms':`/rooms/${encodeURIComponent(view.room.room_id)}/${kind==='stop'?'stop':'messages'}`,{method:'POST',idempotent:key,body:kind==='create'?{member_character_ids:view.selected}:kind==='stop'?{expected_epoch:view.room.epoch}:{client_message_id:key,text:draft,mode:view.mode,mentioned_character_ids:view.mentioned}});
+    if(!roomCurrent(view))return;
+    if(kind==='create'){view.room=result.room;view.messages=[];view.creating=false;view.draft='';}
+    else if(kind==='message'){pending.delete(fingerprint);if(!pending.size)pendingByRoom.delete(roomKey);if(view.draft===draft){view.draft='';state.roomDrafts.set(roomDraftKey(view),'');}if(result.safety){view.room=result.room;view.turnId=null;view.pending={state:'CANCELLED'};view.error=result.safety.text;await refreshRoom(view);}else{view.turnId=result.turn_id;view.pending={turn_id:result.turn_id,state:'PENDING',epoch:result.epoch};if(result.message)view.messages.push(result.message);await refreshRoom(view);}}
+    else {view.room=result.room;view.pending={state:'CANCELLED'};await refreshRoom(view);}
+  }catch(error){if(roomCurrent(view)){view.error=serverMessage(error);}}
+  finally{if(roomCurrent(view)){view.busy=false;render();scheduleRoomRefresh(view);}}
+}
+async function leaveRoom(toList=false) {
+  if(state.roomVoiceSession)await endRoomVoice();
+  const view=state.roomView;
+  if(view?.busy){setToast('请等待当前操作完成。');return;}
+  if(view?.room && ['PENDING','RUNNING','LEASED'].includes(view.pending?.state)) {await mutateRoom('stop');if(view.error)return;}
+  if(toList)openRooms();else{state.roomView=null;state.route='chat';render();}
+}
+async function moreRooms() {
+  const view=state.roomView;if(!view||view.busy||!view.nextCursor||!roomCurrent(view))return;
+  view.busy=true;render();
+  try{const result=await api(`/rooms?cursor=${encodeURIComponent(view.nextCursor)}`);if(roomCurrent(view)){const ids=new Set(view.rooms.map(r=>r.room_id));view.rooms.push(...(result.rooms??[]).filter(r=>!ids.has(r.room_id)));view.nextCursor=result.next_cursor??null;}}
+  catch(error){if(roomCurrent(view))view.error=serverMessage(error);}
+  finally{if(roomCurrent(view)){view.busy=false;render();}}
+}
+async function startRoomVoice() {
+  const view=state.roomView;
+  if(!view?.room||!roomCurrent(view)||state.roomVoiceSession||state.roomCapability?.voice_enabled!==true||isClosedTrial())return;
+  if(callClient||state.asrRecording){setToast('请先结束当前通话或录音。');return;}
+  stopPrivateAudioPlayback();
+  const token=bearerToken();
+  state.roomVoice={state:'STARTING',roomId:view.room.room_id,text:'',error:''};
+  const session=new RoomVoiceSession({api:(path,options)=>api(path,{...options,sessionToken:token}),uuid,onState:event=>{
+    if(state.roomVoiceSession!==session||bearerToken()!==token)return;
+    state.roomVoice={...state.roomVoice,...event,error:event.error?serverMessage(event.error):'',text:event.text??state.roomVoice?.text};
+    if(event.state==='PLAYED')refreshRoom(view);
+    render();
+  }});
+  state.roomVoiceSession=session;render();
+  try{await session.start(view.room.room_id);}
+  catch(error){if(state.roomVoiceSession===session){state.roomVoice={...state.roomVoice,state:'ERROR',error:serverMessage(error)};render();}}
+}
+async function endRoomVoice() {
+  const session=state.roomVoiceSession;if(!session)return;
+  state.roomVoiceSession=null;state.roomVoice=null;
+  try{await session.end();}catch(error){setToast(serverMessage(error));}finally{render();}
+}
+async function controlRoomVoice(action) {
+  const session=state.roomVoiceSession;if(!session)return;
+  try{if(action==='next'){state.roomVoice={...state.roomVoice,state:'GENERATING',next_speaker_pending:false};render();}if(action==='speak'){const view=state.roomView;if(view.mode==='MENTION'&&!view.mentioned.length){setToast('请先选择要点名的角色。');return;}await session.speak({mode:view.mode,mentioned_character_ids:[...view.mentioned]});}if(action==='finish')await session.finish();if(action==='interrupt')await session.interrupt();if(action==='resume')await session.resume();if(action==='next')await session.next();}
+  catch(error){if(state.roomVoiceSession===session){state.roomVoice={...state.roomVoice,state:'ERROR',error:serverMessage(error)};render();}}
+}
+
+function renderRoom() {
+  const view=state.roomView;if(!view||!roomCurrent(view))return screen('<button class="icon-btn" data-action="room-back" aria-label="返回陪伴"><span aria-hidden="true">‹</span></button>');
+  if(view.room)return roomChat({...view,characters:state.characters,generationEnabled:state.roomCapability?.generation_enabled===true,voiceEnabled:state.roomCapability?.voice_enabled===true,voice:state.roomVoice});
+  return screen(roomList({...view,characters:state.characters}));
+}
+
+
+async function openSharing() {
+ const view={token:bearerToken(),characterId:state.character?.character_id,sources:[],rooms:[],grants:[],sourceId:'',targetId:'',busy:true,error:''};state.shareView=view;state.route='sharing';render();
+ try{const [result,roomResult]=await Promise.all([api('/share-grants'),api('/rooms')]);if(state.shareView!==view||view.token!==bearerToken())return;view.grants=result.grants??[];view.rooms=(roomResult.rooms??[]).filter(r=>r.state==='ACTIVE');view.sources=state.conversation?.character_id===view.characterId?state.messages.filter(m=>m.actor==='USER'&&!m.ai_generated&&!m.deleted_at&&Number.isInteger(m.version)).map(m=>({id:m.message_id,text:m.text,version:m.version,type:'MESSAGE'})):[];view.sources.push(...state.assets.filter(a=>a.character_id===view.characterId&&a.asset_id&&Number.isInteger(a.version)&&typeof a.display_text==='string').map(a=>({id:a.asset_id,text:a.display_text,version:a.version,type:'RELATIONSHIP_ASSET'})));for(const room of view.rooms){const detail=await api('/rooms/'+encodeURIComponent(room.room_id));if(state.shareView!==view||view.token!==bearerToken())return;view.sources.push(...(detail.messages??[]).filter(m=>m.actor==='USER'&&Number.isInteger(m.version)).map(m=>({id:m.message_id,text:m.text,version:m.version,type:'ROOM_MESSAGE',roomId:room.room_id})));}}catch(e){view.error=serverMessage(e);}finally{if(state.shareView===view){view.busy=false;render();}}
+}
+function renderSharing(){
+ const v=state.shareView;if(!v||v.token!==bearerToken())return screen('');const targets=state.characters.filter(c=>c.status==='ACTIVE'&&c.character_id!==v.characterId),source=v.sources.find(x=>x.id===v.sourceId),target=targets.find(x=>x.character_id===v.targetId)||v.rooms?.find(x=>x.room_id===v.targetId&&x.room_id!==source?.roomId);
+ return screen('<button class="icon-btn" data-action="sharing-back" aria-label="返回回忆"><span aria-hidden="true">‹</span></button><h1>共享授权</h1>'+(v.error?'<p role="alert">'+escapeHtml(v.error)+'</p>':'')+'<section class="card"><h2>选择一条内容</h2>'+v.sources.map(x=>'<label class="check-row"><input type="radio" name="share-source" data-share-source="'+escapeHtml(x.id)+'" '+(x.id===v.sourceId?'checked':'')+'><span>'+escapeHtml((x.type==='RELATIONSHIP_ASSET'?'回忆 · ':x.type==='ROOM_MESSAGE'?'房间记录 · ':'聊天 · ')+x.text)+'</span></label>').join('')+(!v.sources.length?'<p>当前没有可共享的内容。</p>':'')+'<h2>接收范围</h2>'+targets.map(x=>'<label class="check-row"><input type="radio" name="share-target" data-share-target="'+escapeHtml(x.character_id)+'" '+(x.character_id===v.targetId?'checked':'')+'><span>'+escapeHtml(x.name)+'</span></label>').join('')+(v.rooms??[]).filter(r=>r.room_id!==source?.roomId).map(r=>'<label class="check-row"><input type="radio" name="share-target" data-share-target="'+escapeHtml(r.room_id)+'" '+(r.room_id===v.targetId?'checked':'')+'><span>房间 · '+escapeHtml(r.participant_ids.map(id=>state.characters.find(c=>c.character_id===id)?.name??id).join('、'))+'</span></label>').join('')+(source&&target?'<p>将「'+escapeHtml(source.text)+'」共享给 '+escapeHtml(target.name??('房间：'+target.participant_ids.map(id=>state.characters.find(c=>c.character_id===id)?.name??id).join('、')))+'。</p>':'')+'<button class="btn btn-primary" data-action="sharing-create" '+(v.busy||!source||!target?'disabled':'')+'>确认共享</button></section><section class="card"><h2>已有授权</h2>'+v.grants.map(g=>'<div class="flow-actions"><span>'+escapeHtml(state.characters.find(c=>c.character_id===g.target_character_id)?.name??'房间')+' · '+(g.state==='ACTIVE'?'已授权':'已撤销')+'</span>'+(g.state==='ACTIVE'?'<button class="btn btn-line" data-action="sharing-revoke" data-grant-id="'+escapeHtml(g.grant_id)+'" '+(v.busy?'disabled':'')+'>撤销</button>':'')+'</div>').join('')+'</section>');
+}
+async function mutateSharing(grantId){const v=state.shareView;if(!v||v.busy||v.token!==bearerToken())return;const source=v.sources.find(x=>x.id===v.sourceId),grant=v.grants.find(x=>x.grant_id===grantId);if(!grantId&&(!source||!v.targetId))return;v.busy=true;v.error='';render();try{await api(grantId?'/share-grants/'+encodeURIComponent(grantId)+'/revoke':'/share-grants',{method:'POST',idempotent:crypto.randomUUID(),body:grantId?{expected_version:grant.version}:{source_type:source.type,source_id:source.id,expected_source_version:source.version,...(v.rooms.some(r=>r.room_id===v.targetId)?{target_room_id:v.targetId}:{target_character_id:v.targetId})}});if(state.shareView===v&&v.token===bearerToken())await openSharing();}catch(e){if(state.shareView===v){v.error=serverMessage(e);v.busy=false;render();}}}
+
+async function loadJournalCapability() {
+  if(isClosedTrial())return;
+  const token=bearerToken();
+  try{const result=await api('/journal-entries/catalog');if(token===bearerToken()&&!isClosedTrial()){state.journalCapability=result;render();}}
+  catch{if(token===bearerToken())state.journalCapability=null;}
+}
+function journalGenerationAvailable() { const type=state.journalView?.roomId?'ROOM_MESSAGE':state.journalView?.activityId?'ACTIVITY_MESSAGE':'MESSAGE'; return !isClosedTrial() && state.journalCapability?.enabled===true && state.journalCapability?.development===true && state.journalCapability?.generation_enabled===true && state.journalCapability?.source_types?.includes(type); }
+function journalJobKey(view) {return JSON.stringify([view.token,view.characterId,view.roomId??null,view.activityId??null]);}
+function journalListQuery(view) {return view.roomId?`room_id=${encodeURIComponent(view.roomId)}`:`character_id=${encodeURIComponent(view.characterId)}`;}
+async function prepareJournalSources() {
+  const view=state.journalView;
+  if(!view||!journalCurrent(view)||!journalGenerationAvailable())return;
+  view.selecting=true;view.selectedSources=[];
+  if(view.roomId||view.activityId){view.sources=[];view.busy=true;view.error='';render();try{const result=await api(view.roomId?`/rooms/${encodeURIComponent(view.roomId)}`:`/activities/${encodeURIComponent(view.activityId)}/messages`);if(!journalCurrent(view))return;view.sources=(result.messages??[]).filter(m=>!m.deleted_at&&!m.revoked_at&&(!m.state||m.state==='COMMITTED')&&typeof m.text==='string'&&(!view.activityId||(m.activity_id===view.activityId&&m.character_id===view.characterId&&m.domain==='FICTION'))).map(m=>({source_id:m.message_id,text:m.text,actor:m.actor}));view.sourcesAfter=result.next_after_seq??null;}catch(error){if(journalCurrent(view))view.error=serverMessage(error);}finally{if(journalCurrent(view)){view.busy=false;render();}}return;}
+  view.sources=state.conversation?.character_id===view.characterId ? state.messages.filter(m=>(m.actor??m.role)==='USER'&&!m.ai_generated&&!m.deleted_at&&!m.revoked_at&&(!m.domain||m.domain==='PRIVATE_REAL')&&(!m.character_id||m.character_id===view.characterId)&&(!m.conversation_id||m.conversation_id===state.conversation.conversation_id)&&typeof m.text==='string'&&m.text.trim()).map(m=>({source_id:messageId(m),text:m.text})).filter(m=>m.source_id):[];
+  render();
+}
+async function loadMoreJournalSources(){const view=state.journalView;if(!view?.activityId||!view.sourcesAfter||view.busy||!journalCurrent(view))return;view.busy=true;try{const result=await api(`/activities/${encodeURIComponent(view.activityId)}/messages?after_seq=${view.sourcesAfter}`);if(!journalCurrent(view))return;const known=new Set(view.sources.map(s=>s.source_id));view.sources.push(...(result.messages??[]).filter(m=>!known.has(m.message_id)&&m.activity_id===view.activityId&&m.character_id===view.characterId&&m.domain==='FICTION'&&!m.deleted_at&&!m.revoked_at&&(!m.state||m.state==='COMMITTED')).map(m=>({source_id:m.message_id,text:m.text,actor:m.actor})));view.sourcesAfter=result.next_after_seq??null;}catch(error){if(journalCurrent(view))view.error=serverMessage(error);}finally{if(journalCurrent(view)){view.busy=false;render();}}}
+async function generateJournal() {
+  const view=state.journalView;
+  if(!view||!journalCurrent(view)||view.busy||!journalGenerationAvailable()||!view.selectedSources?.length||view.selectedSources.length>10)return;
+  if(view.selectedSources.some(id=>!view.sources.some(s=>s.source_id===id)))return;
+  view.busy=true;view.error='';render();
+  const fingerprint=JSON.stringify(view.selectedSources);
+  const key=view.generateAttempt?.fingerprint===fingerprint?view.generateAttempt.key:uuid();view.generateAttempt={fingerprint,key};
+  try{const result=await api('/journal-entries',{method:'POST',idempotent:key,body:{...(view.roomId?{room_id:view.roomId}:{character_id:view.characterId}),domain:view.roomId?'ROOM_REAL':view.activityId?'FICTION':'PRIVATE_REAL',source_ids:view.selectedSources.map(id=>({source_type:view.roomId?'ROOM_MESSAGE':view.activityId?'ACTIVITY_MESSAGE':'MESSAGE',source_id:id}))}});if(journalCurrent(view)){view.job=result.job;state.journalJobs.set(journalJobKey(view),view.job);view.selecting=false;scheduleJournalPoll(view);}}
+  catch(error){if(journalCurrent(view))view.error=serverMessage(error);}
+  finally{if(journalCurrent(view)){view.busy=false;render();}}
+}
+function scheduleJournalPoll(view) {
+  if(!journalCurrent(view)||!['PENDING','RUNNING'].includes(view.job?.state))return;
+  window.clearTimeout(view.jobTimer);view.jobTimer=window.setTimeout(()=>{if(journalCurrent(view))refreshJournalJob();},1500);
+}
+async function refreshJournalJob(cancel=false) {
+  const view=state.journalView;if(!view?.job||!journalCurrent(view)||view.busy)return;
+  window.clearTimeout(view.jobTimer);view.busy=true;view.error='';render();
+  try{const result=await api(`/companion-jobs/${encodeURIComponent(view.job.job_id)}${cancel?'/cancel':''}`,cancel?{method:'POST',idempotent:uuid(),body:{expected_version:view.job.version}}:{});if(!journalCurrent(view))return;view.pollErrors=0;view.job=result.job;state.journalJobs.set(journalJobKey(view),view.job);if(view.job.state==='COMPLETED'&&view.job.result_entry_id){await openJournal(view.job.result_entry_id);return;}scheduleJournalPoll(view);}
+  catch(error){if(journalCurrent(view)){view.error=serverMessage(error);if(cancel)scheduleJournalPoll(view);else if(['PENDING','RUNNING'].includes(view.job?.state)&&(view.pollErrors=(view.pollErrors??0)+1)<=3){window.clearTimeout(view.jobTimer);view.jobTimer=window.setTimeout(()=>{if(journalCurrent(view))refreshJournalJob();},5000);}}}
+  finally{if(journalCurrent(view)){view.busy=false;render();}}
+}
+function journalGenerationMarkup(view) {
+  if(view.entry)return '';
+  if(view.job){const job=view.job,active=['PENDING','RUNNING'].includes(job.state);const failure=({JOURNAL_PROVIDER_UNAVAILABLE:'手记生成暂不可用，请稍后再试。',JOURNAL_CONTEXT_CHANGED:'来源已发生变化，请重新选择。',JOURNAL_GROUNDING_REJECTED:'生成内容无法对应所选来源，请重新选择。',JOURNAL_CONTENT_REJECTED:'生成内容未通过审核，请重新选择来源。',JOURNAL_USAGE_EXCEEDS_RESERVATION:'本次生成超出可用额度。'})[job.error_code]||'整理失败，请稍后重新选择来源再试。';return `<section class="card"><p role="status">${active?'正在整理手记…':job.state==='FAILED'?failure:job.state==='CANCELLED'?'已取消整理':'整理已结束'}</p>${active?'<button class="btn btn-line" data-action="journal-job-cancel">取消整理</button>':''}<button class="btn btn-line" data-action="journal-job-refresh">刷新状态</button>${!active?'<button class="btn btn-line" data-action="journal-job-reset">重新选择来源</button>':''}</section>`;}
+  if(!journalGenerationAvailable())return '';
+  if(!view.selecting)return '<button class="btn btn-primary" data-action="journal-sources">整理一页</button>';
+  return `<section class="card"><h2>${view.roomId?'选择房间记录':view.activityId?'选择剧情记录':'选择本次聊天中的记录'}</h2><p class="muted">由你选择 1–10 条，整理为草稿。</p>${view.sources.map(s=>`<label class="check-row"><input type="checkbox" data-journal-source="${escapeHtml(s.source_id)}" ${view.selectedSources.includes(s.source_id)?'checked':''} ${view.busy?'disabled':''}><span>${view.roomId&&s.actor==='CHARACTER'?'角色发言 · 仅作感想：':''}${escapeHtml(s.text)}</span></label>`).join('')||'<p>还没有可整理的内容。</p>'}${view.sourcesAfter?'<button class="btn btn-line" data-action="journal-sources-more">更多剧情记录</button>':''}<button class="btn btn-primary" data-action="journal-generate" ${view.busy||!view.selectedSources.length?'disabled':''}>生成草稿</button></section>`;
+}
+
+function journalCurrent(view) { return state.journalView === view && bearerToken() === view.token && characterId() === view.characterId && (!view.roomId||state.roomView?.room?.room_id===view.roomId) && (!view.activityId||state.activityView?.activity?.activity_id===view.activityId); }
+function journalDraftKey(view, id) { return JSON.stringify([view.token, view.characterId, view.roomId??null, view.activityId??null, id]); }
+async function openJournal(entryId = null, scope = state.route==='journal'?state.journalView:null) {
+  if (!characterId()) return;
+  const view = { token: bearerToken(), characterId: characterId(), roomId:scope?.roomId??null,activityId:scope?.activityId??null, entries: [], entry: null, busy: true, error: '' };
+  if(!entryId)view.job=state.journalJobs?.get(journalJobKey(view))??null;
+  state.journalView = view; state.route = 'journal'; render();
+  try {
+    const result = await api(entryId ? `/journal-entries/${encodeURIComponent(entryId)}` : `/journal-entries?${journalListQuery(view)}`);
+    if (!journalCurrent(view)) return;
+    if (entryId) {
+      if (view.roomId?result.entry.room_id!==view.roomId||result.entry.domain!=='ROOM_REAL':result.entry.character_id!==view.characterId||Boolean(result.entry.room_id)||(view.activityId&&result.entry.domain!=='FICTION')) throw new Error('手记不属于当前范围');
+      view.entry = result.entry;
+      const key = journalDraftKey(view, entryId), existing = state.journalDrafts.get(key);
+      if (!existing) state.journalDrafts.set(key, { version: result.entry.version, paragraphs: structuredClone(result.entry.paragraphs) });
+      const draft = state.journalDrafts.get(key);
+      // Never retain derived text once its source is no longer valid.
+      result.entry.paragraphs.forEach((p,i) => { if (p.invalidated) { const old=draft.paragraphs.find(d=>d.paragraph_id===p.paragraph_id); if(old) {old.text=null;old.invalidated=true;} } });
+      if (existing && existing.version !== result.entry.version) view.error = '服务端版本已更新，你的草稿仍保留；重新读取版本后再保存。';
+    } else { view.entries = result.entries ?? []; view.nextCursor = result.next_cursor ?? null;
+      if(!view.job&&!isClosedTrial()){
+        const query=journalListQuery(view)+(view.activityId?`&activity_id=${encodeURIComponent(view.activityId)}`:'');
+        const recovered=await api(`/journal-active-job?${query}`);
+        if(!journalCurrent(view))return;
+        if(recovered.job){view.job=recovered.job;state.journalJobs.set(journalJobKey(view),view.job);}
+        else {const latest=await api(`/journal-entries?${journalListQuery(view)}`);if(!journalCurrent(view))return;view.entries=latest.entries??[];view.nextCursor=latest.next_cursor??null;}
+      }
+    }
+  } catch (error) { if (journalCurrent(view)) view.error = serverMessage(error); }
+  finally { if (journalCurrent(view)) { view.busy = false; render(); if(view.job)scheduleJournalPoll(view); } }
+}
+async function loadMoreJournals() {
+  const view=state.journalView;
+  if(!view || !journalCurrent(view) || view.busy || !view.nextCursor || view.entry) return;
+  view.busy=true; view.error=''; render();
+  try {
+    const result=await api(`/journal-entries?${journalListQuery(view)}&cursor=${encodeURIComponent(view.nextCursor)}`);
+    if(!journalCurrent(view)) return;
+    const seen=new Set(view.entries.map(e=>e.entry_id));
+    view.entries.push(...(result.entries??[]).filter(e=>!seen.has(e.entry_id)));
+    view.nextCursor=result.next_cursor??null;
+  } catch(error) { if(journalCurrent(view)) view.error=serverMessage(error); }
+  finally { if(journalCurrent(view)) {view.busy=false;render();} }
+}
+
+async function saveJournalDraft() {
+  const view = state.journalView;
+  if (!view || !journalCurrent(view) || view.busy || !view.entry || view.entry.state === 'NEEDS_REVIEW') return;
+  const key = journalDraftKey(view, view.entry.entry_id), draft = state.journalDrafts.get(key);
+  if (!draft || draft.paragraphs.some(p => p.invalidated)) return;
+  view.busy = true; view.error = ''; render();
+  try {
+    const result = await api(`/journal-entries/${encodeURIComponent(view.entry.entry_id)}`, { method:'PATCH', idempotent:uuid(), body:{expected_version:draft.version, paragraphs:draft.paragraphs, save:true} });
+    if (!journalCurrent(view)) return;
+    view.entry = result.entry; state.journalDrafts.set(key, {version:result.entry.version, paragraphs:structuredClone(result.entry.paragraphs)});
+  } catch (error) {
+    if (journalCurrent(view)) {
+      view.error = serverMessage(error);
+      try { const result = await api(`/journal-entries/${encodeURIComponent(view.entry.entry_id)}`); if (journalCurrent(view)) { view.entry = result.entry; result.entry.paragraphs.forEach((p,i) => { if(p.invalidated) { const old=draft.paragraphs.find(d=>d.paragraph_id===p.paragraph_id); if(old) {old.text=null;old.invalidated=true;} } }); } } catch { /* Preserve the visible save error and unsaved draft. */ }
+    }
+  } finally { if (journalCurrent(view)) { view.busy = false; render(); } }
+}
+function renderJournal() {
+  const view = state.journalView;
+  if (!view || !journalCurrent(view)) return screen('<button class="icon-btn" data-action="journal-back" aria-label="返回回忆"><span aria-hidden="true">‹</span></button>');
+  return screen(journalGenerationMarkup(view)+journalView({...view, name:view.roomId?'房间':view.activityId?'剧情':state.character?.name, backLabel:view.roomId?'返回房间':view.activityId?'返回活动':'返回回忆', entries:view.activityId?view.entries.filter(e=>e.domain==='FICTION'):view.entries, draft:view.entry ? state.journalDrafts.get(journalDraftKey(view,view.entry.entry_id)) : null}));
+}
+
 function renderAssets() {
   const pending = pendingMemoryCandidates(state.candidates);
   const review = apricotMemoryReview(pending, {
@@ -2575,6 +3624,11 @@ function renderAssets() {
     busy: state.busy,
   });
   const filter = state.timelineFilter ?? "all";
+  const threadView = state.memoryThreads;
+  const threadPanel = threadView?.roleId === characterId() && threadView && ["all", "event"].includes(filter)
+    ? memoryThreadPanel({ ...threadView, source: threadView.source?.fromTopic ? null : threadView.source, busy: state.busy }) : '';
+  const topicPanel = threadView?.roleId === characterId() && threadView && ["all", "memory"].includes(filter)
+    ? memoryTopicPanel({ ...threadView, source: threadView.source?.fromTopic ? threadView.source : null, busy: state.busy }) : '';
   const timelineCards = (state.timeline ?? []).map((entry) => entry.entry_type === "LIFE_EVENT"
     ? lifeEventTimelineCard(entry, { busy: state.busy })
     : `<article class="asset timeline-entry"><div><b>${escapeHtml(entry.display_text ?? entry.type)}</b><small>${escapeHtml(new Date(entry.created_at).toLocaleString())} · ${entry.origin === 'AUTOMATIC' ? '自动记住' : '你已确认'} · ${FILTER_GROUP_LABELS[entry.filter_group] ?? FILTER_GROUP_LABELS[entry.type] ?? "记录"} · 版本 ${escapeHtml(entry.version ?? "?")}</small></div><div class="button-row"><button class="btn btn-line" data-action="revise-asset" data-asset-id="${escapeHtml(entry.asset_id)}" ${state.busy ? "disabled" : ""}>修订</button><button class="btn btn-danger" data-action="delete-asset" data-asset-id="${escapeHtml(entry.asset_id)}" ${state.busy ? "disabled" : ""}>删除</button></div></article>`).join("");
@@ -2583,24 +3637,27 @@ function renderAssets() {
   const regrantCard = regrant ? `<section class="card followup-regrant"><b>提醒已随改期关闭</b><p class="muted">事件已改到新时间，原来的跟进提醒已取消（${escapeHtml(regrant.jobs_cancelled)} 条任务）。确认事件 ≠ 允许提醒——按新时间重新开启需要你再确认一次。</p><div class="button-row"><button class="btn btn-primary" data-action="regrant-followup" ${state.busy ? "disabled" : ""}>为新时间重新开启提醒</button><button class="btn btn-line" data-action="dismiss-regrant" ${state.busy ? "disabled" : ""}>不用了</button></div></section>` : "";
   const primaryChips = [["all", "全部"], ["memory", "记忆"], ["commitment", "约定"]].map(([value,label]) => `<button class="btn ${filter === value ? "btn-primary" : "btn-line"}" data-timeline-filter="${value}" ${state.busy ? "disabled" : ""}>${label}</button>`).join("");
   const extraChips = [["boundary","边界"],["event","事件"]].map(([value,label]) => `<button class="btn btn-line" data-timeline-filter="${value}">${label}</button>`).join("");
-  return apricotFrame(`<div class="apricot-scroll">${apricotHeader("我们的回忆", `<button class="icon-btn soft" data-action="remember-in-chat" aria-label="添加回忆">${prototypeIcon("plus",26)}</button>`)}<div class="apricot-filter" role="group" aria-label="回忆分类">${primaryChips}</div>${review}<div class="stack">${regrantCard}${deletionMarkup()}${timelineCards || '<div class="empty-state">当前筛选下还没有回忆。</div>'}</div><details><summary>更多回忆管理</summary><div class="apricot-filter">${extraChips}</div><div class="flow-actions"><button class="btn btn-line" data-action="download-relationship-profile">下载关系档案 JSON</button><button class="btn btn-line" data-action="refresh-assets">刷新回忆</button><button class="btn btn-line" data-action="open-data">数据与保留周期</button></div></details></div>`, "assets", state.theme === "night", "", pending.length);
+  return apricotFrame(`<div class="apricot-scroll">${apricotHeader("我们的回忆", `<button class="icon-btn soft" data-action="remember-in-chat" aria-label="添加回忆">${prototypeIcon("plus",26)}</button>`)}<div class="apricot-filter" role="group" aria-label="回忆分类">${primaryChips}<button class="btn btn-line" data-action="journal-list">手记</button><button class="btn btn-line" data-action="sharing-open">共享授权</button></div>${review}<div class="stack">${regrantCard}${deletionMarkup()}${threadPanel}${topicPanel}${timelineCards || (threadPanel || topicPanel ? '' : '<div class="empty-state">当前筛选下还没有回忆。</div>')}</div><details><summary>更多回忆管理</summary><div class="apricot-filter">${extraChips}</div><div class="flow-actions"><button class="btn btn-line" data-action="download-relationship-profile">下载关系档案 JSON</button><button class="btn btn-line" data-action="refresh-assets">刷新回忆</button><button class="btn btn-line" data-action="open-data">数据与保留周期</button></div></details></div>`, "assets", state.theme === "night", "", pending.length);
 }
 
 function trialFeedbackMarkup() {
   if (!isClosedTrial()) return "";
   const recent = state.trialFeedback.slice(0, 3).map((item) => `<li>${FEEDBACK_CATEGORY_LABELS[item.category] ?? escapeHtml(item.category)} · ${escapeHtml(item.rating)}/5${item.note ? ` · ${escapeHtml(item.note)}` : ""}</li>`).join("");
-  return `<section class="feedback-card settings-panel"><h2>封闭试用反馈</h2><p class="page-sub">你的评价会进入试用改进看板；不会自动改写角色人格、关系记忆或安全状态。</p><form id="trial-feedback-form"><label class="field"><span>反馈分类</span><select name="category" required><option value="ONBOARDING">引导与注册</option><option value="PERSONA">角色人格</option><option value="MEMORY">记忆连续性</option><option value="SAFETY">安全与边界</option><option value="USABILITY" selected>易用性</option><option value="OTHER">其他</option></select></label><label class="field"><span>总体评分</span><select name="rating" required><option value="5">5 · 很满意</option><option value="4" selected>4 · 满意</option><option value="3">3 · 一般</option><option value="2">2 · 不满意</option><option value="1">1 · 很不满意</option></select></label><label class="field"><span>补充说明（可选，最多 1200 字）</span><textarea name="note" maxlength="1200" rows="3"></textarea></label><button class="btn btn-primary" ${state.busy ? "disabled" : ""}>提交试用反馈</button></form>${recent ? `<p class="page-sub">最近提交：</p><ul class="page-sub">${recent}</ul>` : ""}<button class="btn btn-line" data-action="trial-logout" ${state.busy ? "disabled" : ""}>退出此设备的试用会话</button></section>`;
+  return `<section class="feedback-card settings-panel"><h2>使用反馈</h2><p class="page-sub">你的评价会进入试用改进看板；不会自动改写角色人格、关系记忆或安全状态。</p><form id="trial-feedback-form"><label class="field"><span>反馈分类</span><select name="category" required><option value="ONBOARDING">引导与注册</option><option value="PERSONA">角色人格</option><option value="MEMORY">记忆连续性</option><option value="SAFETY">安全与边界</option><option value="USABILITY" selected>易用性</option><option value="OTHER">其他</option></select></label><label class="field"><span>总体评分</span><select name="rating" required><option value="5">5 · 很满意</option><option value="4" selected>4 · 满意</option><option value="3">3 · 一般</option><option value="2">2 · 不满意</option><option value="1">1 · 很不满意</option></select></label><label class="field"><span>补充说明（可选，最多 1200 字）</span><textarea name="note" maxlength="1200" rows="3"></textarea></label><button class="btn btn-primary" ${state.busy ? "disabled" : ""}>提交试用反馈</button></form>${recent ? `<p class="page-sub">最近提交：</p><ul class="page-sub">${recent}</ul>` : ""}<button class="btn btn-line" data-action="trial-logout" ${state.busy ? "disabled" : ""}>退出此设备的账号</button></section>`;
 }
 
 function renderDataCenter() {
   const retention = state.rawInteractionRetentionDays;
   const retentionText = retention === 30 || retention === 90 ? `${retention} 天` : "未取得服务端设置";
+  const analyticsEnabled = trialBehaviorEnabled();
+  const analyticsStatus = analyticsEnabled === true ? (trialBehaviorPreference?.processing ? '已开启' : '仅浏览') : analyticsEnabled === false ? '已关闭' : '可选';
   return apricotSettingsPage("数据与隐私", `
-  <section class="settings-panel"><h2>账户</h2><div class="list"><button class="list-row" data-action="open-subscription"><span class="list-ico">${prototypeIcon("spark", 24)}</span><span class="list-copy"><b>试用与可用能力</b><small>查看试用状态、语音权益和到期时间</small></span></button></div></section>
+  <section class="settings-panel"><h2>账户</h2><div class="list"><button class="list-row" data-action="open-subscription"><span class="list-ico">${prototypeIcon("spark", 24)}</span><span class="list-copy"><b>试用与可用能力</b></span></button></div></section>
   <section class="settings-panel settings-rights"><span class="settings-symbol">${prototypeIcon("lock", 24)}</span><h2>数据权利独立于关系</h2><p>聊天记录、候选记忆和确认的关系资产分层保存；删除后是否完成以服务端回执为准。</p></section>
-  <section class="settings-panel"><div class="settings-section-head"><h2>自动记忆</h2><small>${state.automaticMemoryEnabled ? '已开启' : '已关闭'}</small></div><p>开启后，系统可自动记住少量明确的沟通、饮品偏好和近期面试准备；近期事项的自动记忆 30 天后停止召回，聊天记录仍按保留周期管理。重要或有冲突的信息仍需确认。你可查看、修订或删除；关闭不会删除已保存的记忆。</p><div class="segment" role="group" aria-label="自动记忆"><button class="${state.automaticMemoryEnabled === true ? 'on' : ''}" data-action="enable-automatic-memory" aria-pressed="${state.automaticMemoryEnabled === true}" ${state.busy ? 'disabled' : ''}>开启</button><button class="${state.automaticMemoryEnabled === false ? 'on' : ''}" data-action="disable-automatic-memory" aria-pressed="${state.automaticMemoryEnabled === false}" ${state.busy ? 'disabled' : ''}>关闭</button></div></section>
+  ${isClosedTrial() ? `<section class="settings-panel"><div class="settings-section-head"><h2>试用使用统计</h2><small>${analyticsStatus}</small></div><p>开启后记录回忆和试用权益页的浏览，以及确认或修订回忆的动作。统计不收集页面内容，关闭后会清除统计明细。</p><div class="segment" role="group" aria-label="试用使用统计"><button class="${analyticsStatus === '已开启' ? 'on' : ''}" data-action="enable-trial-behavior" ${state.busy ? 'disabled' : ''}>开启</button><button class="${analyticsEnabled === false ? 'on' : ''}" data-action="disable-trial-behavior" ${state.busy ? 'disabled' : ''}>关闭</button></div></section>` : ''}
+  <section class="settings-panel"><div class="settings-section-head"><h2>自动记忆</h2><small>${state.automaticMemoryEnabled ? '已开启' : '已关闭'}</small></div><p>开启后，系统可以从对话中记住部分偏好和近况。重要信息可能需要你确认。你可以在回忆中查看、修改或删除，关闭开关会停止新增自动记忆。</p><div class="segment" role="group" aria-label="自动记忆"><button class="${state.automaticMemoryEnabled === true ? 'on' : ''}" data-action="enable-automatic-memory" aria-pressed="${state.automaticMemoryEnabled === true}" ${state.busy ? 'disabled' : ''}>开启</button><button class="${state.automaticMemoryEnabled === false ? 'on' : ''}" data-action="disable-automatic-memory" aria-pressed="${state.automaticMemoryEnabled === false}" ${state.busy ? 'disabled' : ''}>关闭</button></div></section>
   <section class="settings-panel"><div class="settings-section-head"><h2>聊天保留周期</h2><small>当前 ${escapeHtml(retentionText)}</small></div><div class="segment" role="group" aria-label="聊天保留周期"><button class="${retention === 30 ? "on" : ""}" data-action="set-retention-30" aria-pressed="${retention === 30}" ${state.busy ? "disabled" : ""}>30 天</button><button class="${retention === 90 ? "on" : ""}" data-action="set-retention-90" aria-pressed="${retention === 90}" ${state.busy ? "disabled" : ""}>90 天</button></div></section>
-  <section class="settings-panel"><div class="settings-section-head"><h2>关系资产</h2><small>${state.assets.length} 条有效资产</small></div><div class="list"><button class="list-row" data-action="download-relationship-profile"><span class="list-ico">${prototypeIcon("download", 24)}</span><span class="list-copy"><b>导出我的数据</b><small>关系档案、当前可见文本与回忆</small></span></button><button class="list-row" data-action="open-assets"><span class="list-ico">${prototypeIcon("archive", 24)}</span><span class="list-copy"><b>管理关系资产</b><small>查看、修订或删除回忆</small></span></button><button class="list-row" data-action="open-safety"><span class="list-ico">${prototypeIcon("shield", 24)}</span><span class="list-copy"><b>帮助与反馈</b><small>联系人、举报、申诉和紧急帮助</small></span></button></div></section>
+  <section class="settings-panel"><div class="settings-section-head"><h2>关系资产</h2><small>${state.assets.length} 条有效资产</small></div><div class="list"><button class="list-row" data-action="download-relationship-profile"><span class="list-ico">${prototypeIcon("download", 24)}</span><span class="list-copy"><b>导出我的数据</b></span></button><button class="list-row" data-action="open-assets"><span class="list-ico">${prototypeIcon("archive", 24)}</span><span class="list-copy"><b>管理关系资产</b></span></button><button class="list-row" data-action="open-safety"><span class="list-ico">${prototypeIcon("shield", 24)}</span><span class="list-copy"><b>帮助与反馈</b></span></button></div></section>
   ${trialFeedbackMarkup()}${deletionMarkup()}
   <section class="settings-panel"><h2>删除与注销</h2><p class="muted">订阅不影响数据权利</p><div class="list"><button class="list-row settings-danger" data-action="delete-account" ${state.busy ? "disabled" : ""}><span class="list-ico">${prototypeIcon("trash", 24)}</span><span class="list-copy"><b>注销账户</b><small>终止访问并进入可审计删除流程</small></span></button></div></section>
   `, { night: state.theme === "night" });
@@ -2964,6 +4021,19 @@ function renderTrialLogin() {
   return prototypeShell(`<form id="trial-login-form"><div class="content"><h1 id="app-title">凭邀请进入，<br>安心试用。</h1><p class="lead">这是仅限受邀成年用户的免费封闭试用：不提供支付、不公开注册，也不代表正式上线。</p><div class="fact-grid"><article class="fact"><span class="fact-icon">${prototypeIcon("spark")}</span><div><strong>你正在与 AI 互动</strong><small>角色回复由 AI 生成并保留明显标识。</small></div></article><article class="fact"><span class="fact-icon">${prototypeIcon("shield")}</span><div><strong>仅向受邀成年用户开放</strong><small>登录后仍需完成系统告知与年龄声明。</small></div></article></div><label class="field"><span>邀请码</span><input name="invite_code" inputmode="latin" autocomplete="off" autocapitalize="characters" required placeholder="例如 QYXXXX-XXXXXX-XXXXXX-XXXXXX"></label><div class="bottom-action"><button class="btn btn-primary" ${state.busy ? "disabled" : ""}>进入封闭试用 ${prototypeIcon("arrow", 18)}</button><div class="note">凭邀请码即可登录；本设备只需输入一次，之后直接进入。如需退出，可在数据中心退出试用会话或注销账户。</div></div><div class="rights">${prototypeIcon("lock", 17)}<span>登录凭据仅保留在本设备浏览器中（7 天内打开会自动续期）。请勿输入他人的隐私、证件或支付信息。</span></div></div></form>`, "封闭试用");
 }
 
+function renderEmailLogin() {
+  const { email, challengeId, error } = state.emailLogin;
+  const binding = Boolean(legacyLoginToken());
+  const disabled = state.busy ? "disabled" : "";
+  const emailInput = `<label class="field"><span>邮箱</span><input name="email" type="email" autocomplete="email" autocapitalize="none" maxlength="254" required value="${escapeHtml(email)}" ${challengeId ? "readonly" : ""}></label>`;
+  const codeInput = challengeId ? `<label class="field"><span>邮箱验证码</span><input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="6 位验证码"></label><p class="note">验证码已发送，请查看收件箱或垃圾邮件。</p>` : "";
+  const actions = challengeId ? `<button type="button" class="btn btn-line" data-action="email-resend" ${disabled}>重新发送</button><button type="button" class="btn btn-line" data-action="email-change" ${disabled}>更换邮箱</button>` : "";
+  const title = binding ? "绑定邮箱" : "邮箱登录";
+  const submit = challengeId ? (binding ? "绑定并登录" : "登录") : "获取验证码";
+  return prototypeShell(`<form id="email-login-form"><div class="content"><h1 id="app-title">${title}</h1><p class="lead">${binding ? "为当前账号绑定邮箱，保留已有角色和聊天记录。" : "首次登录将创建栖语账号。已有邀请账号请先在原登录设备上绑定邮箱。"}</p>${emailInput}${codeInput}${error ? `<p role="alert">${escapeHtml(error)}</p>` : ""}<div class="bottom-action"><button class="btn btn-primary" ${disabled}>${submit} ${prototypeIcon("arrow", 18)}</button>${actions}</div></div></form>`, "栖语");
+
+}
+
 function renderError() {
   return screen(`<div class="topline"><span class="wordmark">栖语</span></div><div class="error-state"><h2 id="app-title">尚未取得服务端事实</h2><p>${escapeHtml(state.error)}</p><div class="flow-actions"><button class="btn btn-primary" data-action="retry-bootstrap">重试连接本地 API</button></div></div><p class="muted">未接入 API 时，本壳不会显示任何模拟年龄、记忆或删除成功状态。</p>`);
 }
@@ -3003,7 +4073,71 @@ function autosizeMessageInput(input = document.querySelector('#message-form text
   }
 }
 
+// Preserve connected portrait nodes while message/media state changes.
+function updateCompanionView(markup) {
+  const template = document.createElement('template');
+  template.innerHTML = markup;
+  const current = app.firstElementChild;
+  const next = template.content.firstElementChild;
+  const kind = node => node?.classList.contains('apricot-chat') ? 'chat' : node?.classList.contains('call-screen') ? 'call' : null;
+  if (kind(current) && kind(next) && kind(current) !== kind(next)) {
+    // Insert the destination while the old screen is still connected. Atomic
+    // moves preserve decoded image state across chat/call layout changes.
+    app.append(next);
+    for (const selector of ['img.companion-backdrop', 'img.avatar']) {
+      const image = current.querySelector(selector), placeholder = next.querySelector(selector);
+      if (!image || !placeholder || image.getAttribute('src') !== placeholder.getAttribute('src')) continue;
+      for (const attr of [...image.attributes]) if (!placeholder.hasAttribute(attr.name)) image.removeAttribute(attr.name);
+      for (const attr of placeholder.attributes) if (image.getAttribute(attr.name) !== attr.value) image.setAttribute(attr.name, attr.value);
+      if (typeof app.moveBefore === 'function') placeholder.parentElement.moveBefore(image, placeholder);
+      else placeholder.parentElement.insertBefore(image, placeholder);
+      placeholder.remove();
+    }
+    for (const node of [...app.childNodes]) if (node !== next) node.remove();
+    app.append(template.content);
+    next.inert = false;
+    next.removeAttribute('aria-hidden');
+    return;
+  }
+  if (!kind(current) || kind(current) !== kind(next)) { app.replaceChildren(template.content); return; }
+  const holdsPortrait = node => node.nodeType === 1 && (node.matches('img.avatar, .companion-backdrop') || node.querySelector('img.avatar, .companion-backdrop'));
+  function patch(oldNode, newNode) {
+    if (oldNode.nodeType !== newNode.nodeType || oldNode.nodeName !== newNode.nodeName) { oldNode.replaceWith(newNode); return; }
+    if (oldNode.nodeType !== 1) { if (oldNode.textContent !== newNode.textContent) oldNode.textContent = newNode.textContent; return; }
+    if (oldNode.outerHTML === newNode.outerHTML) return;
+    const keepsScroller = oldNode.classList.contains('chat-scroll') && newNode.classList.contains('chat-scroll');
+    if (!keepsScroller && (!holdsPortrait(oldNode) || !holdsPortrait(newNode))) { oldNode.replaceWith(newNode); return; }
+    for (const attr of [...oldNode.attributes]) if (!newNode.hasAttribute(attr.name)) oldNode.removeAttribute(attr.name);
+    for (const attr of newNode.attributes) if (oldNode.getAttribute(attr.name) !== attr.value) oldNode.setAttribute(attr.name, attr.value);
+    const oldChildren = [...oldNode.childNodes], newChildren = [...newNode.childNodes];
+    for (let i = 0; i < Math.max(oldChildren.length, newChildren.length); i++) {
+      if (!newChildren[i]) oldChildren[i].remove();
+      else if (!oldChildren[i]) oldNode.append(newChildren[i]);
+      else patch(oldChildren[i], newChildren[i]);
+    }
+  }
+  patch(current, next);
+  for (const node of [...app.childNodes]) if (node !== current) node.remove();
+  for (const node of [...template.content.childNodes]) if (node !== next) app.append(node);
+  current.inert = false;
+  current.removeAttribute('aria-hidden');
+}
+
+// This profile is served by the dedicated production text API. The server independently
+// enforces its route policy. Keep onboarding, character selection and text chat usable.
+const productionTextActions = new Set([
+  'revoke-chat-grant',
+  'start-call', 'call-mute', 'call-interrupt', 'call-hangup',
+  'email-change', 'email-resend', 'trial-logout', 'retry-bootstrap', 'submit-notices',
+  'request-age-appeal', 'reload-age', 'continue-character', 'cancel-character-creation',
+  'open-character-picker', 'close-character-picker', 'select-character', 'add-character',
+  'open-portrait-picker', 'close-portrait-picker', 'choose-portrait', 'dismiss-reminder',
+  'open-home', 'open-profile', 'back-chat', 'open-chat', 'toggle-theme', 'resume-interaction',
+  'open-subscription', 'start-trial'
+]);
+
 function render() {
+  captureCharacterCreationDraft();
   captureProfileDraft();
   invalidatePreparedMessageAudio();
   if (state.route !== 'chat') for (const audio of app.querySelectorAll('.voice-audio')) audio.pause();
@@ -3020,7 +4154,7 @@ function render() {
   app.dataset.route = state.route;
   const view = state.route === "home" ? renderHome()
     : state.route === "profile" ? renderProfile()
-    : state.route === "trial-login" ? renderTrialLogin()
+    : state.route === "trial-login" ? (emailLoginEnabled() ? renderEmailLogin() : renderTrialLogin())
     : state.route === "notices" ? renderNotices()
     : state.route === "age" ? renderAge()
     : state.route === "character" ? renderCharacter()
@@ -3028,6 +4162,10 @@ function render() {
     : state.route === "oc-import" ? renderOcImport()
     : state.route === "character-profile" ? renderCharacterProfile()
     : state.route === "persona-versions" ? apricotPersonaVersions({ character: state.character, feedback: state.trialFeedback, busy: state.busy, night: state.theme === 'night', restore: state.personaRestore, feedbackDraft: state.personaFeedbackDraft })
+    : state.route === "room" ? renderRoom()
+    : state.route === "sharing" ? renderSharing()
+    : state.route === "journal" ? renderJournal()
+    : state.route === "activities" ? renderActivities()
     : state.route === "world-state" ? renderWorldState()
     : state.route === "candidate" ? renderCandidate()
     : state.route === "assets" ? renderAssets()
@@ -3051,7 +4189,7 @@ function render() {
       ? `<div class="sheet-layer">${lifeEventReviseForm(state.revisingEvent, state.eventDraft ?? {})}</div>`
       : state.cardSheet
         ? `<div class="sheet-layer">${eventCardSheet(state.cardSheet)}</div>`
-        : state.chatMenuOpen ? apricotChatMenu(prototypeIcon) : "";
+        : state.characterPickerOpen ? renderCharacterPicker() : state.chatMenuOpen ? renderCompanionMenu() : "";
   // 对话滚动记忆：整树重渲染会把 .chat-scroll 重置回顶部（此前发消息/播语音
   // 时页面“跳回第一次对话”的根因）。渲染前记录位置与消息数，渲染后——
   // 新消息或原本贴底 → 跟到最新消息；用户正回看历史 → 保持原阅读位置。
@@ -3060,8 +4198,21 @@ function render() {
     ? { top: prevScroller.scrollTop, height: prevScroller.scrollHeight, viewport: prevScroller.clientHeight, messageCount: chatScrollMemory?.messageCount ?? state.messages.length }
     : null;
   const hadFocusedMessageInput = document.activeElement?.getAttribute?.("name") === "message";
-  app.innerHTML = view + renderContinuousReminder() + undoMemory + overlaySheet + (state.toast ? `<div class="toast" role="status">${escapeHtml(state.toast)}</div>` : "");
-  if (state.chatMenuOpen) {
+  const memoryToolsOpen = state.route === "assets" && app.querySelector('[data-action="refresh-assets"]')?.closest("details")?.open;
+  updateCompanionView(view + renderContinuousReminder() + undoMemory + overlaySheet + (state.toast ? `<div class="toast" role="status">${escapeHtml(state.toast)}</div>` : ""));
+  observeTrialBehaviorView();
+  observeDevelopmentOffers();
+  if (state.route === 'character' && state.characterCreationDraft) {
+    for (const field of app.querySelectorAll('#character-form [name]')) {
+      const saved = state.characterCreationDraft[field.name];
+      if (saved) { field.value = saved.value; if (field.type === 'checkbox') field.checked = saved.checked; }
+    }
+  }
+  if (memoryToolsOpen) {
+    const memoryTools = app.querySelector('[data-action="refresh-assets"]')?.closest("details");
+    if (memoryTools) memoryTools.open = true;
+  }
+  if (state.chatMenuOpen || state.characterPickerOpen) {
     const backgroundScreen = app.querySelector('.screen');
     if (backgroundScreen) {
       backgroundScreen.inert = true;
@@ -3100,6 +4251,13 @@ function render() {
   }
   // A3 卡片惰性水合：渲染后扫描未水合的卡片壳，逐个拉取并定点替换节点
   // innerHTML——不触发 render()（组合输入/焦点/滚动不受打扰）。
+  if (state.trialAccess?.public_profile === 'email-text') {
+    app.querySelector('.context-image-picker')?.remove();
+    for (const control of app.querySelectorAll('[data-action]')) {
+      if (!productionTextActions.has(control.dataset.action)) control.remove();
+    }
+    return;
+  }
   hydrateCompanionCards();
   refreshMessageAudioUi();
 }
@@ -3183,6 +4341,20 @@ document.addEventListener("pointerup", (event) => {
 document.addEventListener("pointercancel", () => { if (state.asrHold) stopAsrRecording(true); });
 
 document.addEventListener("input", (event) => {
+  if (event.target.matches?.('form[data-activity-form] input[name="answer"]')) {
+    const view = state.activityView;
+    if (state.route === 'activities' && view && activityViewCurrent(view)) {
+      view.draft = event.target.value;
+    }
+  }
+  if(event.target.dataset?.shareSource&&state.shareView){state.shareView.sourceId=event.target.dataset.shareSource;state.shareView.targetId='';render();}
+  if(event.target.dataset?.shareTarget&&state.shareView){state.shareView.targetId=event.target.dataset.shareTarget;render();}
+  if(event.target.dataset?.journalSource){const view=state.journalView,id=event.target.dataset.journalSource;if(view&&journalCurrent(view)&&!view.busy){view.selectedSources=view.selectedSources.includes(id)?view.selectedSources.filter(x=>x!==id):view.selectedSources.length<10?[...view.selectedSources,id]:view.selectedSources;render();}}
+
+  if(event.target.name==='room_message') {const view=state.roomView;if(view&&roomCurrent(view)){view.draft=event.target.value;state.roomDrafts.set(roomDraftKey(view),view.draft);}}
+
+  if (event.target.dataset?.journalParagraph !== undefined) { const view = state.journalView; if (view?.entry && journalCurrent(view)) { const draft = state.journalDrafts.get(journalDraftKey(view,view.entry.entry_id)); const id=view.entry.paragraphs[Number(event.target.dataset.journalParagraph)]?.paragraph_id; const paragraph=draft?.paragraphs.find(p=>p.paragraph_id===id); if(paragraph) paragraph.text=event.target.value; } }
+
   if (event.target?.id === "candidate-edit") state.confirmEdit = event.target.value;
   if (event.target?.id === "asr-edit") state.asrEdit = event.target.value;
   // 聊天草稿同步进 state：流式回复期间每次 chunk 都触发全量重渲染，
@@ -3204,7 +4376,11 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("submit", (event) => {
+  if(event.target.id==='room-message-form'){event.preventDefault();mutateRoom('message');return;}
+
+  if (event.target.dataset.activityForm) { event.preventDefault(); const value = new FormData(event.target).get("answer"); if (state.activityView) state.activityView.draft = value; mutateActivity(event.target.dataset.activityForm, event.target.dataset.activityForm === "USER_LINE" ? { text: value } : { answer: value }); return; }
   if (event.target.id === "trial-login-form") { event.preventDefault(); submitTrialLogin(event.target); }
+  if (event.target.id === "email-login-form") { event.preventDefault(); submitEmailLogin(event.target); }
   if (event.target.id === "age-form") { event.preventDefault(); submitAge(event.target); }
   if (event.target.id === "character-form") { event.preventDefault(); createCharacter(event.target); }
   if (event.target.id === "oc-import-form") { event.preventDefault(); submitOcImport(event.target); }
@@ -3224,6 +4400,27 @@ document.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("click", (event) => {
+  if (event.target.classList?.contains("character-picker-layer")) { closeCharacterPicker(); return; }
+  const pickerAction = event.target.closest('[data-action]')?.dataset.action;
+  if (pickerAction === 'add-character' && !state.busy && state.characterManagement?.available_slots > 0) { beginCharacterCreation(); return; }
+  if (pickerAction === 'cancel-character-creation' && !state.busy) { captureCharacterCreationDraft(); state.pendingTranscript = state.characterDrafts.get(characterId())?.text ?? state.pendingTranscript; state.route = state.characterCreationOrigin || 'chat'; state.characterCreationOrigin = null; render(); return; }
+  if (pickerAction === 'manage-character' && !state.busy) { const target = event.target.closest('[data-action]'); manageCharacterLifecycle(target.dataset.characterId, target.dataset.lifecycle); return; }
+  if (pickerAction === 'delete-character' && !state.busy) { requestCharacterDeletion(event.target.closest('[data-action]').dataset.characterId); return; }
+  if (pickerAction === 'close-character-picker') { closeCharacterPicker(); return; }
+  if (pickerAction === 'open-character-picker' && canOpenCharacterPicker()) {
+    state.chatMenuOpen = false;
+    state.characterPickerOpen = true;
+    render();
+    app.querySelector('[data-action="close-character-picker"]')?.focus();
+    return;
+  }
+  if (pickerAction === 'select-character' && canOpenCharacterPicker()) {
+    const id = event.target.closest('[data-action]').dataset.characterId;
+    state.characterPickerOpen = false;
+    if (id === characterId()) closeCharacterPicker();
+    else switchCharacter(id).then(() => app.querySelector('[data-action="open-character-picker"]')?.focus());
+    return;
+  }
   const filterButton = event.target.closest("[data-timeline-filter]");
   if (filterButton) { setTimelineFilter(filterButton.dataset.timelineFilter); return; }
   const templateButton = event.target.closest("[data-template]");
@@ -3233,6 +4430,101 @@ document.addEventListener("click", (event) => {
   }
 });
 
+function canOpenCharacterPicker() {
+  return !state.busy || Boolean(state.chatSendOperation && state.chatSendOperation.character === state.character);
+}
+
+function captureCharacterCreationDraft() {
+  if (state.route !== 'character') return;
+  const form = app.querySelector('#character-form');
+  if (!form) return;
+  state.characterCreationDraft = Object.fromEntries([...form.querySelectorAll('[name]')].map(field => [field.name, {value:field.value,checked:field.checked}]));
+}
+
+function beginCharacterCreation() {
+  const input = app.querySelector('[name="message"]');
+  if (characterId()) state.characterDrafts.set(characterId(), {text:input?.value ?? state.pendingTranscript,contextImageAsset:state.contextImageAsset,contextImagePreviewUrl:state.contextImagePreviewUrl,asrFile:state.asrFile});
+  state.characterCreationOrigin = state.route;
+  state.characterPickerOpen = false;
+  state.route = 'character';
+  render();
+}
+
+function clearArchivedCharacterView() {
+  state.character = null;
+  state.conversation = null;
+  for (const key of ['messages','candidates','assets','timeline']) state[key] = [];
+  for (const key of ['worldState','referenceImageAsset','referenceRightsReview','referenceImageFile','imageJob','generatedImage','lastTtsJob','asrJob','asrFile','contextImageAsset','contextImagePreviewUrl','selectedCandidate','memoryRefsPanel','memoryThreads','revisingEvent','cardSheet','profileDraft','personaRestore','preferences','chatSendOperation']) state[key] = null;
+  state.pendingTranscript = '';
+  state.asrEdit = '';
+  if (state.messageAudioStream) { state.messageAudioStream.controller.abort(); state.messageAudioStream.player.stopAll(); state.messageAudioStream = null; }
+  for (const audio of app.querySelectorAll('.voice-audio')) audio.pause();
+}
+
+async function refreshCharacterManagement() {
+  const token = bearerToken();
+  const payload = await api("/characters");
+  if (bearerToken() !== token) return;
+  state.characters = payload.characters ?? [];
+  state.characterManagement = payload.character_management ?? null;
+}
+
+async function manageCharacterLifecycle(id, action) {
+  const target = state.characters.find(item => item.character_id === id);
+  if (!target || !['archive', 'restore'].includes(action) || !state.characterManagement?.lifecycle_enabled) return;
+  if (callClient || state.asrRecording) { setToast("请先结束通话或录音。"); return; }
+  if (action === 'archive' && !window.confirm(`归档${target.name || '角色'}？历史保留，归档后停止互动并释放名额。`)) return;
+  const token = bearerToken();
+  setBusy(true);
+  try {
+    await api(`/characters/${encodeURIComponent(id)}/${action}`, {method:'POST',idempotent:uuid(),body:{expected_version:target.version}});
+    if (bearerToken() !== token) return;
+    await refreshCharacterManagement();
+    if (characterId() === id && action === 'archive') {
+      const next = state.characters.find(item => item.status === 'ACTIVE');
+      state.characterPickerOpen = false;
+      if (next) await switchCharacter(next.character_id);
+      else { clearArchivedCharacterView(); state.route = 'character'; state.characterPickerOpen = true; }
+    }
+    if (action === 'restore' && !characterId()) { state.characterPickerOpen = false; await switchCharacter(id); }
+    setToast(action === 'archive' ? '角色已归档。' : '角色已恢复。');
+  } catch (error) { if (bearerToken() === token) setToast(serverMessage(error)); }
+  finally { if (bearerToken() === token) setBusy(false); }
+}
+
+async function requestCharacterDeletion(id) {
+  const target = state.characters.find(item => item.character_id === id);
+  if (!target || !state.characterManagement?.lifecycle_enabled) return;
+  if (callClient || state.asrRecording) { setToast('请先结束通话或录音。'); return; }
+  const token = bearerToken();
+  setBusy(true);
+  try {
+    const {impact} = await api(`/characters/${encodeURIComponent(id)}/deletion-impact`);
+    if (bearerToken() !== token) return;
+    const c = impact.counts;
+    if (!window.confirm(`申请删除${target.name || '角色'}？\n直接关联：会话 ${c.conversations}，消息 ${c.messages}，手记 ${c.journals}，活动 ${c.activities}，媒体 ${c.media_assets}。\n另有直接引用手记 ${c.referencing_journals}，共享授权 ${c.active_share_grants}。以上不是全部传递影响。提交后立即停止互动，永久清理需后台完成。`)) return;
+    await api(`/characters/${encodeURIComponent(id)}/deletion`, {method:'POST',idempotent:uuid(),body:{expected_version:impact.expected_version,confirm:true}});
+    if (bearerToken() !== token) return;
+    if (characterId() === id) { clearArchivedCharacterView(); state.route = 'character'; }
+    state.characterPickerOpen = false;
+    setToast('删除申请已提交，角色已停用，永久清理待完成。');
+    try { await refreshCharacterManagement(); } catch { setToast('删除申请已提交，角色已停用；列表刷新失败，请稍后重试。'); }
+  } catch (error) { if (bearerToken() === token) setToast(serverMessage(error)); }
+  finally { if (bearerToken() === token) setBusy(false); }
+}
+
+function renderCharacterPicker() {
+  const characters = [...state.characters.filter(item => item.character_id !== characterId()), ...(state.character ? [state.character] : [])].filter(item => item.status === "ACTIVE");
+  const deleteButtons = state.characterManagement?.lifecycle_enabled ? state.characters.filter(item => ['ACTIVE','ARCHIVED'].includes(item.status)).map(item => `<button type="button" class="apricot-setting" data-action="delete-character" data-character-id="${escapeHtml(item.character_id)}">申请删除 ${escapeHtml(item.name || '角色')}</button>`).join('') : '';
+  return `<div class="sheet-layer character-picker-layer"><section id="character-picker-dialog" class="sheet apricot-chat-menu" role="dialog" aria-modal="true" aria-labelledby="character-picker-title"><header><h2 id="character-picker-title">切换角色</h2><button type="button" class="icon-btn apricot-menu-close" data-action="close-character-picker" aria-label="关闭角色选择">${prototypeIcon('x',22)}</button></header><div class="apricot-chat-menu-items">${characters.map(item => `<button type="button" class="apricot-setting" data-action="select-character" data-character-id="${escapeHtml(item.character_id)}" aria-pressed="${item.character_id === characterId()}"><span>${escapeHtml(item.name || "未命名角色")}</span>${item.character_id === characterId() ? '<span>当前</span>' : ''}</button>`).join('')}${state.characterManagement?.available_slots > 0 ? '<button type="button" class="apricot-setting" data-action="add-character">创建新角色</button>' : ''}${state.characterManagement?.lifecycle_enabled ? state.characters.filter(item => ['ACTIVE','ARCHIVED'].includes(item.status)).map(item => `<button type="button" class="apricot-setting" data-action="manage-character" data-character-id="${escapeHtml(item.character_id)}" data-lifecycle="${item.status === 'ACTIVE' ? 'archive' : 'restore'}" ${item.status === 'ARCHIVED' && !state.characterManagement.available_slots ? 'disabled' : ''}>${item.status === 'ACTIVE' ? '归档' : '恢复'} ${escapeHtml(item.name || '角色')}</button>`).join('') : ''}${deleteButtons}</div></section></div>`;
+}
+
+function closeCharacterPicker() {
+  state.characterPickerOpen = false;
+  render();
+  app.querySelector('[data-action="open-character-picker"]')?.focus();
+}
+
 function closeChatMenu({ restoreFocus = true } = {}) {
   if (!state.chatMenuOpen) return;
   state.chatMenuOpen = false;
@@ -3241,6 +4533,16 @@ function closeChatMenu({ restoreFocus = true } = {}) {
 }
 
 document.addEventListener('keydown', event => {
+  if (state.characterPickerOpen) {
+    if (event.key === 'Escape') { event.preventDefault(); closeCharacterPicker(); }
+    if (event.key === 'Tab') {
+      const buttons = [...app.querySelectorAll('#character-picker-dialog button:not(:disabled)')];
+      const first = buttons[0], last = buttons.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    }
+    return;
+  }
   if (!state.chatMenuOpen) return;
   if (event.key === 'Escape') {
     event.preventDefault();
@@ -3258,6 +4560,48 @@ document.addEventListener("click", (event) => {
   const button = event.target.closest("[data-action]");
   if (!button || state.busy) return;
   const action = button.dataset.action;
+  if (action === "email-resend") { submitEmailLogin(button.form, true); return; }
+  if (action === "email-change") { state.emailLogin.challengeId = null; state.emailLogin.error = ""; render(); return; }
+  if(action==='room-voice-unavailable'){setToast('房间语音暂不可用，请稍后再试。');return;}
+  if(action==='room-voice-start'){startRoomVoice();return;}
+  if(action==='room-voice-end'){endRoomVoice();return;}
+  if(action.startsWith('room-voice-')){controlRoomVoice(action.slice('room-voice-'.length));return;}
+  if(action==='room-list'){closeChatMenu({restoreFocus:false});leaveRoom(true);return;}
+  if(action==='room-back'){leaveRoom();return;}
+  if(action==='room-detail'){openRooms(button.dataset.roomId);return;}
+  if(action==='room-more'){moreRooms();return;}
+  if(action==='room-create-screen'){const view=state.roomView;if(view){view.creating=true;view.selected=[];render();}return;}
+  if(action==='room-select-member'){const view=state.roomView,id=button.dataset.characterId;if(view&&!view.busy){view.selected=view.selected.includes(id)?view.selected.filter(x=>x!==id):view.selected.length<3?[...view.selected,id]:view.selected;render();}return;}
+  if(action==='room-create'){mutateRoom('create');return;}
+  if(action==='room-stop'){mutateRoom('stop');return;}
+  if(action==='room-refresh'){refreshRoom();return;}
+  if(action==='room-members'){setToast('成员已固定：'+state.roomView.room.participant_ids.map(id=>state.characters.find(c=>c.character_id===id)?.name??'角色').join('、'));return;}
+  if(action==='room-mode'){const view=state.roomView;if(view&&!view.busy){view.mode=button.dataset.mode;render();}return;}
+  if(action==='room-mention'){const view=state.roomView,id=button.dataset.characterId;if(view&&!view.busy){view.mentioned=view.mentioned.includes(id)?view.mentioned.filter(x=>x!==id):[...view.mentioned,id];render();}return;}
+  if(action==='sharing-open'){openSharing();return;}
+  if(action==='sharing-back'){state.shareView=null;state.route='assets';render();return;}
+  if(action==='sharing-create'){mutateSharing();return;}
+  if(action==='sharing-revoke'){mutateSharing(button.dataset.grantId);return;}
+  if (action === 'journal-more') { loadMoreJournals(); return; }
+  if(action==='journal-job-reset'){const view=state.journalView;if(view&&!['PENDING','RUNNING'].includes(view.job?.state)){view.job=null;view.generateAttempt=null;state.journalJobs.delete(journalJobKey(view));prepareJournalSources();}return;}
+  if(action==='room-journal'){const roomId=state.roomView?.room?.room_id;if(roomId){endRoomVoice();openJournal(null,{roomId});loadJournalCapability();}return;}
+  if(action==='activity-journal'){const activityId=state.activityView?.activity?.activity_id;if(activityId){openJournal(null,{activityId});loadJournalCapability();}return;}
+  if(action==='journal-sources-more'){loadMoreJournalSources();return;}
+  if(action==='journal-sources'){prepareJournalSources();return;}
+  if(action==='journal-generate'){generateJournal();return;}
+  if(action==='journal-job-refresh'){refreshJournalJob();return;}
+  if(action==='journal-job-cancel'){refreshJournalJob(true);return;}
+  if (action === 'journal-list') { openJournal();loadJournalCapability(); return; }
+  if (action === 'journal-detail') { openJournal(button.dataset.entryId); return; }
+  if (action === 'journal-back') { const view=state.journalView;window.clearTimeout(view?.jobTimer);state.journalView=null;state.route=view?.roomId?'room':view?.activityId?'activities':'assets';render();if(view?.roomId)refreshRoom();else if(view?.activityId)scheduleChainPoll(state.activityView);return; }
+  if (action === 'journal-save') { saveJournalDraft(); return; }
+  if (action === 'journal-reload') { const view=state.journalView; if(view?.entry) { if(window.confirm('放弃未保存的草稿，重新读取服务端版本？')) {state.journalDrafts.delete(journalDraftKey(view,view.entry.entry_id));openJournal(view.entry.entry_id);} } return; }
+  if (action === 'open-chat') { state.route = 'chat'; render(); return; }
+  if(action==='activity-selection'){const view=state.activityView;if(view&&activityViewCurrent(view)&&['COMPLETED','CANCELLED','EXPIRED','INVALIDATED'].includes(view.activity?.state)){view.activity=null;view.error='';render();}return;}
+  if (action === 'open-activities') { closeChatMenu({ restoreFocus: false }); openActivities(); return; }
+  if (action === 'start-activity') { mutateActivity(null, {}, button.dataset.contentId); return; }
+  if (action === 'activity-action') { mutateActivity(button.dataset.activityAction, button.dataset.answer !== undefined ? { answer: Number(button.dataset.answer) } : button.dataset.choiceId !== undefined ? { choice_id: button.dataset.choiceId } : {}); return; }
+
   const secondaryRoutes = { 'open-character-profile':'character-profile', 'open-persona-versions':'persona-versions', 'open-data':'data', 'open-safety':'safety', 'open-notifications':'notifications', 'open-subscription':'subscription', 'open-proactive':'proactive', 'open-world-state':'world-state', 'open-plans':'plans', 'open-candidate':'candidate' };
   const destination = secondaryRoutes[action];
   if (destination && state.route !== destination) state.secondaryParents[destination] = state.route;
@@ -3276,13 +4620,14 @@ document.addEventListener("click", (event) => {
   if (action !== "open-chat-menu" && state.chatMenuOpen) closeChatMenu({ restoreFocus: false });
   if (action === "open-home") { state.route = "home"; render(); }
   if (action === "open-profile") { state.route = "profile"; render(); }
-  if (action === "open-chat-menu") { document.activeElement?.blur(); state.chatMenuOpen = true; render(); app.querySelector('.apricot-chat-menu [data-action="close-chat-menu"]')?.focus(); }
+  if (action === "open-chat-menu") { document.activeElement?.blur(); state.chatMenuOpen = true; render(); loadActivityCapability(); loadRoomCapability(); app.querySelector('.apricot-chat-menu [data-action="close-chat-menu"]')?.focus(); }
   if (action === "close-chat-menu") app.querySelector('[data-action="open-chat-menu"]')?.focus();
   if (action === "latest-memory-refs") { const m = [...state.messages].reverse().find(m => (m.actor ?? m.role)?.toUpperCase() === "ASSISTANT"); if (m) openMemoryReferences(messageId(m)); else setToast("还没有可以查看的回复。"); }
   if (action === "share-moment") { state.route = "chat"; render(); app.querySelector("#context-image-file")?.click(); }
   if (action === "remember-in-chat") { state.route = "chat"; render(); setToast("把想记住的小事说给他听，候选回忆仍由你确认。"); }
   if (action === "focus-home-memories") app.querySelector(".apricot-lower")?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
   if (action === "retry-bootstrap") bootstrap();
+  if (action === 'revoke-chat-grant') api('/chat-provider-grants/revoke', {method:'POST',body:{}}).then(() => setToast('已撤回待发送的授权')).catch(error => setToast(serverMessage(error)));
   if (action === "trial-logout") logoutTrial();
   if (action === "submit-notices") submitNotices();
   if (action === "reload-age") refreshAge().then(() => render()).catch((error) => setToast(serverMessage(error)));
@@ -3324,7 +4669,23 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "toggle-theme") { state.theme = state.theme === "day" ? "night" : "day"; render(); }
-  if (action === "open-assets") { state.route = "assets"; render(); }
+  if (action === "open-assets") {
+    state.route = "assets";
+    const loading = loadMemoryThreads();
+    render();
+    loading.then(() => { if (state.route === "assets") render(); });
+  }
+  if (action === "toggle-memory-thread") loadMemoryThreadDetail(button.dataset.threadId);
+  if (action === "memory-thread-more") { setBusy(true); loadMemoryThreads(true).finally(() => setBusy(false)); }
+  if (action === "memory-thread-more-entries") loadMemoryThreadDetail(state.memoryThreads?.detail?.thread.thread_id, true);
+  if (action === "memory-thread-source") openMemoryThreadSource(button.dataset.messageId);
+  if (action === "memory-topic-source") openMemoryThreadSource(button.dataset.messageId, true);
+  if (action === "toggle-memory-topic" && state.memoryThreads) {
+    const view = state.memoryThreads;
+    view.openTopic = view.openTopic === button.dataset.topicKey ? null : button.dataset.topicKey;
+    view.source = null;
+    render();
+  }
   if (action === "toggle-memory-review") {
     state.memoryReviewExpanded = !state.memoryReviewExpanded;
     render();
@@ -3351,6 +4712,8 @@ document.addEventListener("click", (event) => {
   if (action === "open-notifications") openNotifications();
   if (action === "read-notification") markNotificationRead(button.dataset.notificationId);
   if (action === "open-data") openDataCenter();
+  if (action === "enable-trial-behavior") setTrialBehavior(true);
+  if (action === "disable-trial-behavior") setTrialBehavior(false);
   if (action === "refresh-last-complaint") refreshLastComplaint();
   if (action === "report-latest-assistant-message") reportLatestAssistantMessage();
   if (action === "praise-latest-assistant-message") {
@@ -3441,7 +4804,8 @@ document.addEventListener("click", (event) => {
   if (action === "submit-event-revision") submitEventRevision(button.dataset.eventId, Number(button.dataset.expectedVersion));
   if (action === "delete-event") deleteLifeEventAction((state.timeline ?? []).find((entry) => entry.entry_type === "LIFE_EVENT" && String(entry.event_id) === button.dataset.eventId));
   if (action === "delete-asset") deleteAsset(state.assets.find((asset) => String(assetId(asset)) === button.dataset.assetId));
-  if (action === "revise-asset") reviseTimelineAsset((state.timeline ?? []).find((entry) => String(entry.asset_id) === button.dataset.assetId));
+  if (action === "revise-asset") reviseTimelineAsset((state.timeline ?? []).find((entry) => String(entry.asset_id) === button.dataset.assetId)
+    ?? state.assets.find((asset) => String(assetId(asset)) === button.dataset.assetId));
   if (action === "refresh-deletion") refreshDeletionJob();
   if (action === "synthesize-message-audio") synthesizeMessageAudio(state.messages.find((message) => String(messageId(message)) === button.dataset.messageId));
   if (action === "toggle-message-audio") toggleMessageAudio(button.dataset.messageId);

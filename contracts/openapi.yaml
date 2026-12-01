@@ -10,6 +10,45 @@ servers:
 security:
   - syntheticBearer: []
 paths:
+  /api/v1/rooms/{room_id}/summaries:
+    parameters:
+      - { in: path, name: room_id, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: 查看房间摘要元数据（无正文）
+      responses:
+        '200': { description: 房间摘要元数据 }
+        '404': { description: 房间不可访问或开发门禁关闭 }
+    post:
+      summary: 显式生成经审核的房间非事实摘要
+      description: 仅开发显式注入roomSummary provider，供应商调用在事务外；相同幂等键不重复生成，已失败或失效请求拒绝重做。
+      parameters:
+        - { in: header, name: Idempotency-Key, required: true, schema: { type: string, maxLength: 128 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sources, expected_epoch]
+              properties:
+                expected_epoch: { type: integer, minimum: 1 }
+                sources:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [message_id, version]
+                    properties:
+                      message_id: { type: string, format: uuid }
+                      version: { type: integer, minimum: 1 }
+      responses:
+        '201': { description: 已持久化摘要元数据，不返回正文 }
+        '400': { description: 来源版本或幂等输入非法 }
+        '409': { description: 来源或epoch冲突、请求已使用或审核拒绝 }
+        '503': { description: 未配置摘要生成器 }
   /health:
     get:
       summary: 本地服务健康检查
@@ -23,6 +62,84 @@ paths:
       security: []
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
+  /api/v1/chat-provider-grants:
+    post:
+      summary: 为已核准的本次普通文字发送签发短期授权
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversation_id, text, notice_version]
+              properties:
+                conversation_id: { type: string, format: uuid }
+                text: { type: string }
+                notice_version: { type: string }
+      responses:
+        '200': { description: 当前安全响应在本地提供，无需供应商授权 }
+        '201': { description: 授权已绑定账号、会话、文本摘要和告知版本，有效期两分钟, content: { application/json: { schema: { type: object, required: [grant_id], properties: { grant_id: { type: string, format: uuid } } } } } }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/chat-provider-grants/revoke:
+    post:
+      summary: 撤回当前账号所有尚可派发的模型授权
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/auth/email-challenges:
+    post:
+      summary: 发送邮箱一次性验证码
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200': { description: 返回 challenge_id 和 expires_in }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/auth/email-sessions:
+    post:
+      summary: 验证邮箱并登录或注册
+      description: 持有旧邀请会话时可附带有效旧凭据，将邮箱绑定到原账号。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, challenge_id, code]
+              properties:
+                email: { type: string, format: email }
+                challenge_id: { type: string, format: uuid }
+                code: { type: string, pattern: '^[0-9]{6}$', writeOnly: true }
+                legacy_refresh_token: { type: string, writeOnly: true }
+      responses:
+        '201': { description: 返回账号、年龄状态及会话令牌 }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/auth/email-sessions/refresh:
+    post:
+      summary: 轮换邮箱登录会话
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string, writeOnly: true }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '401': { $ref: '#/components/responses/Error' }
   /api/v1/auth/trial-sessions:
     post:
       summary: 用运营线下签发的邀请码和初始口令创建封闭试用会话
@@ -151,6 +268,26 @@ paths:
         '201': { $ref: '#/components/responses/JsonResponse' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+  /api/v1/development/offer-events:
+    post:
+      summary: 记录开发沙箱报价曝光或购买点击
+      description: 仅本地 PostgreSQL 合成账户使用。价格、币种与周期由服务端目录写入。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sku, exposure_id, event_type]
+              properties:
+                sku: { type: string }
+                exposure_id: { type: string, format: uuid }
+                event_type: { type: string, enum: [offer_viewed, checkout_clicked] }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /api/v1/checkout-sessions:
     post:
       summary: 创建订阅下单会话
@@ -166,6 +303,7 @@ paths:
               properties:
                 sku: { type: string, enum: [qiyu_public_monthly_v1, qiyu_public_quarterly_v1] }
                 auto_renew: { type: boolean, default: false }
+                development_exposure_id: { type: string, format: uuid, description: 开发沙箱可选曝光关联键 }
       responses:
         '201': { $ref: '#/components/responses/JsonResponse' }
         '400': { $ref: '#/components/responses/Error' }
@@ -173,7 +311,7 @@ paths:
   /api/v1/callbacks/payments/development-simulated:
     post:
       summary: 开发模拟渠道支付回调（HMAC 验签）
-      description: 仅本地开发。请求头 X-Qiyu-Payment-Signature 必须等于 HMAC-SHA256(QIYU_DEV_PAYMENT_SECRET, body)。事件经验签后进入订阅状态机；APPLIED 且属于发放事件时按周期入账权益（图片按张、语音按秒）。未知/不一致事件进入隔离，不发放权益。
+      description: 仅本地开发。请求头 X-Qiyu-Payment-Signature 必须等于 HMAC-SHA256(QIYU_DEV_PAYMENT_SECRET, body)。经验签的模拟首付退款可一并传 refund_ref、refund_amount_fen 和 refund_currency，金额为分且币种为 CNY。旧回调没有金额时只计退款订单。未知或不一致事件进入隔离。
       security: []
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       responses:
@@ -243,10 +381,10 @@ paths:
           application/json:
             schema:
               type: object
-              required: [date_of_birth, confirmed_18_plus]
+              required: [date_of_birth]
               properties:
                 date_of_birth: { type: string, format: date }
-                confirmed_18_plus: { type: boolean }
+                confirmed_18_plus: { type: boolean, description: '旧模式必须为 true；邮箱模式按申报的生日判断。' }
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
         '400': { $ref: '#/components/responses/Error' }
@@ -266,9 +404,120 @@ paths:
       summary: 查询开发年龄状态、最小原因码、增强核验等待态与允许动作
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
+  /api/v1/activities:
+    get:
+      summary: 读取角色当前未结束活动以恢复页面
+      parameters:
+        - { name: character_id, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      summary: 创建单角色互动活动
+      description: 当前仅QIYU_ACTIVITIES=enabled的合成开发账户可创建；内容包尚未审核，不对邀请码试用开放。服务端按content_id选择内容并提前锁定二选一答案。每角色仅一个未终结活动。
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [character_id, type, content_id]
+              properties:
+                character_id: { type: string }
+                type: { type: string, enum: [CHOICE, CLUES, CHAIN, STORY] }
+                content_id: { type: string }
+              additionalProperties: false
+      responses:
+        '201': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/activities/{activityId}:
+    get:
+      summary: 查看本人活动公共检查点
+      description: 不返回未揭晓答案或内部内容快照；关闭创建开关不关闭既有记录读取。
+      parameters:
+        - { name: activityId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/activities/{activityId}/actions:
+    post:
+      summary: 提交活动动作
+      description: expected_version负责并发，client_action_id负责动作幂等；用户不可提交CHARACTER_LINE。剧情content_version保留内容包的字符串或整数版本，与活动整数version及expected_version独立；CHOOSE使用payload.choice_id，完成后仅显式SAVE_MEMENTO保存虚构纪念卡，不写入真实记忆。接龙用户句持久入队后返回202及job；仅显式注入生成与审核服务的进程自动执行，默认不调用供应商。
+      parameters:
+        - { name: activityId, in: path, required: true, schema: { type: string } }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_action_id, expected_version, action]
+              properties:
+                client_action_id: { type: string, minLength: 1, maxLength: 128 }
+                expected_version: { type: integer, minimum: 1 }
+                action: { type: string, enum: [START, PAUSE, RESUME, CANCEL, ANSWER, GUESS, REVEAL, USER_LINE, CHOOSE, SAVE_MEMENTO] }
+                payload: { type: object }
+              additionalProperties: false
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '202': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/share-grants:
+    get:
+      summary: 列出当前账户共享授权元数据（不含原文）
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+    post:
+      summary: 显式共享精确来源版本
+      description: 仅开发房间开关启用且非trial开放，target_character_id与target_room_id必须二选一；拒绝任何服务端可信字段。
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [source_type, source_id, expected_source_version]
+              properties:
+                source_type: { type: string, enum: [MESSAGE, RELATIONSHIP_ASSET, ROOM_MESSAGE] }
+                source_id: { type: string }
+                expected_source_version: { type: integer, minimum: 1 }
+                target_character_id: { type: string }
+                target_room_id: { type: string }
+              oneOf:
+                - required: [target_character_id]
+                - required: [target_room_id]
+      responses:
+        '201': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/share-grants/{grantId}/revoke:
+    post:
+      summary: 撤销授权并使在途房间输出失效
+      parameters:
+        - { name: grantId, in: path, required: true, schema: { type: string } }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version]
+              properties:
+                expected_version: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/v1/characters:
     post:
-      summary: 创建当前账户的唯一活跃角色
+      summary: 创建当前账户的活跃角色
+      description: 默认限一个活跃角色。数据库应用083且QIYU_THREE_CHARACTERS=enabled、并满足以下任一条件时上限三名：账户列入QIYU_THREE_CHARACTER_ACCOUNTS，或已通过邮箱认证且QIYU_THREE_CHARACTER_EMAIL_ROLLOUT=enabled；满额返回409 CHARACTER_CAPACITY_REACHED。关闭开关不删除已有角色。
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true
@@ -302,6 +551,7 @@ paths:
         '428': { $ref: '#/components/responses/Error' }
     get:
       summary: 查询本人角色列表
+      description: 返回characters及character_management（active_capacity、active_count、available_slots、lifecycle_enabled）。容量按三角色总开关、账号灰度名单和已启用的全邮箱发布范围计算；关闭多角色开关后仍返回全部既有角色，可用名额最低为0。名额是展示快照，创建和恢复仍在账户锁内重新核验。
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
         '401': { $ref: '#/components/responses/Error' }
@@ -396,6 +646,98 @@ paths:
         '200': { $ref: '#/components/responses/JsonResponse' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/characters/{characterId}/deletion-impact:
+    get:
+      summary: 查看角色删除影响
+      description: 仅在角色生命周期开关启用时返回本人角色的直接关联数据、直接引用手记及有效共享授权的数量和版本；数量不覆盖全部传递依赖，不能视为完整删除影响总量。此接口不发起删除。跨账户及不存在的角色均返回 404。
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/characters/{characterId}/deletion:
+    post:
+      summary: 请求永久删除角色
+      description: 在角色生命周期开关启用时登记删除任务并立即停用角色；物理清理异步执行，202 不代表清理已完成。跨账户或不存在的角色返回 404。
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_version, confirm]
+              additionalProperties: false
+              properties:
+                expected_version: { type: integer, minimum: 1 }
+                confirm: { type: boolean, enum: [true] }
+      responses:
+        '202': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/characters/{characterId}/archive:
+    post:
+      summary: 归档本人角色
+      description: >-
+        仅在 QIYU_CHARACTER_LIFECYCLE=enabled 时开放；默认关闭并返回404 ROUTE_NOT_FOUND。
+        归档释放活跃槽位并结束普通通话；归档提交后关闭本实例对应的原生实时连接并结算。跨实例连接仍由撤销校验失效。
+        expected_version 必须匹配当前角色版本；实际状态变更递增版本，相同状态不递增。
+        跨账户与不存在对象统一404 RESOURCE_NOT_FOUND。状态冲突返回409 VERSION_CONFLICT、CHARACTER_NOT_ACTIVE、CHARACTER_BUSY或CHARACTER_CAPACITY_REACHED。
+        沿用 Idempotency-Key 重放规则。成功返回 character 对象。
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_version]
+              properties:
+                expected_version: { type: integer }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/characters/{characterId}/restore:
+    post:
+      summary: 恢复本人已归档角色
+      description: >-
+        仅在 QIYU_CHARACTER_LIFECYCLE=enabled 时开放；默认关闭并返回404 ROUTE_NOT_FOUND。
+        恢复重新检查容量；默认一名，三角色总开关开启，且账号在灰度名单内或属于已开启全量发布的邮箱账号时三名，满额返回 CHARACTER_CAPACITY_REACHED。
+        expected_version 必须匹配当前角色版本；实际状态变更递增版本，相同状态不递增。
+        跨账户与不存在对象统一404 RESOURCE_NOT_FOUND。状态冲突返回409 VERSION_CONFLICT、CHARACTER_NOT_ACTIVE、CHARACTER_BUSY或CHARACTER_CAPACITY_REACHED。
+        沿用 Idempotency-Key 重放规则。成功返回 character 对象。
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_version]
+              properties:
+                expected_version: { type: integer }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
   /api/v1/characters/{characterId}/persona-versions/{personaVersion}/restore:
@@ -520,9 +862,10 @@ paths:
                 content:
                   type: object
                   properties: { text: { type: string, maxLength: 4000 } }
+                grant_id: { type: string, format: uuid, description: 允许训练的邮箱文字聊天需要本次发送的授权 }
                 attachments:
                   type: array
-                  maxItems: 4
+                  maxItems: 5
                   items:
                     type: object
                     required: [asset_id, purpose]
@@ -974,6 +1317,12 @@ paths:
   /api/v1/memory-candidates:
     get:
       summary: 获取当前账户未处理、未过期候选记忆
+      description: V3 修订候选返回 revision_target（旧资产 ID 与展示文本）；目标或来源失效时不再展示该候选。
+      parameters:
+        - name: character_id
+          in: query
+          description: 可选角色归属筛选；允许查看本人归档角色，其他账户或已删除角色返回404。省略保留账户级数据管理视图。
+          schema: { type: string }
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
   /api/v1/memory-candidates/{candidateId}/confirm:
@@ -981,7 +1330,16 @@ paths:
       summary: 用户原样确认候选并创建 ACTIVE 资产
       description: life_event 类型候选确认时在同一事务内创建资产与 life_events 事件投影，响应返回 candidate/asset/event；不默认创建任何提醒（事件级跟进许可是 A2 范围）。六项能力开发开关 LIFE_EVENTS 关闭时 life_event 走通用资产确认，不建事件投影。
       parameters: [ { $ref: '#/components/parameters/CandidateId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
-      requestBody: { $ref: '#/components/requestBodies/ExpectedVersion' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_version]
+              properties:
+                expected_version: { type: integer, minimum: 1 }
+                accept_revision: { type: boolean, description: 修订候选须显式传 true 才能替换旧资产 }
       responses:
         '201': { $ref: '#/components/responses/JsonResponse' }
         '403': { $ref: '#/components/responses/Error' }
@@ -1003,6 +1361,7 @@ paths:
                 expected_version: { type: integer, minimum: 1 }
                 display_text: { type: string, minLength: 1 }
                 normalized_value: { type: object, additionalProperties: true }
+                accept_revision: { type: boolean, description: 修订候选须显式传 true 才能替换旧资产 }
                 life_event:
                   type: object
                   required: [domain, event_kind, title]
@@ -1132,6 +1491,7 @@ paths:
               type: object
               required: [template_version, support_mode]
               properties:
+                character_id: { type: string, description: 可选角色范围；跨账户或已删除角色返回 404 RESOURCE_NOT_FOUND，非活跃角色返回 409 CHARACTER_NOT_ACTIVE；绑定事件时必须与事件角色一致，否则 CHARACTER_SCOPE_MISMATCH；无事件时省略仅兼容唯一活跃角色。 }
                 template_version: { type: string, enum: [INTERVIEW_PREP_V1] }
                 support_mode: { type: string, enum: [PRACTICE_TOGETHER, BREAK_DOWN_STEPS, LISTEN_ONLY], description: 只听模式不生成待办 }
                 event_id: { type: string, nullable: true, description: 可选绑定已确认事件；已取消/已删除事件拒绝 }
@@ -1276,6 +1636,7 @@ paths:
               type: object
               required: [action_type, target_ref, idempotency_key]
               properties:
+                character_id: { type: string, description: 可选角色范围；跨账户或已删除角色返回 404 RESOURCE_NOT_FOUND，非活跃角色返回 409 CHARACTER_NOT_ACTIVE；归属由 target_ref 的计划确定，显式角色不一致返回 CHARACTER_SCOPE_MISMATCH。 }
                 action_type: { type: string, enum: [ACCEPT_PLAN] }
                 target_ref: { type: string }
                 target_version: { type: integer, minimum: 1, nullable: true }
@@ -1284,6 +1645,8 @@ paths:
       responses:
         '201': { $ref: '#/components/responses/JsonResponse' }
         '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/v1/action-requests/{actionId}:
     get:
       summary: 查询审批与执行状态（超时先查原 action 的唯一入口）
@@ -1352,6 +1715,54 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /api/v1/privacy/trial-behavior:
+    get:
+      summary: 查询封测试用统计开关
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: 设置封测试用统计开关
+      description: 封测 PostgreSQL 环境可用。默认关闭。关闭时同步清除当前账户的试用浏览和主动处理统计明细。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+                include_relationship_actions: { type: boolean, enum: [true], description: 与 enabled true 同时提交，明确同意记录确认及修订 }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/trial-behavior-events:
+    post:
+      summary: 记录已同意的封测浏览事件
+      description: 使用服务端接收时间。单条表单返回 accepted。批次最多 10 条并返回本次实际入库的 accepted_event_ids。关闭统计、重复事件、角色不可用或超限的事件不入库。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/TrialBehaviorEvent'
+                - type: object
+                  additionalProperties: false
+                  required: [events]
+                  properties:
+                    events:
+                      type: array
+                      minItems: 1
+                      maxItems: 10
+                      items: { $ref: '#/components/schemas/TrialBehaviorEvent' }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
   /api/v1/privacy/automatic-memory:
     get:
       summary: 查询当前账户自动记忆开关
@@ -1380,6 +1791,11 @@ paths:
     get:
       summary: 获取当前账户有效的自动记忆与用户确认关系资产
       description: origin 为 AUTOMATIC 或 USER_CONFIRMED（旧内存数据可能省略，视为用户确认）；到期资产不返回。
+      parameters:
+        - name: character_id
+          in: query
+          description: 可选角色归属筛选；允许查看本人归档角色，其他账户或已删除角色返回404。省略保留账户级数据管理视图。
+          schema: { type: string }
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
   /api/v1/memory-recall:
@@ -1387,11 +1803,106 @@ paths:
       summary: 获取仅当前账户 ACTIVE 资产的本地结构化召回结果
       responses:
         '200': { $ref: '#/components/responses/JsonResponse' }
+  /api/v1/memory-topics:
+    get:
+      summary: 查看当前角色仍有效的记忆专题
+      description: V3 active 开放。条目携带资产版本，可用时返回原话消息 ID。
+      parameters:
+        - { $ref: '#/components/parameters/MemoryThreadCharacter' }
+      responses:
+        '200':
+          description: 记忆专题及仍有效的条目
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [topics]
+                properties:
+                  topics:
+                    type: array
+                    items:
+                      type: object
+                      required: [topic_key, version, updated_at, entries]
+                      properties:
+                        topic_key: { type: string, enum: [communication, interests, goals, recent] }
+                        version: { type: string }
+                        updated_at: { type: string, format: date-time }
+                        entries:
+                          type: array
+                          items:
+                            type: object
+                            required: [asset_id, asset_version, display_text, message_id]
+                            properties:
+                              asset_id: { type: string, format: uuid }
+                              asset_version: { type: string }
+                              display_text: { type: string }
+                              message_id: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/memory-threads:
+    get:
+      summary: 按角色列出有效的自动事件线索
+      description: 仅对记忆 V3 active 账户开放。每条线索返回当前仍有效的阶段和来源，按线索 ID 倒序分页。
+      parameters:
+        - { $ref: '#/components/parameters/MemoryThreadCharacter' }
+        - { $ref: '#/components/parameters/MemoryThreadLimit' }
+        - { name: cursor, in: query, description: 上一页返回的线索 ID, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 线索页
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [threads, next_cursor]
+                properties:
+                  threads: { type: array, items: { $ref: '#/components/schemas/MemoryThread' } }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/memory-threads/{threadId}:
+    get:
+      summary: 查询事件线索和来源时间线
+      description: 来源不可用或不属于当前角色的记录不返回。游标来源已失效时可从首页重新读取。
+      parameters:
+        - { name: threadId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/MemoryThreadCharacter' }
+        - { $ref: '#/components/parameters/MemoryThreadLimit' }
+        - { name: cursor, in: query, description: 上一页返回的资产 ID, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 线索详情与阶段记录，最近表达在前
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [thread, entries, next_cursor]
+                properties:
+                  thread: { $ref: '#/components/schemas/MemoryThread' }
+                  linked_life_event:
+                    type: object
+                    nullable: true
+                    description: 有共同有效原话且事件名称吻合的唯一已确认事件。自动进展与已确认事件状态分别维护。
+                    required: [event_id, version]
+                    properties:
+                      event_id: { type: string, format: uuid }
+                      version: { type: string, pattern: '^[1-9][0-9]*$' }
+                  entries: { type: array, items: { $ref: '#/components/schemas/MemoryThreadEntry' } }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /api/v1/timeline:
     get:
       summary: 查询关系时间线
       description: 返回仍有效的确认和自动资产（最新在前）；自动资产 entry_type 为 AUTOMATIC_ASSET。被修订替代、已删除和到期版本不出现。
       parameters:
+        - name: character_id
+          in: query
+          description: 可选角色归属筛选；允许查看本人归档角色，其他账户或已删除角色返回404。省略保留账户级数据管理视图。
+          schema: { type: string }
         - name: filter
           in: query
           schema: { type: string, enum: [all, memory, commitment, boundary, event], default: all }
@@ -1545,6 +2056,7 @@ paths:
               type: object
               required: [type, title]
               properties:
+                character_id: { type: string, description: 可选角色范围；跨账户或已删除角色返回 404 RESOURCE_NOT_FOUND，非活跃角色返回 409 CHARACTER_NOT_ACTIVE；省略时仅唯一活跃角色可兼容，无角色保留账户事件；多角色省略返回 CHARACTER_SCOPE_REQUIRED。 }
                 type: { type: string, enum: [SUBSCRIBED_MORNING, SUBSCRIBED_EVENING, CONFIRMED_ANNIVERSARY, CONFIRMED_BIRTHDAY, CONFIRMED_APPOINTMENT, CONFIRMED_REALITY_ACTION] }
                 title: { type: string, maxLength: 80 }
                 due_at: { type: string, format: date-time }
@@ -1552,6 +2064,8 @@ paths:
       responses:
         '201': { $ref: '#/components/responses/JsonResponse' }
         '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/v1/proactive-events/{eventId}:
     delete:
       summary: 删除事件并取消未发送任务
@@ -1756,7 +2270,684 @@ paths:
         '200': { $ref: '#/components/responses/JsonResponse' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /api/v1/activities/catalog:
+    get:
+      summary: 获取开发体验活动目录
+      description: 仅显式 QIYU_ACTIVITIES 开启的合成开发账户可用；未配置持久生成器的接龙不在目录中。
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/activities/{activityId}/messages:
+    get:
+      summary: 读取已经发生的公开活动消息及来源标识
+      description: 只返回已提交且未删除、未撤销、未过期的消息。ACTIVITY 与 FICTION 分域；脚本旁白标为 SYSTEM。未揭晓答案不进入消息。
+      parameters:
+        - { name: activityId, in: path, required: true, schema: { type: string } }
+        - { name: after_seq, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 50 } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms:
+    get:
+      summary: 当前账户房间元数据分页
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+    post:
+      summary: 创建固定两至三个角色的开发房间
+      description: 仅 QIYU_ROOMS 显式开启的合成开发账户可用。成员必须活跃且属于当前账户。此阶段不启用真实供应商生成或语音。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [member_character_ids]
+              properties:
+                member_character_ids: { type: array, minItems: 2, maxItems: 3, uniqueItems: true, items: { type: string } }
+      responses:
+        '201': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms/{roomId}:
+    get:
+      summary: 读取房间及最近五十条有效房间消息
+      description: 只返回 ROOM_REAL 已提交消息，不读取私聊内容。当前为快照接口，SSE 补发接口尚未启用。
+      parameters:
+        - { name: roomId, in: path, required: true, schema: { type: string } }
+        - { name: turn_id, in: query, schema: { type: string, format: uuid }, description: 指定已受理轮次以获取last_turn终态及错误码，不返回租约或内部上下文。 }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms/{roomId}/messages:
+    post:
+      summary: 持久受理房间消息并撤销上一轮待发言安排
+      description: 确定性安全规则命中时停止房间轮次，返回固定支持信息并更新账户安全状态，不调模型。
+      parameters:
+        - { name: roomId, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_message_id, text]
+              properties:
+                client_message_id: { type: string }
+                text: { type: string, minLength: 1, maxLength: 4000 }
+                mode: { type: string, enum: [NATURAL, MENTION, DISCUSSION], default: NATURAL }
+                mentioned_character_ids: { type: array, uniqueItems: true, items: { type: string } }
+      responses:
+        '200': { description: 确定性安全响应，包含 safety.code、safety.mode、safety.text 和 room；不创建模型轮次 }
+        '202': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms/{roomId}/events:
+    get:
+      summary: 有界重放已持久房间事件
+      description: 返回text/event-stream，事件id为单调event_seq；每批结束发送room.replay.completed并关闭，客户端用next_after_seq或Last-Event-ID续取。事件类型包括room.created、message.committed、room.stopped、accepted、speaker.selected、reply.committed、turn.cancelled、turn.failed、turn.completed。轮次事件payload含turn_id；speaker.selected含speaker_id，reply.committed含message_id，turn.failed仅含稳定error_code，不含供应商异常正文。事件仅含公开标识与状态，不含正文/租约；客户端据事件刷新房间快照。早于最近1000事件保留窗返回410 SNAPSHOT_REQUIRED。
+      parameters:
+        - { name: roomId, in: path, required: true, schema: { type: string } }
+        - { name: after_seq, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: Last-Event-ID, in: header, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200': { description: 本批持久事件的SSE重放 }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms/{roomId}/stop:
+    post:
+      summary: 停止当前房间发言并撤销租约
+      parameters:
+        - { name: roomId, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_epoch]
+              properties:
+                expected_epoch: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms/catalog:
+    get:
+      summary: 查询当前开发进程的房间能力
+      description: generation_enabled只在本进程显式注入生成与审核服务时为true；voice_enabled仅在房间语音开发开关启用且ASR、生成、审核、TTS和声音授权解析器全部显式注入时为true。能力配置不代表真实供应商、音色或设备验收通过；无供应商默认值。
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/journal-active-job:
+    get:
+      summary: Recover the latest active journal job for the authenticated account and scope
+      parameters:
+        - in: query
+          name: character_id
+          schema: { type: string }
+        - in: query
+          name: room_id
+          schema: { type: string }
+        - in: query
+          name: activity_id
+          schema: { type: string }
+      description: Supply exactly one of character_id and room_id; activity_id additionally scopes a character's fiction job. Only jobs whose sources all belong to the activity are returned.
+      responses:
+        '200':
+          description: The latest pending or running job, or null.
+        '400':
+          description: Invalid scope.
+  /api/v1/journal-entries/catalog:
+    get:
+      summary: 查询当前开发进程的手记生成能力
+      description: 返回generation_enabled及可用来源类型；未配置生成器时不应展示可用生成按钮。
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/journal-entries:
+    get:
+      summary: List journal metadata for one owned character or room
+      description: Exactly one of character_id or room_id is required. Archived character and cancelled room records remain readable; listing never returns paragraph text.
+      parameters:
+        - { in: query, name: character_id, schema: { type: string } }
+        - { in: query, name: room_id, schema: { type: string, format: uuid } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { in: query, name: cursor, schema: { type: string }, description: Opaque next_cursor from the previous page }
+      responses:
+        '200':
+          description: Metadata only; no paragraphs, source references or generated text
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, next_cursor]
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      required: [entry_id, character_id, domain, state, version, created_at, updated_at]
+                      properties:
+                        entry_id: { type: string }
+                        character_id: { type: string, nullable: true }
+                        room_id: { type: string, format: uuid }
+                        scope: { type: string, enum: [ROOM] }
+                        domain: { type: string, enum: [PRIVATE_REAL, FICTION, ROOM_REAL] }
+                        state: { type: string, enum: [DRAFT, SAVED, NEEDS_REVIEW] }
+                        version: { type: integer }
+                        created_at: { type: string, format: date-time }
+                        updated_at: { type: string, format: date-time }
+                  next_cursor: { type: string, nullable: true }
+        '400': { description: Missing or ambiguous scope, or invalid limit/cursor }
+        '404': { description: Character or room not owned or unavailable }
+    post:
+      summary: 根据指定来源受理手账生成任务
+      description: 仅 QIYU_JOURNAL 开启的合成开发账户可用。character_id与room_id二选一；房间域为ROOM_REAL且只接收同房间有效ROOM_MESSAGE，角色生成消息不能认证为生活FACT。source_ids为source_type/source_id对象数组；版本与撤销代次由服务端解析。202仅表示持久受理，生成器须独立配置并经来源与审核验证。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_ids]
+              oneOf:
+                - required: [character_id]
+                  not: { required: [room_id] }
+                - required: [room_id]
+                  not: { required: [character_id] }
+              properties:
+                character_id: { type: string }
+                room_id: { type: string, format: uuid }
+                domain: { type: string, enum: [PRIVATE_REAL, FICTION, ROOM_REAL], description: Omitted defaults to ROOM_REAL for room scope and PRIVATE_REAL for character scope }
+                source_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items:
+                    type: object
+                    required: [source_type, source_id]
+                    properties:
+                      source_type: { type: string, enum: [MESSAGE, RELATIONSHIP_ASSET, LIFE_EVENT, ACTIVITY_MESSAGE, ROOM_MESSAGE] }
+                      source_id: { type: string }
+      responses:
+        '202': { $ref: '#/components/responses/JsonResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/journal-entries/{entryId}:
+    parameters:
+      - { name: entryId, in: path, required: true, schema: { type: string } }
+    get:
+      summary: 读取手账并实时复核来源
+      description: 失效来源对应段落正文返回 null，投影状态 NEEDS_REVIEW；不返回失效派生正文。
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      summary: 编辑或明确保存手账
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_version]
+              properties:
+                expected_version: { type: integer, minimum: 1 }
+                save: { type: boolean }
+                paragraphs:
+                  type: array
+                  items:
+                    type: object
+                    required: [kind, text, source_keys]
+                    properties:
+                      paragraph_id: { type: string }
+                      kind: { type: string, enum: [FACT, REFLECTION, USER_AUTHORED] }
+                      text: { type: string }
+                      source_keys: { type: array, items: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/companion-jobs/{jobId}:
+    get:
+      summary: 读取当前账户手账任务状态
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/companion-jobs/{jobId}/cancel:
+    post:
+      summary: 取消未终结任务并撤销旧生成租约
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody: { $ref: '#/components/requestBodies/ExpectedVersion' }
+      responses:
+        '200': { $ref: '#/components/responses/JsonResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/rooms/{roomId}/calls:
+    post:
+      summary: Room call create control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: roomId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/RoomCallIdempotencyKey'
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallCreateInput' } } }
+      responses:
+        '201':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallCreatedResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}:
+    get:
+      summary: Room call get control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}/interrupt:
+    post:
+      summary: Room call interrupt control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/RoomCallIdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallEpochInput' } } }
+      responses:
+        '200':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallInterruptResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}/resume:
+    post:
+      summary: Room call resume control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/RoomCallIdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallEpochInput' } } }
+      responses:
+        '200':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}/end:
+    post:
+      summary: Room call end control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/RoomCallIdempotencyKey'
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallEndInput' } } }
+      responses:
+        '200':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}/lease:
+    post:
+      summary: Room call lease control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/RoomCallIdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallEpochInput' } } }
+      responses:
+        '200':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/calls/{callId}/played:
+    post:
+      summary: Room call played control
+      description: |
+        Development-only room call control; no default ASR, generation or TTS provider.
+        Creation and resume require QIYU_ROOM_CALLS=enabled and an allowed development account.
+        Voice IDs and authorization versions come from a reviewed server resolver; an active call freezes its mapping.
+        Voice authorization revocation or lease expiry may return an error after persisting ENDED and releasing the shared SINGLE/ROOM account slot.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/RoomCallIdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallPlayedInput' } } }
+      responses:
+        '200':
+          description: Committed control result
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallPlayedResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}/audio-turns:
+    post:
+      summary: Generate one synchronous room voice segment (audio-turns)
+      description: |
+        Development allowlist only, QIYU_ROOM_CALLS=enabled and explicitly injected reviewed voice/ASR/generator/moderator/TTS dependencies required.
+        Providers run outside account transactions. The server chooses the speaker from the durable schedule; client-selected speaker/voice fields are rejected.
+        audio-turns starts a user exchange. continue omits audio and advances only after the previous segment is fully acknowledged through calls/{callId}/played.
+        NATURAL permits up to two speakers, MENTION each named member once (up to three), DISCUSSION at most six.
+        client_turn_id is a UUID idempotency identity, not an audio cache key. Repeating the same request returns 409 ROOM_MEDIA_RESULT_NOT_RETAINED; changed content with that ID returns IDEMPOTENCY_CONFLICT. Neither repeats suppliers.
+        If delivery is uncertain, explicitly interrupt then resume and submit a new client_turn_id with the current epoch. Returned audio exists only in this response and is never stored in the call payload/database.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallAudioTurnInput' } } }
+      responses:
+        '200':
+          description: One generated segment and its transient audio; generation does not imply playback confirmation.
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallMediaResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/room-calls/{callId}/continue:
+    post:
+      summary: Generate one synchronous room voice segment (continue)
+      description: |
+        Development allowlist only, QIYU_ROOM_CALLS=enabled and explicitly injected reviewed voice/ASR/generator/moderator/TTS dependencies required.
+        Providers run outside account transactions. The server chooses the speaker from the durable schedule; client-selected speaker/voice fields are rejected.
+        audio-turns starts a user exchange. continue omits audio and advances only after the previous segment is fully acknowledged through calls/{callId}/played.
+        NATURAL permits up to two speakers, MENTION each named member once (up to three), DISCUSSION at most six.
+        client_turn_id is a UUID idempotency identity, not an audio cache key. Repeating the same request returns 409 ROOM_MEDIA_RESULT_NOT_RETAINED; changed content with that ID returns IDEMPOTENCY_CONFLICT. Neither repeats suppliers.
+        If delivery is uncertain, explicitly interrupt then resume and submit a new client_turn_id with the current epoch. Returned audio exists only in this response and is never stored in the call payload/database.
+      parameters:
+        - { name: callId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallContinueInput' } } }
+      responses:
+        '200':
+          description: One generated segment and its transient audio; generation does not imply playback confirmation.
+          content: { application/json: { schema: { $ref: '#/components/schemas/RoomCallMediaResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
 components:
+  schemas:
+    TrialBehaviorEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, event_type]
+      properties:
+        event_id: { type: string, format: uuid }
+        event_type: { type: string, enum: [relationship_action, access_info_viewed] }
+        character_id: { type: string, format: uuid, description: 仅 relationship_action 必填 }
+        metadata:
+          type: object
+          additionalProperties: false
+          required: [entry_surface, client_build, observed_at]
+          properties:
+            entry_surface: { type: string, enum: [home, chat, profile, data, assets, subscription, other] }
+            client_build: { type: string, pattern: '^(unversioned|[0-9]{8}-[a-z0-9-]{1,40})$' }
+            observed_at: { type: string, format: date-time, description: 客户端可见时刻，UTC 毫秒格式 }
+    RoomCallContinueInput:
+      type: object
+      required: [expected_epoch, client_turn_id]
+      properties:
+        expected_epoch: { type: integer, minimum: 1 }
+        client_turn_id: { type: string, format: uuid }
+      not:
+        anyOf:
+          - required: [voice_id]
+          - required: [voices]
+          - required: [speaker_id]
+          - required: [speakerId]
+    RoomCallAudioTurnInput:
+      allOf:
+        - $ref: '#/components/schemas/RoomCallContinueInput'
+        - type: object
+          required: [audio]
+          properties:
+            mode: { type: string, enum: [NATURAL, MENTION, DISCUSSION], default: NATURAL }
+            mentioned_character_ids: { type: array, uniqueItems: true, maxItems: 3, items: { type: string, format: uuid }, description: Must belong to the fixed room members; nonempty for MENTION. }
+            audio:
+              type: object
+              required: [mime_type, data_base64]
+              description: Canonical 44-byte-header RIFF/WAVE PCM16 mono 16000Hz, no extra chunks, positive even PCM length, at most 60 seconds and 2000000 decoded bytes.
+              properties:
+                mime_type: { const: audio/wav }
+                data_base64: { type: string, minLength: 1, maxLength: 2666668, contentEncoding: base64 }
+    RoomCallMediaResponse:
+      type: object
+      required: [segment, audio]
+      properties:
+        segment: { $ref: '#/components/schemas/RoomCallSegment' }
+        audio:
+          type: object
+          required: [mime_type, data_base64]
+          description: Transient response-only audio, never a public media URL or retained replay payload.
+          properties:
+            mime_type: { type: string, enum: [audio/wav, audio/mpeg] }
+            data_base64: { type: string, minLength: 1, maxLength: 2666668, contentEncoding: base64 }
+    RoomCallHeardMessage:
+      type: object
+      required: [message_id, room_id, domain, seq, actor, speaker_character_id, text]
+      properties:
+        message_id: { type: string, format: uuid }
+        room_id: { type: string, format: uuid }
+        domain: { const: ROOM_REAL }
+        seq: { type: integer, minimum: 1 }
+        actor: { const: CHARACTER }
+        speaker_character_id: { type: string, format: uuid }
+        text: { type: string }
+    RoomCallCreateInput:
+      type: object
+      description: No client-selected voice IDs or voice authorization fields are accepted.
+      not:
+        anyOf:
+          - required: [voice_id]
+          - required: [voiceId]
+          - required: [voices]
+    RoomCallEpochInput:
+      allOf:
+        - $ref: '#/components/schemas/RoomCallCreateInput'
+        - type: object
+          required: [expected_epoch]
+          properties:
+            expected_epoch: { type: integer, minimum: 1 }
+    RoomCallPlayedInput:
+      allOf:
+        - $ref: '#/components/schemas/RoomCallEpochInput'
+        - type: object
+          required: [turn_id, speaker_id, segment_seq]
+          properties:
+            turn_id: { type: string, format: uuid }
+            speaker_id: { type: string, format: uuid }
+            segment_seq: { type: integer, minimum: 0 }
+    RoomCallEndInput:
+      allOf:
+        - $ref: '#/components/schemas/RoomCallCreateInput'
+        - type: object
+          properties:
+            reason: { type: string, description: DISCONNECTED ends with ERROR; other or omitted values end with USER_HANGUP. }
+    RoomCallSegment:
+      type: object
+      required: [call_id, turn_id, epoch, speaker_id, voice_id, segment_seq, text, seconds]
+      properties:
+        call_id: { type: string, format: uuid }
+        turn_id: { type: string, format: uuid }
+        epoch: { type: integer, minimum: 1 }
+        speaker_id: { type: string, format: uuid }
+        voice_id: { type: string }
+        segment_seq: { type: integer, minimum: 1 }
+        text: { type: string }
+        seconds: { type: number, minimum: 0 }
+    RoomCall:
+      type: object
+      required: [call_id, room_id, kind, state, playback_state, epoch, lease_until, members, current, played_seconds]
+      properties:
+        call_id: { type: string, format: uuid }
+        room_id: { type: string, format: uuid }
+        kind: { const: ROOM }
+        state: { type: string, enum: [ACTIVE, ENDED] }
+        playback_state: { type: string, enum: [READY, SPEAKING, PAUSED, ENDED] }
+        epoch: { type: integer, minimum: 1 }
+        lease_until: { type: integer, description: Server Unix milliseconds; expired sessions do not renew. }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: [string, 'null'], format: date-time }
+        end_reason: { type: [string, 'null'] }
+        played_seconds: { type: number, minimum: 0 }
+        members:
+          type: array
+          minItems: 2
+          maxItems: 3
+          items:
+            type: object
+            required: [speaker_id, voice_id, character_version, authorization_version]
+            properties:
+              speaker_id: { type: string, format: uuid }
+              voice_id: { type: string }
+              character_version: { type: integer }
+              authorization_version: { oneOf: [{ type: string }, { type: integer, minimum: 1 }] }
+        current:
+          type: [object, 'null']
+          properties:
+            turn_id: { type: string, format: uuid }
+            speaker_id: { type: string, format: uuid }
+            voice_id: { type: string }
+            sent_seq: { type: integer, minimum: 0 }
+            played_seq: { type: integer, minimum: 0 }
+            sealed: { type: boolean }
+            ack_deadline: { type: [integer, 'null'] }
+            pending: { type: array, items: { $ref: '#/components/schemas/RoomCallSegment' } }
+            confirmed: { type: array, items: { $ref: '#/components/schemas/RoomCallSegment' } }
+    RoomCallResponse:
+      type: object
+      required: [call]
+      properties:
+        call: { $ref: '#/components/schemas/RoomCall' }
+    RoomCallCreatedResponse:
+      allOf:
+        - $ref: '#/components/schemas/RoomCallResponse'
+        - type: object
+          required: [media_connected]
+          properties:
+            media_connected: { const: false }
+    RoomCallInterruptResponse:
+      type: object
+      required: [call_id, epoch, confirmed, cancel_generation, clear_playback, call]
+      properties:
+        call_id: { type: string, format: uuid }
+        epoch: { type: integer, minimum: 1 }
+        confirmed: { type: array, items: { $ref: '#/components/schemas/RoomCallSegment' } }
+        cancel_generation: { const: true }
+        clear_playback: { const: true }
+        call: { $ref: '#/components/schemas/RoomCall' }
+    RoomCallPlayedResponse:
+      type: object
+      required: [played_seq, confirmed, call]
+      properties:
+        message: { $ref: '#/components/schemas/RoomCallHeardMessage' }
+        next_speaker_pending: { type: boolean, description: Present only when a complete media segment was committed as heard; true permits continue. }
+        played_seq: { type: integer, minimum: 0 }
+        confirmed: { type: array, items: { $ref: '#/components/schemas/RoomCallSegment' } }
+        call: { $ref: '#/components/schemas/RoomCall' }
+    MemoryThreadEntry:
+      type: object
+      required: [stage, display_text, asset_id, asset_version, message_id, expressed_at, effective_date]
+      properties:
+        stage: { type: string, enum: [PLANNED, IN_PROGRESS, COMPLETED, CANCELLED] }
+        display_text: { type: string }
+        asset_id: { type: string, format: uuid }
+        asset_version: { type: string, pattern: '^[1-9][0-9]*$' }
+        message_id: { type: string, format: uuid }
+        expressed_at: { type: string, format: date-time }
+        effective_date: { type: string, format: date, nullable: true, description: 有明确依据的阶段日期。未知时为 null。 }
+    MemoryThread:
+      type: object
+      required: [thread_id, version, current]
+      properties:
+        thread_id: { type: string, format: uuid }
+        version: { type: string, pattern: '^[1-9][0-9]*$' }
+        current: { $ref: '#/components/schemas/MemoryThreadEntry' }
   securitySchemes:
     reviewerBearer:
       type: http
@@ -1768,6 +2959,9 @@ components:
       bearerFormat: development-only
       description: 仅接受 dev-alice-token 或 dev-bob-token；这是合成开发鉴权，不是生产认证。
   parameters:
+    RoomCallIdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+    MemoryThreadCharacter: { name: character_id, in: query, required: true, schema: { type: string, format: uuid } }
+    MemoryThreadLimit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
     IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
     NoticeId: { name: noticeId, in: path, required: true, schema: { type: string } }
     ConversationId: { name: conversationId, in: path, required: true, schema: { type: string } }

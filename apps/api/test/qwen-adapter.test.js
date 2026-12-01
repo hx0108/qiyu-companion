@@ -4,6 +4,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { QwenAdapter, QwenProviderError, buildMessages, createQwenConversationSummaryGenerator, createQwenEmbeddingProvider, createQwenReplyGenerator, createQwenLifeEventExtractor, lifeEventExtractionPrompt, CONVERSATION_PROMPT_VERSION, LIFE_EVENT_EXTRACTION_PROMPT_VERSION } = require('../src/providers/qwen-adapter');
 const { PROMPT_INJECTION_ATTACK_SET_V1 } = require('../src/production/prompt-injection-attack-set');
+const { createQwenMemoryConsolidator } = require('../src/providers/qwen-adapter');
+
+test('generateOnce cancels before dispatch or during an in-flight request', async () => {
+  let calls = 0;
+  const adapter = new QwenAdapter({apiKey:'test-key',fetchImpl:async (_url,{signal})=>{calls++;return new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{name:'AbortError'})),{once:true}));}});
+  const before = new AbortController(); before.abort();
+  await assert.rejects(adapter.generateOnce({text:'hello',signal:before.signal}),{code:'QWEN_ABORTED'});
+  assert.equal(calls,0);
+  const during = new AbortController(); const pending=adapter.generateOnce({text:'hello',signal:during.signal}); during.abort();
+  await assert.rejects(pending,{code:'QWEN_ABORTED'}); assert.equal(calls,1);
+});
 
 test('QwenAdapter uses the compatible chat-completions contract without returning reasoning content', async () => {
   let captured;
@@ -26,6 +37,34 @@ test('QwenAdapter uses the compatible chat-completions contract without returnin
   assert.deepEqual({ enable_thinking: requestBody.enable_thinking, preserve_thinking: requestBody.preserve_thinking, stream: requestBody.stream }, { enable_thinking: false, preserve_thinking: false, stream: false });
   assert.equal(result.text, '你好，我在。');
   assert.equal(result.providerRequestId, 'chatcmpl_test');
+});
+
+test('Qwen automatic recall preserves the boundary between a recorded stage and an unverified next step', () => {
+  const text = '你还记得我的面试进展吗？';
+  const offer = '我拿到了产品经理面试的录用通知';
+  const [system, user] = buildMessages(text, { automatic_assets: [{ display_text: offer }] });
+  assert.match(system.content, /收到录用通知不代表已接受或入职/);
+  assert.match(system.content, /开放式提问/);
+  assert.ok(system.content.includes(`<automatic-memory-data>\n- ${offer}\n</automatic-memory-data>`));
+  assert.deepEqual(user, { role: 'user', content: text });
+  assert.doesNotMatch(buildMessages(text, {})[0].content, /收到录用通知/);
+});
+
+test('Qwen consolidation carries source versions and blocks oversized evidence before making a request', async () => {
+  const requests = [];
+  const consolidate = createQwenMemoryConsolidator({ QIYU_LLM_PROVIDER: 'qwen', QWEN_API_KEY: 'test-key' }, {
+    fetchImpl: async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      return Response.json({ choices: [{ message: { content: '{"operations":[]}' } }] });
+    }
+  });
+  const asset = { asset_id: 'asset-a', version: '3', message_id: 'source-a', message_version: '2', topic_key: 'interests', display_text: '我经常给盆景修枝' };
+  await assert.rejects(() => consolidate([{ ...asset, display_text: '证据'.repeat(1100) }]), { code: 'MEMORY_INPUT_BUDGET_EXCEEDED' });
+  assert.equal(requests.length, 0);
+  await consolidate([asset]);
+  const input = JSON.parse(requests[0].messages[1].content);
+  assert.deepEqual(input.assets, [{ asset_id: asset.asset_id, asset_version: '3', message_id: asset.message_id,
+    message_version: '2', topic_key: 'interests', display_text: asset.display_text, event_signal: null }]);
 });
 
 test('Qwen multimodal messages keep images as untrusted data and use OpenAI-compatible image_url parts', () => {
@@ -350,7 +389,35 @@ test('stream emits a complete sentence at delta end, all sentences in one delta,
     yield second.subarray(0, split);
     yield second.subarray(split);
     assert.deepEqual(fragments, ['你好。', '再见！', '明天见。']);
+    yield Buffer.from('data: [DONE]\n\n');
   })() }) });
   const result = await adapter.generateStream({ text: '你好', context: {}, onFragment: async (text) => fragments.push(text) });
   assert.equal(result.text, '你好。再见！明天见。');
+});
+test('stream fragments preserve spaces and exactly match the final returned text',async()=>{
+ const fragments=[],wire=text=>Buffer.from(`data: ${JSON.stringify({choices:[{delta:{content:text}}]})}\n\n`);
+ const adapter=new QwenAdapter({apiKey:'test-key',fetchImpl:async()=>({ok:true,body:(async function*(){yield wire('你好！ ');yield wire('How are you?');yield Buffer.from('data: [DONE]\n\n');})()})});
+ const result=await adapter.generateStream({text:'hello',context:{},onFragment:async text=>fragments.push(text)});
+ assert.equal(fragments.join(''),'你好！ How are you?');assert.equal(result.text,fragments.join(''));
+});
+test('truncated provider stream cannot return a successful partial answer',async()=>{
+ const wire=Buffer.from(`data: ${JSON.stringify({choices:[{delta:{content:'未完成。'}}]})}\n\n`);
+ const adapter=new QwenAdapter({apiKey:'test-key',fetchImpl:async()=>({ok:true,body:(async function*(){yield wire;})()})});
+ await assert.rejects(adapter.generateStream({text:'hello',context:{},onFragment:async()=>{}}),{code:'QWEN_STREAM_INCOMPLETE'});
+});
+test('malformed provider data is not silently omitted from the answer',async()=>{
+ const adapter=new QwenAdapter({apiKey:'test-key',fetchImpl:async()=>({ok:true,body:(async function*(){yield Buffer.from('data: {broken}\n\ndata: [DONE]\n\n');})()})});
+ await assert.rejects(adapter.generateStream({text:'hello',context:{},onFragment:async()=>{}}),{code:'QWEN_STREAM_INVALID'});
+});
+test('provider length and safety termination do not become complete replies',async()=>{
+ for(const reason of ['length','content_filter']){
+  const frame={choices:[{delta:{content:'部分答案。'},finish_reason:reason}]};
+  const adapter=new QwenAdapter({apiKey:'test-key',fetchImpl:async()=>({ok:true,body:(async function*(){yield Buffer.from(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`);})()})});
+  await assert.rejects(adapter.generateStream({text:'hello',context:{},onFragment:async()=>{}}),{code:'QWEN_STREAM_INCOMPLETE'});
+ }
+});
+test('already cancelled streaming request never contacts provider',async()=>{
+ const controller=new AbortController();controller.abort();let calls=0;
+ const adapter=new QwenAdapter({apiKey:'test-key',fetchImpl:async()=>{calls++;throw Error('must not call');}});
+ await assert.rejects(adapter.generateStream({text:'hello',context:{},onFragment:async()=>{},signal:controller.signal}),{code:'QWEN_TIMEOUT'});assert.equal(calls,0);
 });

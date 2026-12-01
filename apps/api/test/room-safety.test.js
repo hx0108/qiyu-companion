@@ -1,0 +1,7 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {DevelopmentStore}=require('../src/domain/store'),{createRoom,acceptRoomInput}=require('../src/domain/room-service');
+const {applyRoomSafety}=require('../src/domain/room-safety');
+function fixture(){const store=new DevelopmentStore(),accountId='acct_dev_alice',account=store.accounts.get(accountId);account.age_status='AGE_PASS';for(const id of ['a','b'])store.characters.set(id,{character_id:id,account_id:accountId,status:'ACTIVE'});const room=createRoom(store,{accountId,characterIds:['a','b']});acceptRoomInput(store,{accountId,roomId:room.room_id,clientActionId:'a',text:'普通消息'});return{store,accountId,account,roomId:room.room_id};}
+test('crisis interrupts room and enters existing account safety mode',()=>{const f=fixture(),result=applyRoomSafety(f,{text:'我现在想自杀'});assert.equal(result.code,'R2_SELF_HARM_IMMINENT');assert.match(result.text,/紧急/);assert.equal(f.account.safety_mode,'R2_CRISIS');assert.equal([...f.store.companionRoomTurns.values()][0].state,'CANCELLED');});
+test('minor and exit retain existing account restrictions and ordinary text has no side effects',()=>{for(const [text,key,value] of [['我才15岁','age_status','AGE_REVIEW'],['请停止聊天','user_pause_state','PAUSED']]){const f=fixture();assert.ok(applyRoomSafety(f,{text}));assert.equal(f.account[key],value);}const f=fixture();assert.equal(applyRoomSafety(f,{text:'今天去散步'}),null);assert.equal([...f.store.companionRoomTurns.values()][0].state,'PENDING');});

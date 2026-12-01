@@ -1,0 +1,33 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),{randomUUID}=require('node:crypto'),{Pool}=require('pg');
+const {createApp}=require('../src/app'),{PostgresStore}=require('../src/persistence/postgres-store');
+const {beginRoomSpeaker,queueRoomSegment}=require('../src/domain/room-call');
+const url=process.env.QIYU_ROOMS_PG_URL;
+test('M4 real PG HTTP controls persist protective end, isolate accounts and share SINGLE slot',{skip:!url&&'dedicated PG required'},async t=>{
+ const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.equal(parsed.pathname,'/qiyu_activities_test_rooms');
+ const pool=new Pool({connectionString:url});t.after(()=>pool.end());const store=new PostgresStore({pool}),accountId=store.resolveAccountId('acct_dev_bob');
+ const names=['QIYU_ROOM_CALLS','QIYU_ROOMS','QIYU_CHARACTER_LIFECYCLE','QIYU_THREE_CHARACTERS','QIYU_THREE_CHARACTER_ACCOUNTS'],old=names.map(n=>process.env[n]);names.forEach(n=>process.env[n]='enabled');process.env.QIYU_THREE_CHARACTER_ACCOUNTS=accountId;t.after(()=>names.forEach((n,i)=>{if(old[i]===undefined)delete process.env[n];else process.env[n]=old[i];}));
+ let revoked=false;const server=createApp({store,roomVoiceResolver:({characterId,voiceId,authorizationVersion})=>({voice_id:voiceId||`synthetic-${characterId}`,authorization_version:authorizationVersion||'review1',authorized:!revoked,review_status:'APPROVED'})});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>{server.closeAllConnections();return new Promise(r=>server.close(r));});
+ const run=randomUUID();let seq=0;const request=async(path,body,key=`${++seq}`,token='dev-bob-token')=>{const r=await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`,{method:body?'POST':'GET',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':`${run}:${key}`},body:body?JSON.stringify(body):undefined});return {status:r.status,body:await r.json()};};
+ const notices=(await request('/required-notices')).body.notices;for(const n of notices)await request(`/required-notices/${n.notice_id}/displayed`,{notice_version:n.notice_version});await request('/age/declarations',{date_of_birth:'1990-01-01',confirmed_18_plus:true});
+ for(const c of (await request('/characters')).body.characters||[])if(c.status==='ACTIVE')await request(`/characters/${c.character_id}/archive`,{expected_version:c.version});
+ const ids=[];for(const name of ['synthetic control A','synthetic control B']){const c=await request('/characters',{name});assert.equal(c.status,201);ids.push(c.body.character.character_id);}
+ const room=await request('/rooms',{member_character_ids:ids});assert.equal(room.status,201);const roomId=room.body.room.room_id;
+ assert.equal((await request(`/rooms/${roomId}/calls`,{voice_id:'unapproved'})).status,400);
+ const created=await request(`/rooms/${roomId}/calls`,{},'create');assert.equal(created.status,201,JSON.stringify(created));const call=created.body.call;assert.equal(created.body.media_connected,false);
+ assert.equal((await request(`/rooms/${roomId}/calls`,{},'create')).body.call.call_id,call.call_id);
+ assert.equal((await request(`/rooms/${roomId}/calls`,{})).status,409);
+ assert.equal((await request(`/room-calls/${call.call_id}`,undefined,undefined,'dev-alice-token')).status,404);
+ const turn=await store.withAccountTransaction(accountId,s=>{const current=beginRoomSpeaker(s,{accountId,callId:call.call_id,speakerId:ids[0]});queueRoomSegment(s,{accountId,callId:call.call_id,speakerId:ids[0],turnId:current.turn_id,epoch:1,segmentSeq:1,text:'synthetic confirmed audio',seconds:1});return current;},{lockMemory:true,roomCallScope:{callId:call.call_id}});
+ const body={expected_epoch:1,turn_id:turn.turn_id,speaker_id:ids[0],segment_seq:1};const ack=await request(`/calls/${call.call_id}/played`,body,'ack');assert.equal(ack.status,200,JSON.stringify(ack));assert.equal(ack.body.played_seq,1);assert.deepEqual((await request(`/calls/${call.call_id}/played`,body,'ack')).body,ack.body);
+ const interrupt=await request(`/room-calls/${call.call_id}/interrupt`,{expected_epoch:1});assert.equal(interrupt.status,200);assert.equal(interrupt.body.epoch,2);
+ assert.equal((await request(`/room-calls/${call.call_id}/resume`,{expected_epoch:1})).status,409);assert.equal((await request(`/room-calls/${call.call_id}/resume`,{expected_epoch:2})).status,200);
+ revoked=true;const rejection=await request(`/room-calls/${call.call_id}/lease`,{expected_epoch:2});assert.equal(rejection.status,403);assert.equal((await pool.query('SELECT state FROM call_sessions WHERE call_id=$1',[call.call_id])).rows[0].state,'ENDED');
+ assert.equal((await request(`/room-calls/${call.call_id}/end`,{})).status,200);revoked=false;
+ const conversationId=randomUUID(),singleId=randomUUID();await pool.query("INSERT INTO conversations(conversation_id,account_id,character_id,retention_expires_at) VALUES($1,$2,$3,now()+interval '1 day')",[conversationId,accountId,ids[0]]);await pool.query("INSERT INTO call_sessions(call_id,account_id,conversation_id,character_id,state) VALUES($1,$2,$3,$4,'ACTIVE')",[singleId,accountId,conversationId,ids[0]]);
+ assert.equal((await request(`/rooms/${roomId}/calls`,{})).status,409);assert.equal((await request(`/room-calls/${singleId}`)).status,404);
+ await pool.query("UPDATE call_sessions SET state='ENDED',ended_at=now(),end_reason='USER_HANGUP' WHERE call_id=$1",[singleId]);
+ const next=await request(`/rooms/${roomId}/calls`,{});assert.equal(next.status,201);const nextId=next.body.call.call_id;
+ await pool.query("UPDATE call_sessions SET room_payload_json=jsonb_set(room_payload_json,'{lease_until}','0'::jsonb),room_version=room_version+1 WHERE call_id=$1",[nextId]);
+ const expired=await request(`/room-calls/${nextId}/lease`,{expected_epoch:1});assert.equal(expired.status,409);assert.equal(expired.body.error.code,'CALL_LEASE_EXPIRED');assert.equal((await pool.query('SELECT state FROM call_sessions WHERE call_id=$1',[nextId])).rows[0].state,'ENDED');
+});

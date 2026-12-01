@@ -239,6 +239,7 @@ test('摘要死信仅向审核员暴露无正文元数据，带理由且最多�
   const { COMPLETED_TURN_MESSAGE_THRESHOLD, MAX_SUMMARY_JOB_ATTEMPTS, enqueueConversationSummary, runNextConversationSummaryJob } = require('../src/domain/conversation-summary-worker');
   const store = new DevelopmentStore();
   const account = store.account('acct_dev_alice');
+  store.characters.set('chr_internal_dlq',{character_id:'chr_internal_dlq',account_id:account.account_id,status:'ACTIVE',version:1});
   const conversation = { conversation_id: 'cnv_internal_dlq', account_id: account.account_id, character_id: 'chr_internal_dlq', status: 'OPEN' };
   store.conversations.set(conversation.conversation_id, conversation);
   for (let index = 0; index < COMPLETED_TURN_MESSAGE_THRESHOLD; index += 1) {
@@ -279,3 +280,4 @@ test('摘要死信仅向审核员暴露无正文元数据，带理由且最多�
   assert.equal(secondReplay.status, 409);
   assert.equal(secondReplay.body.error.code, 'SUMMARY_DLQ_REPLAY_LIMIT_REACHED');
 });
+

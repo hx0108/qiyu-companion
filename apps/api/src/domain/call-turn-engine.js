@@ -1,5 +1,7 @@
 'use strict';
 
+const { markEffectiveChatTurn } = require('./effective-chat-turn');
+
 // 1:1 通话回合执行体（每回合 SSE 的 produce 体，域层实现）。
 // 形态对齐 app.js liveConversationStream：路由层负责 sseLive 包装与账户事务，
 // 这里完成 ASR→门禁→LLM 流式→逐句审核→逐段 TTS→终局结算。
@@ -48,6 +50,8 @@ function previewGreeting(store, call) {
 
 async function executeGreeting(deps, { store, account, call, emit, signal }) {
   requireDeps(deps, ['ownConversation', 'mediaStore']);
+  const greetingScope = { characterVersion: store.characters.get(call.character_id)?.version };
+  assertTurnCharacter(store, account, call, greetingScope);
   emit('call.turn.accepted', { turn_id: null, call_id: call.call_id, kind: 'greeting' });
   const conversation = deps.ownConversation(store, account.account_id, call.conversation_id);
   const greeting = previewGreeting(store, call);
@@ -60,8 +64,9 @@ async function executeGreeting(deps, { store, account, call, emit, signal }) {
   const assistantMessage = buildAssistantMessage(deps, store, account, conversation, {
     message_id: assistantMessageId, text: greeting.text, provider: 'call-greeting', model_version: 'call-greeting-v1', ai_generated: false
   }, call);
-  store.messages.set(assistantMessage.message_id, assistantMessage);
   const settled = await speech.settle();
+  assertTurnCharacter(store, account, call, greetingScope);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
   emit('call.turn.completed', {
     turn_id: null, greeting: true, assistant_message_id: assistantMessage.message_id,
     tts_job_id: settled.job?.job_id ?? null, usage: null
@@ -76,6 +81,7 @@ async function executeCallTurn(deps, { store, account, call, turn, emit, signal 
   // 贯穿回合的可结算状态：任何退出路径（完成/打断/失败）都必须把已开的
   // job、预留与部分回复结清，否则预留悬挂在账本上永久占用余额。
   const ctx = {
+    characterVersion: store.characters.get(call.character_id)?.version,
     conversation: null, asrJob: null, asrReservedSeconds: 0, asrSeconds: 0,
     speech: null, emittedTexts: [], assistantMessageId: null, partialPersisted: false,
     usageReservation: null, usageSettled: false, startedAt: Date.now(), timings: {}
@@ -90,10 +96,12 @@ async function executeCallTurn(deps, { store, account, call, turn, emit, signal 
   };
 
   try {
+    assertTurnCharacter(store, account, call, ctx);
     await runCallTurn(deps, { store, account, call, turn, emit, signal }, ctx, { usageRelease, usageCommit });
   } catch (error) {
     const aborted = signal?.aborted || error?.code === 'TENCENT_TTS_STREAM_ABORTED';
-    if (!aborted && ctx.emittedTexts.length > 0) {
+    if (error?.code === 'CHARACTER_SCOPE_CHANGED' && ctx.assistantMessageId) store.messages.delete(ctx.assistantMessageId);
+    if (!aborted && error?.code !== 'CHARACTER_SCOPE_CHANGED' && ctx.emittedTexts.length > 0) {
       usageCommit(null);
       persistPartialReply(deps, store, account, call, turn, ctx);
     } else usageRelease();
@@ -183,6 +191,7 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
   commitMediaSeconds(deps.mediaEntitlementService, { accountId: account.account_id, jobId: asrJob.job_id, capability: 'TRANSCRIBE_ASR', actualSeconds: ctx.asrReservedSeconds, reservedSeconds: ctx.asrReservedSeconds });
   await deps.mediaStore.updateJob(asrJob);
   if (signal?.aborted) throw abortError();
+  assertTurnCharacter(store, account, call, ctx);
   turn.transcript_text = asrResult.text;
   emit('call.turn.transcript', { turn_id: turn.turn_id, text: asrResult.text });
   const userMessage = {
@@ -235,12 +244,14 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
   transitionTurn(store, turn, 'THINKING', {}, now());
   const contextStartedAt = Date.now();
   const contextPack = await deps.buildContextPack(store, account, conversation, asrResult.text, deps.embeddingProvider);
+  ctx.sharedContext=contextPack;
   ctx.timings.context = Date.now() - contextStartedAt;
   transitionTurn(store, turn, 'SPEAKING', { assistant_message_id: ctx.assistantMessageId }, now());
   const moodRecord = store.worldStates.get(call.character_id);
-  ctx.speech = createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId: ctx.assistantMessageId, turnId: turn.turn_id, moodRecord, onFirstAudio: () => { ctx.timings.first_audio = Date.now() - ctx.startedAt; } });
+  ctx.speech = createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId: ctx.assistantMessageId, turnId: turn.turn_id, moodRecord, sharedContext:contextPack, onFirstAudio: () => { ctx.timings.first_audio = Date.now() - ctx.startedAt; } });
   let textSequence = 0;
   const onFragment = async (fragment) => {
+    assertTurnCharacter(store, account, call, ctx);
     const visibleFragment = deps.normalizeUnpromptedSelfIntro({ reply_text: fragment }, asrResult.text, contextPack.character?.name, true).reply_text;
     if (!visibleFragment) return true;
     if (assessModelOutputAuthority(visibleFragment)) return false;
@@ -253,6 +264,7 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
     if (ctx.timings.first_text === undefined) ctx.timings.first_text = Date.now() - ctx.startedAt;
     textSequence += 1;
     ctx.emittedTexts.push(visibleFragment);
+    assertTurnCharacter(store, account, call, ctx);
     emit('call.turn.text', { turn_id: turn.turn_id, sequence: textSequence, text: visibleFragment });
     const ttsText = truncateForTts(sanitizeTtsText(visibleFragment));
     if (ttsText) ctx.speech.speakSentence(ttsText); // 流水线：合成入队即返回，不阻塞下一句
@@ -268,7 +280,7 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
     );
     await personaStream.finish(modelReply.reply_text);
   } catch (error) {
-    if (signal?.aborted || error?.code === 'QWEN_STREAM_INTERCEPTED') throw error;
+    if (signal?.aborted || error?.code === 'CHARACTER_SCOPE_CHANGED' || error?.code === 'SHARED_CONTEXT_CHANGED' || error?.code === 'QWEN_STREAM_INTERCEPTED') throw error;
     const personaViolation = error?.code === 'OOC_STREAM_REPAIR_REQUIRED';
     // Already spoken prefixes cannot be retracted: do not regenerate the whole
     // answer after partial playback. Identity violations get a safe continuation.
@@ -298,6 +310,7 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
     }
   }
   // 终稿复核：片段全过不代表拼接终稿安全（跨片段可能拼出新表述）。
+  assertTurnCharacter(store, account, call, ctx);
   const finalText = modelReply.reply_text;
   const replaced = assessModelOutputAuthority(finalText);
   const assistantMessage = buildAssistantMessage(deps, store, account, conversation, {
@@ -307,7 +320,9 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
     model_version: replaced ? 'stream-gate-v1' : modelReply.model_version,
     ai_generated: replaced ? false : modelReply.ai_generated !== false
   }, call);
+  assistantMessage.shared_dependencies=contextPack.shared_dependencies||[];
   store.messages.set(assistantMessage.message_id, assistantMessage);
+  assistantMessage.shared_dependencies=ctx.sharedContext?.shared_dependencies||[];
   ctx.partialPersisted = true;
   if (!replaced && typeof deps.recordAutomaticMemory === 'function') {
     deps.recordAutomaticMemory(store, account, conversation, userMessage);
@@ -333,7 +348,9 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
   }
   const usage = usageCommit(modelReply);
   const settled = await ctx.speech.settle();
+  assertTurnCharacter(store, account, call, ctx);
   settleTurnSafely(store, call, turn, { state: 'COMPLETED', asrSeconds: ctx.asrSeconds, ttsSeconds: settled.committedSeconds, now: now() });
+  if (turn.state === 'COMPLETED') markEffectiveChatTurn(userMessage, assistantMessage);
   emit('call.turn.completed', {
     turn_id: turn.turn_id, user_message_id: turn.user_message_id, assistant_message_id: assistantMessage.message_id,
     tts_job_id: settled.job?.job_id ?? null, usage: usage ?? null, tts_degraded: Boolean(settled.job?.failure_code),
@@ -351,15 +368,26 @@ async function speakFixedReply(deps, { store, account, call, turn, emit, signal,
   emit('call.turn.text', { turn_id: turn.turn_id, sequence: 1, text });
   const assistantMessage = buildAssistantMessage(deps, store, account, ctx.conversation, { message_id: ctx.assistantMessageId, text, provider, model_version, ai_generated: false }, call);
   store.messages.set(assistantMessage.message_id, assistantMessage);
+  assistantMessage.shared_dependencies=ctx.sharedContext?.shared_dependencies||[];
   ctx.partialPersisted = true;
   ctx.speech.speakSentence(truncateForTts(sanitizeTtsText(text)));
   const settled = await ctx.speech.settle();
+  assertTurnCharacter(store, account, call, ctx);
   settleTurnSafely(store, call, turn, { state: 'COMPLETED', asrSeconds: ctx.asrSeconds, ttsSeconds: settled.committedSeconds, now: new Date() });
   emit('call.turn.completed', { turn_id: turn.turn_id, user_message_id: turn.user_message_id, assistant_message_id: assistantMessage.message_id, tts_job_id: settled.job?.job_id ?? null, usage: null, tts_degraded: Boolean(settled.job?.failure_code) });
 }
 
 // 打断时的部分回复落库：已过审已播出的片段拼接为终稿（裁决 3）。
+function assertTurnCharacter(store, account, call, ctx) {
+  require('./private-shared-context').assertPrivateSharedContext(store,account,store.conversations.get(call.conversation_id),ctx.sharedContext);
+  const character = store.characters.get(call.character_id);
+  if (!character || character.account_id !== account.account_id || character.status !== 'ACTIVE' || character.deleted_at || character.version !== ctx.characterVersion) {
+    throw Object.assign(new Error('角色已更新，通话回复已停止'), { code: 'CHARACTER_SCOPE_CHANGED' });
+  }
+}
+
 function persistPartialReply(deps, store, account, call, turn, ctx) {
+  try{assertTurnCharacter(store,account,call,ctx);}catch{return;}
   if (ctx.partialPersisted) return;
   const text = ctx.emittedTexts.join('');
   if (!text) {
@@ -373,6 +401,7 @@ function persistPartialReply(deps, store, account, call, turn, ctx) {
     ai_generated: true
   }, call);
   store.messages.set(assistantMessage.message_id, assistantMessage);
+  assistantMessage.shared_dependencies=ctx.sharedContext?.shared_dependencies||[];
   ctx.partialPersisted = true;
 }
 
@@ -394,7 +423,7 @@ async function closeAsrJob(deps, store, ctx, failureCode) {
 // 与 signal 检查向上传播，队列自身不抛）。speakSentence 只入队立即返回：第 N+1
 // 句的合成与第 N 句的播放/LLM 流水线重叠，消除句间空拍（卡顿根因）。
 // settle 幂等：会先等合成队列排空再落资产与结算。
-function createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId, turnId, moodRecord, onFirstAudio = null }) {
+function createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId, turnId, moodRecord, sharedContext=null, onFirstAudio = null }) {
   if (typeof deps.ttsGenerator !== 'function') {
     return { notePolicyVersion() {}, speakSentence() {}, async settle() { return { job: null, committedSeconds: 0 }; } };
   }
@@ -403,6 +432,11 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
   const baseEmotion = resolveEmotion(moodRecord?.mood_code);
   const character = store.characters.get(call.character_id);
   const worldState = character ? deps.publicWorldState(deps.currentWorldState(store, account, character)) : null;
+  const speechScope = { characterVersion: character?.version, sharedContext };
+  const scopeValid = () => {
+    try { assertTurnCharacter(store, account, call, speechScope); return true; }
+    catch { failureCode = 'CHARACTER_SCOPE_CHANGED'; return false; }
+  };
   const spokenTexts = [];
   const aggregateChunks = [];
   let job = null;
@@ -438,6 +472,7 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
   };
   const synthesizeOne = async (ttsText) => {
     if (signal?.aborted) return;
+    if (!scopeValid()) return;
     if (failureCode) return; // 已降级纯文字：后续句子不再合成
     const currentJob = ensureJob();
     const sessionId = `${currentJob.job_id}_${spokenTexts.length + 1}`;
@@ -450,6 +485,7 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
     let batchTimer = null;
     const flushBatch = () => {
       if (batchTimer) { clearTimeout(batchTimer); batchTimer = null; }
+      if (!scopeValid()) { batch = []; batchBytes = 0; return; }
       if (!batch.length) return;
       const payload = Buffer.concat(batch);
       batch = [];
@@ -510,13 +546,17 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
       job.tts_text = spokenTexts.join('');
       job.provider_request_id = providerRequestId;
       try {
-        if (byteLength > 0) {
+        if (scopeValid() && byteLength > 0) {
           const assetId = store.next('med');
           const bytes = Buffer.concat(aggregateChunks);
           const persisted = await deps.mediaStore.putAudio({ assetId, jobId: job.job_id, bytes, mimeType: 'audio/mpeg' });
+          if (!scopeValid()) {
+            if (deps.mediaStore.deleteAsset) await deps.mediaStore.deleteAsset(persisted.objectKey);
+            throw Object.assign(new Error('角色已更新'), { code: 'CHARACTER_SCOPE_CHANGED' });
+          }
           const asset = {
             asset_id: assetId, account_id: account.account_id, character_id: call.character_id, job_id: job.job_id, type: 'TTS_AUDIO', state: 'AVAILABLE',
-            media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey,
+            media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null,
             provider: 'tencent-tts', provider_request_id: providerRequestId, ai_generated: true, aigc_mark_version: AIGC_MARK_VERSION_AUDIO, created_at: new Date().toISOString(), deleted_at: null
           };
           store.mediaAssets.set(assetId, asset);

@@ -51,6 +51,17 @@ async function runNextFollowupJob({ store, composer = null, workerId = 'followup
 // 发布事务核心（内存模式同步执行；语义与 PG repository.publish 对齐）。
 async function publishFollowupJob({ store, job, composer, workerId, now = new Date() }) {
   const nowIso = now.toISOString();
+  const character = store.characters.get(job.character_id);
+  const characterVersion = character?.version;
+  const validCharacter = () => {
+    const current = store.characters.get(job.character_id);
+    return current && current.account_id === job.account_id && current.status === 'ACTIVE' && !current.deleted_at && current.version === characterVersion;
+  };
+  const cancelCharacter = () => {
+    transitionFollowupJob(store, job.job_id, ['LEASED'], { state: 'CANCELLED', lease_owner: null, lease_expires_at: null, last_error: 'character scope changed' });
+    return { state: 'CANCELLED', job_id: job.job_id, reason: 'CHARACTER_SCOPE_CHANGED' };
+  };
+  if (!validCharacter()) return cancelCharacter();
   // 1) 事务外措辞（模型可秒级耗时，租约兜底）。
   let composed;
   try {
@@ -64,6 +75,7 @@ async function publishFollowupJob({ store, job, composer, workerId, now = new Da
   } catch {
     composed = { text: null, provider: 'error' };
   }
+  if (!validCharacter()) return cancelCharacter();
   // 2) 短事务：重读当前快照 → 决策。
   const event = store.lifeEvents.get(job.event_id) ?? null;
   const grant = store.followupGrants.get(job.grant_id) ?? null;

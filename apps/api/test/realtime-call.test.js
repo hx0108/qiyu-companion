@@ -24,6 +24,18 @@ const transcript = { type: 'transcript', role: 'user', final: true, text: '你�
 const sentence = { type: 'sentence-start', text: '你好呀。', questionId: 'q1', replyId: 'r1', segmentId: 's1' };
 const audio = { type: 'audio', bytes: Buffer.alloc(480), sampleRate: 24000, format: 'pcm_s16le', replyId: 'r1', segmentId: 's1' };
 
+test('an injected automatic memory expiring during a native call closes the session before further audio', async () => {
+  let now = 1000;
+  const f = fixture({ now: () => now });
+  await new Promise(setImmediate);
+  f.item.memoryValidUntil = 1100;
+  now = 1100;
+  await assert.rejects(f.registry.audio(f.item, 0, Buffer.alloc(3200)), { code: 'REALTIME_CONTEXT_CHANGED' });
+  await f.connection;
+  assert.equal(f.item.closed, true);
+  assert.equal(f.sockets[0].inputs.length, 0);
+});
+
 test('native registry passes normalized saved character gender to the provider', async () => {
   for (const [character, expected] of [
     [{ persona: { gender: 'male' } }, 'MALE'],

@@ -1,6 +1,6 @@
 'use strict';
 
-const { createApp, callAudioRegistry, reapExpiredVoiceCalls } = require('./app');
+const { createApp, callAudioRegistry, reapExpiredVoiceCalls, idempotent, executeRoomMessage } = require('./app');
 const { assertRuntimeConfiguration, assertLocalSyntheticRuntimeAllowed } = require('./production/startup');
 const { createPersistenceFromEnvironment } = require('./persistence/composition');
 const { createQwenConversationSummaryGenerator, createQwenEmbeddingProvider, createQwenEmotionJudge, createQwenLifeEventExtractor, createQwenFollowupComposer, createQwenReplyGenerator, createQwenSkillDistiller, createQwenStreamingReplyGenerator } = require('./providers/qwen-adapter');
@@ -29,6 +29,11 @@ const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '127.0.0.1';
 const runtime = assertLocalSyntheticRuntimeAllowed(assertRuntimeConfiguration(process.env));
 const store = createPersistenceFromEnvironment(process.env);
+const emailAuthEnabled = process.env.QIYU_TRIAL_AUTH === 'email';
+if (emailAuthEnabled && (process.env.QIYU_PERSISTENCE !== 'postgres' || !/^[a-f0-9]{64}$/i.test(process.env.QIYU_EMAIL_AUTH_KEY || ''))) {
+  throw new Error('Email login requires persistent PostgreSQL and QIYU_EMAIL_AUTH_KEY');
+}
+const emailDelivery = emailAuthEnabled ? require('./providers/email-otp-delivery').createEmailOtpDelivery() : null;
 const replyGenerator = createQwenReplyGenerator(process.env) || undefined;
 // 真流式生成器（技术设计 7.5）：请求 body.stream:true 且已配置 Qwen 时启用。
 const streamingReplyGenerator = createQwenStreamingReplyGenerator(process.env) || null;
@@ -38,13 +43,18 @@ const emotionJudge = createQwenEmotionJudge(process.env) || null;
 // 高光沉淀提炼器（方向二）：仅 Qwen 配置时启用；失败回退确定性模式文案。
 const skillDistiller = createQwenSkillDistiller(process.env) || null;
 // 语义向量（P1-4）：Qwen 配置时索引与查询同源；未配置回退确定性开发嵌入。
-const embeddingProvider = createQwenEmbeddingProvider(process.env) || null;
+const usesDeepSeek = process.env.QWEN_BASE_URL === 'https://api.deepseek.com';
+const embeddingProvider = usesDeepSeek ? null : createQwenEmbeddingProvider(process.env) || null;
 // 真实短信通道（P2-10）：QIYU_SMS_PROVIDER=tencent 时验证码真实发送（随机 6 位）；
 // 未配置回退开发固定码并如实标注。
 const smsSender = createTencentSmsSenderFromEnvironment(process.env) || null;
 const textModerator = createTencentTextModeratorFromEnvironment(process.env) || undefined;
+const roomProvider = require('./providers/qwen-room-provider').createQwenRoomProvider(process.env,{moderateText:textModerator});
+const interactionProviders = require('./providers/qwen-interaction-provider').createQwenInteractionProviders(process.env,{moderateText:textModerator});
 const asrTranscriber = createTencentAsrTranscriberFromEnvironment(process.env) || undefined;
 const ttsGenerator = createTencentTtsGeneratorFromEnvironment(process.env) || undefined;
+require('./providers/room-media-budget-gate').assertRoomMediaBudgetReady(process.env);
+const roomMediaRuntime = require('./providers/room-media-runtime').createRoomMediaRuntime(process.env,{asrTranscriber,ttsGenerator,roomProvider,textModerator});
 const realtimeProvider = createVolcengineRealtimeAdapterFromEnvironment(process.env, { maxSessionMs: require('./domain/call-session').CALL_MAX_DURATION_MS });
 assertImagePipelineConfiguration(process.env);
 const imageGenerator = createTencentHunyuanImageGeneratorFromEnvironment(process.env) || undefined;
@@ -57,10 +67,11 @@ const imageResultFetcher = imageGenerator ? fetchTencentGeneratedImage : undefin
 const mediaEntitlementService = process.env.QIYU_PERSISTENCE === 'postgres' ? null : new MediaEntitlementService({ store });
 // 六项能力开发开关：默认全关；QIYU_DEV_FLAGS/QIYU_DEV_FLAG_ACCOUNTS 控制开启与账户白名单。
 const devFlags = parseDevFlags(process.env);
-createApp({ store, replyGenerator, streamingReplyGenerator, summaryGenerator, emotionJudge, skillDistiller, summaryEnabled: runtime.mode !== 'production' || runtime.featureFlags.CONVERSATION_SUMMARY_WRITE, textModerator, asrTranscriber, ttsGenerator, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService: mediaEntitlementService, trialAuthEnabled: process.env.QIYU_TRIAL_AUTH === 'invite', embeddingProvider, featureFlags: runtime.featureFlags, smsSender, voiceCallEnabled: process.env.QIYU_VOICE_CALL_ENABLED === '1', realtimeProvider, realtimeCallEnabled: process.env.QIYU_REALTIME_CALL_ENABLED === '1', devFlags }).listen(port, host, () => {
+const isolatedRoomInputHandler = require('./development/isolated-room-input').createIsolatedRoomInputHandler(process.env,{store,moderate:textModerator,idempotent,executeRoomMessage});
+createApp({ isolatedRoomInputHandler, store, replyGenerator, streamingReplyGenerator, summaryGenerator, emotionJudge, skillDistiller, summaryEnabled: runtime.mode !== 'production' || runtime.featureFlags.CONVERSATION_SUMMARY_WRITE, textModerator, asrTranscriber, ttsGenerator, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService: mediaEntitlementService, emailAuthEnabled, emailDelivery, trialAuthEnabled: emailAuthEnabled || process.env.QIYU_TRIAL_AUTH === 'invite', embeddingProvider, featureFlags: runtime.featureFlags, smsSender, voiceCallEnabled: process.env.QIYU_VOICE_CALL_ENABLED === '1', realtimeProvider, realtimeCallEnabled: process.env.QIYU_REALTIME_CALL_ENABLED === '1', devFlags, ...roomMediaRuntime, interactionProviders:{...interactionProviders,...(roomProvider?{room:roomProvider}:{})} }).listen(port, host, () => {
   console.log(`栖语 M1 本地合成 API 已监听 http://${host}:${port}`);
   console.log(`运行模式：${runtime.mode}；外部高风险能力默认关闭，必须经生产配置门禁启用。`);
-  console.log(`持久化：${process.env.QIYU_PERSISTENCE || 'memory'}；模型：${process.env.QIYU_LLM_PROVIDER === 'qwen' ? 'qwen（本地开发接线）' : 'mock'}。`);
+  console.log(`持久化：${process.env.QIYU_PERSISTENCE || 'memory'}；模型：${usesDeepSeek ? 'deepseek-flash' : process.env.QIYU_LLM_PROVIDER === 'qwen' ? 'qwen' : 'mock'}。`);
   const enabledFlags = DEV_FLAG_NAMES.filter((name) => devFlags.enabled[name]);
   console.log(`六项能力开发开关：${enabledFlags.length ? enabledFlags.join('、') : '全部关闭'}${devFlags.accounts && devFlags.accounts.size ? `（仅白名单账户 ${[...devFlags.accounts].join('、')}）` : ''}。`);
   console.log(`生活事件提取：${devFlags.enabled.LIFE_EVENTS ? (lifeEventExtractor ? `已启动（${lifeEventExtractor.promptVersion}）` : '开关开启但未配置提取模型——任务将堆积等待 Worker') : '未开启'}。`);

@@ -3,6 +3,7 @@
 const { PLAN_TEMPLATES, DRAFT_TTL_DAYS, httpError } = require('./plan-schema');
 const { grantFollowup, revokeFollowupGrantById } = require('./followup-service');
 const { recordOperationMetric } = require('./operation-metrics');
+const { resolveCharacterScope } = require('./character-scope');
 
 // 六项能力 A3（方案 §4.4）：共同计划的投影唯一写者。除本模块外任何代码
 // 不得写 store.companionPlans / store.companionPlanSteps / store.artifactCards。
@@ -52,7 +53,17 @@ function ensureArtifactCard({ store, accountId, characterId, type, sourceType, s
 // 完成也无并行计划）。无事件草案（event_id=null）不受唯一约束，可并存。
 // 每次草案创建写一条 provider='companion-card' 聊天消息（卡片壳+附件），让
 // 提议出现在对话里——但卡片只是视图，接受/编辑都在计划页或卡片动作上。
-function createPlanDraft({ store, account, event = null, validated, proposal, createCard = true, now = new Date() } = {}) {
+function createPlanDraft({ store, account, event = null, characterId: requestedCharacterId, validated, proposal, createCard = true, now = new Date() } = {}) {
+  if (event && (event.account_id !== account.account_id || event.deleted_at || event.status === 'DELETED')) {
+    throw httpError(404, 'RESOURCE_NOT_FOUND', '事件不存在');
+  }
+  if (event && requestedCharacterId !== undefined && requestedCharacterId !== event.character_id) {
+    throw httpError(409, 'CHARACTER_SCOPE_MISMATCH', '事件与角色不一致');
+  }
+  const { character } = resolveCharacterScope(store, account.account_id, {
+    characterId: event ? event.character_id : requestedCharacterId
+  });
+  const characterId = character.character_id;
   if (event) {
     const open = [...store.companionPlans.values()].find((plan) =>
       plan.account_id === account.account_id && plan.event_id === event.event_id
@@ -74,9 +85,6 @@ function createPlanDraft({ store, account, event = null, validated, proposal, cr
   }
   const template = PLAN_TEMPLATES[validated.template_version] ?? PLAN_TEMPLATES.INTERVIEW_PREP_V1;
   const nowIso = now.toISOString();
-  // 角色落点：事件绑定时取事件角色；无事件草案取账户当前 ACTIVE 角色
-  //（account 域对象不携带 character_id，从 store 解析）。
-  const characterId = event ? event.character_id : (typeof store.activeCharacter === 'function' ? store.activeCharacter(account.account_id)?.character_id ?? null : null);
   const plan = {
     plan_id: store.next('cpl'), account_id: account.account_id, character_id: characterId,
     event_id: event ? event.event_id : null, template_version: validated.template_version,

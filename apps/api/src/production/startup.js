@@ -12,7 +12,7 @@ class StartupConfigurationError extends Error {
   }
 }
 
-function assertRuntimeConfiguration(environment = process.env) {
+function assertRuntimeConfiguration(environment = process.env, options = {}) {
   const production = environment.NODE_ENV === 'production';
   if (!production) return Object.freeze({ mode: 'development', featureFlags: safeFeatureFlags() });
   const raw = environment.QIYU_PROVIDER_CONFIG_JSON;
@@ -25,16 +25,16 @@ function assertRuntimeConfiguration(environment = process.env) {
   } catch {
     throw new StartupConfigurationError([{ code: 'PRODUCTION_CONFIG_INVALID_JSON', message: 'QIYU_PROVIDER_CONFIG_JSON must be valid JSON' }]);
   }
-  return assertProductionConfiguration(config);
+  return assertProductionConfiguration(config, options);
 }
 
-function assertProductionConfiguration(config = {}) {
+function assertProductionConfiguration(config = {}, options = {}) {
   const featureFlags = safeFeatureFlags(config.featureFlags);
   const capabilities = enabledCapabilities(featureFlags);
   const diagnostics = validateProviderRegistry({
     providers: config.providers,
     bindings: config.providerBindings,
-    enabledCapabilities: capabilities
+    enabledCapabilities: capabilities, protectedEmailChat: options.protectedEmailChat === true
   });
   if (diagnostics.length) throw new StartupConfigurationError(diagnostics);
   return Object.freeze({ mode: 'production', featureFlags, providerBindings: Object.freeze({ ...(config.providerBindings || {}) }) });

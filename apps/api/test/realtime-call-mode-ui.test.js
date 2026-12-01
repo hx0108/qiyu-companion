@@ -25,7 +25,7 @@ test('telephone starts the native model directly without a mode choice or verifi
 });
 test('updated shell cache refreshes native call behavior', () => {
   const sw = fs.readFileSync(path.resolve(__dirname, '../../web/service-worker.js'), 'utf8');
-  assert.match(sw, /qiyu-shell-v34-memory-review/); assert.match(sw, /'\/realtime-call-client.js'/);
+  assert.match(sw, /qiyu-shell-v50-email-login/); assert.match(sw, /'\/realtime-call-client.js'/);
 });
 
 test('settling an old hangup cannot reset a newly dialled call', async () => {
@@ -34,6 +34,7 @@ test('settling an old hangup cannot reset a newly dialled call', async () => {
   const context = vm.createContext({ state: { call: { mode: 'native-realtime' }, route: 'call' },
     callClient: { hangup: () => new Promise(resolve => { resolveOld = resolve; }) },
     window: { clearInterval() {}, __qiyuCall: null }, callTimerTimer: null,
+    bearerToken: () => 'synthetic-session',
     render: () => renders++, conversationId: () => 'synthetic', api: async () => ({ messages: [] }), unwrap: value => value.messages,
     setToast() {}, CALL_END_REASON_LABELS: {} });
   const code = source.slice(source.indexOf('async function hangupCall()'), source.indexOf('function renderSubscription()'));
@@ -43,3 +44,4 @@ test('settling an old hangup cannot reset a newly dialled call', async () => {
   resolveOld({ end_reason: 'USER_HANGUP' }); await pending;
   assert.equal(context.state.call, newer); assert.equal(context.state.route, 'call'); assert.equal(renders, 0);
 });
+

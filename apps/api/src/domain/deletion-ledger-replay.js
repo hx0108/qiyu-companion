@@ -49,7 +49,7 @@ async function replayDeletionLedger({ ledgerJobs, openAccount, apply = false, no
 
 async function replayOne(store, account, job, now) {
   if (job.scope === 'ACCOUNT') {
-    const { runAccountDeletionCleanup } = require('./deletion-orchestration');
+    const { runAccountDeletionCleanup, registerAccountDeletionTargets } = require('./deletion-orchestration');
     // 账户清理幂等；备份库中的账户此时通常仍是 OPEN——把它视为 CLOSING
     // 终态对齐（账本已证明生产侧注销成立）。
     if (account.account_status === 'OPEN') account.account_status = 'CLOSING';
@@ -57,6 +57,9 @@ async function replayOne(store, account, job, now) {
     if (!target) {
       target = { deletion_job_id: job.deletion_job_id, account_id: account.account_id, asset_id: null, scope: 'ACCOUNT', state: 'ONLINE_DISABLED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'PENDING_CLEANUP_WORKER', created_at: now.toISOString(), note: '账本重放：按生产删除账本在备份库重建的删除任务。' };
       store.deletionJobs.set(target.deletion_job_id, target);
+      // A backup from before the deletion request has neither its job nor its
+      // domain receipts. Rebuild both before cleanup, including shared grants.
+      registerAccountDeletionTargets(store, account, target, now.toISOString());
     }
     target.__replay_only = true;
     try {
@@ -65,6 +68,16 @@ async function replayOne(store, account, job, now) {
       delete target.__replay_only;
     }
     return { replayed: 'ACCOUNT', final_state: target.state };
+  }
+  if (job.scope === 'CHARACTER' && job.character_id) {
+    const {requestCharacterDeletion,runCharacterDeletionCleanup}=require('./character-deletion');
+    const character=store.characters.get(job.character_id);
+    if(!character||character.account_id!==account.account_id)return {replayed:'CHARACTER',applied:false,reason:'CHARACTER_NOT_IN_BACKUP'};
+    const target=requestCharacterDeletion(store,{accountId:account.account_id,characterId:job.character_id,expectedVersion:character.version,now});
+    target.__replay_only=true;
+    try{await runCharacterDeletionCleanup(store,account,target,{now});}finally{delete target.__replay_only;}
+    if(target.state!=='COMPLETED')throw Error('CHARACTER_REPLAY_INCOMPLETE');
+    return {replayed:'CHARACTER',final_state:target.state};
   }
   if (job.scope === 'CONVERSATION' && job.conversation_id) {
     return { replayed: 'CONVERSATION', ...(await replayConversationDeletion(store, account, job.conversation_id, now.toISOString())) };

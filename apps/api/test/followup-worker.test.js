@@ -164,3 +164,18 @@ test('worker：失败退避 3 次后 FAILED；调度偏差 P95 ≤10min', async 
   assert.ok(drifts[0] <= 10 * 60 * 1000, `P95 调度偏差 ${drifts[0]}ms ≤ 10min`);
   assert.equal([...batchStore.followupJobs.values()].filter((item) => item.state === 'EXPIRED').length, 99, '同日其余任务全部 EXPIRED');
 });
+
+test('archive or archive-restore during composition cancels followup without claiming quota', async () => {
+  for (const restore of [false, true]) {
+    const { store } = seededStore();
+    store.characters.get(CHARACTER).version = 1;
+    const result = await runNextFollowupJob({ store, now: new Date('2026-10-02T06:31:00.000Z'), composer: async () => {
+      store.characters.get(CHARACTER).status = restore ? 'ACTIVE' : 'ARCHIVED';
+      store.characters.get(CHARACTER).version = restore ? 3 : 2;
+      return { text: '晚到内容', provider: 'test', modelVersion: 'test' };
+    } });
+    assert.equal(result.state, 'CANCELLED');
+    assert.equal(store.proactiveMessages.size, 0);
+    assert.equal(store.proactiveDailySlots.size, 0);
+  }
+});

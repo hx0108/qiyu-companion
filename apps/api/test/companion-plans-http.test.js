@@ -215,7 +215,7 @@ test('A3 HTTP：显式审批——未知动作 400；ACCEPT_PLAN 提议→批准
 
   // 过期路径：直接把行 expires_at 改到过去，approve 409。
   const expiring = await (await post(base, headers, '/api/v1/action-requests', {
-    action_type: 'ACCEPT_PLAN', target_ref: 'cpl_unused', target_version: 1, parameters: {}, idempotency_key: 'ar3'
+    action_type: 'ACCEPT_PLAN', target_ref: draft.plan.plan_id, target_version: 1, parameters: {}, idempotency_key: 'ar3'
   }, 'ar3')).json();
   const row = server.store.actionRequests.get(expiring.action_request.action_id);
   server.store.actionRequests.set(row.action_id, Object.freeze({ ...row, expires_at: '2020-01-01T00:00:00Z' }));
@@ -227,9 +227,9 @@ test('A3 HTTP：显式审批——未知动作 400；ACCEPT_PLAN 提议→批准
   assert.equal((await statusResponse.json()).action_request.state, 'EXPIRED');
 
   // reject 与 cancel 直达。
-  const cancellable = await (await post(base, headers, '/api/v1/action-requests', { action_type: 'ACCEPT_PLAN', target_ref: 'cpl_unused2', target_version: 1, parameters: {}, idempotency_key: 'ar4' }, 'ar4')).json();
+  const cancellable = await (await post(base, headers, '/api/v1/action-requests', { action_type: 'ACCEPT_PLAN', target_ref: draft.plan.plan_id, target_version: 1, parameters: {}, idempotency_key: 'ar4' }, 'ar4')).json();
   assert.equal((await (await post(base, headers, `/api/v1/action-requests/${cancellable.action_request.action_id}/reject`, {}, 'rj4')).json()).action_request.state, 'REJECTED');
-  const cancellable2 = await (await post(base, headers, '/api/v1/action-requests', { action_type: 'ACCEPT_PLAN', target_ref: 'cpl_unused3', target_version: 1, parameters: {}, idempotency_key: 'ar5' }, 'ar5')).json();
+  const cancellable2 = await (await post(base, headers, '/api/v1/action-requests', { action_type: 'ACCEPT_PLAN', target_ref: draft.plan.plan_id, target_version: 1, parameters: {}, idempotency_key: 'ar5' }, 'ar5')).json();
   assert.equal((await (await post(base, headers, `/api/v1/action-requests/${cancellable2.action_request.action_id}/cancel`, {}, 'cl5')).json()).action_request.state, 'CANCELLED');
 });
 
@@ -276,4 +276,30 @@ test('A3 HTTP：开关关闭 404（路由不存在）；数据权利导出不受
   const exported = (await exportResponse.json()).export;
   assert.ok(Array.isArray(exported.companion_plans));
   assert.ok(Array.isArray(exported.action_requests));
+});
+
+test('M1 HTTP: explicit character scopes isolate draft, event and approval targets', async (t) => {
+  const server = await startServer();
+  t.after(() => new Promise(resolve => server.app.close(resolve)));
+  const { base, headers, store, character, event } = server;
+  const other = { ...store.characters.get(character.character_id), character_id: 'char_scope_second', name: '另一位' };
+  store.characters.set(other.character_id, other);
+  const draftBody = { template_version: 'INTERVIEW_PREP_V1', support_mode: 'BREAK_DOWN_STEPS' };
+  const ambiguous = await post(base, headers, '/api/v1/companion-plans', draftBody, 'scope-ambiguous');
+  assert.equal(ambiguous.status, 409);
+  assert.equal((await ambiguous.json()).error.code, 'CHARACTER_SCOPE_REQUIRED');
+  const mismatch = await post(base, headers, '/api/v1/companion-plans', { ...draftBody, event_id: event.event_id, character_id: other.character_id }, 'scope-mismatch');
+  assert.equal(mismatch.status, 409);
+  const draftResponse = await post(base, headers, '/api/v1/companion-plans', { ...draftBody, character_id: other.character_id }, 'scope-explicit');
+  assert.equal(draftResponse.status, 201);
+  const draft = await draftResponse.json();
+  assert.equal(store.companionPlans.get(draft.plan.plan_id).character_id, other.character_id);
+  const approval = await post(base, headers, '/api/v1/action-requests', { action_type: 'ACCEPT_PLAN', target_ref: draft.plan.plan_id, target_version: draft.plan.version, idempotency_key: 'scope-approval', parameters: {} }, 'scope-approval');
+  assert.equal(approval.status, 201);
+  const action = (await approval.json()).action_request;
+  assert.equal(store.actionRequests.get(action.action_id).character_id, other.character_id);
+  const proactive = await post(base, headers, '/api/v1/proactive-events', { type: 'SUBSCRIBED_MORNING', title: '早安' }, 'scope-event');
+  assert.equal(proactive.status, 409);
+  const foreign = await post(base, headers, '/api/v1/companion-plans', { ...draftBody, character_id: 'foreign' }, 'scope-foreign');
+  assert.equal(foreign.status, 404);
 });

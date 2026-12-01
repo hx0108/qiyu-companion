@@ -5,5 +5,5 @@
   <form id="auth" hidden><label>审核员令牌（开发静态令牌兜底）<input id="token" type="password" autocomplete="off" required></label><button>连接并刷新</button></form>
   <div id="session" hidden><span id="who"></span> <button id="logout" type="button">注销会话</button> <button id="use-token" type="button">改用静态令牌</button></div>
 </header>
-<main><div id="status">未登录：用审核员账号登录（密码 + TOTP）；会话令牌仅存于当前页面内存。</div><nav id="tabs"></nav><section id="queue"></section></main>
+<main><p><a href="/analytics">产品数据看板</a></p><div id="status">未登录：用审核员账号登录（密码 + TOTP）；会话令牌仅存于当前页面内存。</div><nav id="tabs"></nav><section id="queue"></section></main>
 <template id="empty"><div class="empty">当前队列为空</div></template><script src="/app.js" defer></script></body></html>

@@ -7,6 +7,7 @@ const { MediaEntitlementService } = require('../src/domain/media-entitlement-ser
 const { CallAudioBufferRegistry } = require('../src/domain/call-audio-buffer');
 const { createCall, createTurn, transitionTurn } = require('../src/domain/call-session');
 const { executeCallTurn, executeGreeting } = require('../src/domain/call-turn-engine');
+const { effectiveChatSource } = require('../src/domain/effective-chat-turn');
 const { balanceFor } = require('../src/domain/entitlement-ledger');
 
 const NOW = new Date('2026-09-13T12:00:00.000Z');
@@ -153,6 +154,7 @@ test('回合主链路：转写字幕→逐句字幕+音频段（首段带 AIGC �
   const messages = [...store.messages.values()].sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
   const userMessage = messages.find((item) => item.actor === 'USER');
   const assistantMessage = messages.find((item) => item.actor === 'ASSISTANT');
+  assert.equal(assistantMessage[effectiveChatSource], userMessage.message_id);
   assert.equal(userMessage.text, '今天心情怎么样？');
   assert.equal(userMessage.provider, 'tencent-asr');
   assert.equal(userMessage.call_session_id, call.call_id);
@@ -212,6 +214,7 @@ test('打断：SSE abort 即中止合成，已播出片段拼为终稿落 INTERR
   // 部分终稿：两句字幕都已过审下发，音频只完整播出第一句。
   const assistantMessage = store.messages.get(turn.assistant_message_id);
   assert.equal(assistantMessage.text, '第一句。第二句。');
+  assert.equal(assistantMessage[effectiveChatSource], undefined);
   const ttsJobs = [...store.mediaJobs.values()].filter((job) => job.type === 'TTS');
   assert.equal(ttsJobs.length, 1);
   assert.equal(ttsJobs[0].state, 'COMPLETED'); // 已合成部分保留资产供通话后回放
@@ -243,6 +246,7 @@ test('INPUT BLOCK：转写被拦截时以固定审核回复朗读收尾，不调
   assert.equal(turn.state, 'COMPLETED');
   const assistantMessage = store.messages.get(turn.assistant_message_id);
   assert.equal(assistantMessage.provider, 'content-moderation-policy');
+  assert.equal(assistantMessage[effectiveChatSource], undefined);
   assert.equal(store.dailyChatUsage.size, 0);
 });
 
@@ -343,6 +347,7 @@ test('开场问候：世界情绪选模板、同一音频事件管线、TTS job 
   const completed = events.at(-1).data;
   assert.equal(completed.greeting, true);
   const greetingMessage = store.messages.get(completed.assistant_message_id);
+  assert.equal(greetingMessage[effectiveChatSource], undefined);
   assert.equal(greetingMessage.provider, 'call-greeting');
   assert.equal(greetingMessage.call_session_id, call.call_id);
   assert.equal(greetingMessage.text, events[1].data.text); // 字幕即模板原文
@@ -488,4 +493,82 @@ test('正常通话提供服务端阶段耗时，首音频事件早于生成终�
     assert.equal(Number.isFinite(completed.data.timings_ms[key]), true, key);
     assert.ok(completed.data.timings_ms[key] >= 0);
   }
+});
+
+
+test('archive and restore during model generation cannot emit or persist the old reply', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const deps = buildDeps({ generateStream: async (_text, _context, onFragment) => {
+    character.status = 'ARCHIVED'; character.version++;
+    character.status = 'ACTIVE'; character.version++;
+    await onFragment('旧回复。');
+    return { reply_text: '旧回复。', provider: 'test' };
+  } });
+  const {call, turn} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit });
+  assert.equal(turn.state, 'FAILED');
+  assert.equal(events.at(-1).data.code, 'CHARACTER_SCOPE_CHANGED');
+  assert.equal(events.some(e => ['call.turn.text', 'call.turn.audio'].includes(e.event)), false);
+  assert.equal([...store.messages.values()].some(m => m.actor === 'ASSISTANT'), false);
+});
+
+
+test('archive-restore during queued speech suppresses audio and replay assets', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const tts = fakeTtsGenerator();
+  tts.synthesizeStream = async ({ onAudioSegment }) => {
+    character.version += 2;
+    onAudioSegment(Buffer.from('late audio'));
+    return { asset: { bytes: Buffer.from('late audio') }, providerRequestId: 'late' };
+  };
+  const deps = buildDeps({ ttsGenerator: tts }); const {call, turn} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit });
+  assert.equal(events.some(e => e.event === 'call.turn.audio'), false);
+  assert.equal([...store.mediaAssets.values()].some(a => a.state === 'AVAILABLE'), false);
+  assert.equal(turn.state, 'FAILED');
+});
+
+
+test('archive during ASR suppresses transcript publication and keeps actual ASR settlement', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const service = entitlementServiceFor(store);
+  const deps = buildDeps({ mediaEntitlementService: service, asrTranscriber: async () => {
+    character.status = 'ARCHIVED'; character.version++;
+    return { text: 'late transcript', providerRequestId: 'asr-late' };
+  } });
+  const {call, turn} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit });
+  assert.equal(turn.state, 'FAILED');
+  assert.equal(events.some(e => e.event === 'call.turn.transcript'), false);
+  assert.equal(store.messages.size, 0);
+  assert.equal(call.asr_seconds_used, 1);
+});
+
+test('greeting archived during speech is not committed as a completed message', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const tts = fakeTtsGenerator();
+  tts.synthesizeStream = async ({onAudioSegment}) => {
+    character.version += 2; onAudioSegment(Buffer.from('late'));
+    return { asset: { bytes: Buffer.from('late') } };
+  };
+  const deps = buildDeps({ttsGenerator: tts}); const {call} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await assert.rejects(executeGreeting(deps,{store, account:store.account(ACCOUNT_ID),call,emit}),{code:'CHARACTER_SCOPE_CHANGED'});
+  assert.equal(store.messages.size,0);
+  assert.equal(events.some(e => ['call.turn.audio','call.turn.completed'].includes(e.event)),false);
+});
+test('shared grant revoked during traditional voice generation cannot emit or persist reply',async()=>{
+ const store=fixtureStore(),account=store.accounts.get(ACCOUNT_ID);
+ const {createShareGrant,revokeShareGrant,sharedSourcesFor}=require('../src/domain/companion-share-grants');
+ const {sharedDependencies}=require('../src/domain/room-shared-provenance');
+ store.characters.set('origin',{character_id:'origin',account_id:ACCOUNT_ID,status:'ACTIVE'});
+ store.conversations.set('origin-chat',{conversation_id:'origin-chat',character_id:'origin',account_id:ACCOUNT_ID});
+ store.messages.set('source',{message_id:'source',conversation_id:'origin-chat',actor:'USER',text:'private source',version:1});
+ const grant=createShareGrant(store,{accountId:ACCOUNT_ID,sourceType:'MESSAGE',sourceId:'source',expectedSourceVersion:1,targetCharacterId:'chr_000001'});
+ let retries=0;
+ const deps=buildDeps({generateStream:async(text,context,push)=>{assert.equal(context.shared_sources[0].source_id,'source');revokeShareGrant(store,{accountId:ACCOUNT_ID,grantId:grant.grant_id,expectedVersion:1});await push('不应播出。');return{reply_text:'不应播出。'};},replyGenerator:async()=>{retries++;return{reply_text:'不能重试'};}});
+ deps.buildContextPack=async()=>{const sources=sharedSourcesFor(store,{accountId:ACCOUNT_ID,targetCharacterId:'chr_000001'});return{character:{name:'小栖'},shared_sources:sources,shared_dependencies:sharedDependencies(sources)};};
+ const {call,turn}=finalizedTurn(store,deps),events=[];
+ await executeCallTurn(deps,{store,account,call,turn,emit:(type,data)=>events.push({type,data}),signal:new AbortController().signal});
+ assert.equal(retries,0);assert.equal(events.some(event=>event.type==='call.turn.text'),false);
+ assert.equal([...store.messages.values()].some(message=>message.actor==='ASSISTANT'),false);
 });

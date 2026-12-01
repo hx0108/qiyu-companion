@@ -1,5 +1,13 @@
 'use strict';
+const {loadShareGrants,persistShareGrant}=require('./postgres-share-grants');
+const {loadRoomEvents,persistRoomEvent}=require('./postgres-room-events');
+const { persistRoomCall, decodeRoomCall } = require('./postgres-room-calls');
+const { loadCompanionJob, persistCompanionJob } = require('./postgres-companion-jobs');
+const { loadJournalState, listJournalEntries, persistJournal } = require('./postgres-journal');
 
+const { changedJournalSources, invalidateJournalSources } = require('./postgres-journal-invalidation');
+const { loadRoomState, persistRoom, persistRoomTurn, persistRoomMessage, persistRoomAction, cancelCharacterRooms, listRoomMetadata } = require('./postgres-rooms');
+const { loadActivityState, persistActivity, persistActivityAction, loadActivityMessageSources, persistActivityMessage } = require('./postgres-activities');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { DevelopmentStore } = require('../domain/store');
@@ -9,6 +17,7 @@ const { PostgresReviewerIdentityRepository } = require('./postgres-reviewer-iden
 const { MediaEntitlementService } = require('../domain/media-entitlement-service');
 const { usageDate, usageKey } = require('../domain/daily-chat-usage');
 const { evaluateAccess } = require('../domain/access-policy');
+const { memoryV3Mode, memoryV3ReadEnabled } = require('../domain/memory-v3-rollout');
 
 const DEVELOPMENT_DATABASE_ACCOUNT_IDS = Object.freeze({
   acct_dev_alice: '00000000-0000-7000-8000-0000000000a1',
@@ -61,39 +70,72 @@ class PostgresStore {
     finally { client.release(); }
   }
 
-  async withAccountTransaction(accountId, operation, { lockDailyUsage = false, lockCharacterId = null, lockMemory = false } = {}) {
+  async withAccountTransaction(accountId, operation, { lockDailyUsage = false, lockCharacterId = null, lockMemory = false, lockPayment = false, activityScope = null, activitySourceScope = null, roomJournalSourceScope = null, shareGrantScope = null, historyReadScope = null, roomSummaryScope = null, roomScope = null, roomListScope = null, roomEventScope = null, roomCallScope = null, journalScope = null, journalListScope = null, companionJobScope = null, interactionExportScope = false, interactionRetentionScope = false, characterDeletionScope = null, characterDeletionImpactScope = null } = {}) {
     const client = await this.pool.connect();
     const repository = new PostgresRepository(client);
+    const rollbackEffects = [];
+    const committedEffects = [];
+    let released = false;
+    let commitAttempted = false;
     try {
-      await repository.beginAccountScope(accountId);
-      if (Object.values(DEVELOPMENT_DATABASE_ACCOUNT_IDS).includes(accountId)) {
+      if(historyReadScope && (lockDailyUsage||lockCharacterId||lockMemory||lockPayment||shareGrantScope||roomScope||roomCallScope||activityScope||journalScope||companionJobScope||interactionExportScope||interactionRetentionScope||characterDeletionScope))throw new TypeError('HISTORY_READ_SCOPE_EXCLUSIVE');
+      if(characterDeletionImpactScope && (historyReadScope||lockDailyUsage||lockCharacterId||lockMemory||lockPayment||shareGrantScope||roomScope||roomCallScope||activityScope||journalScope||companionJobScope||interactionExportScope||interactionRetentionScope||characterDeletionScope))throw new TypeError('CHARACTER_IMPACT_SCOPE_EXCLUSIVE');
+      const readOnly=Boolean(historyReadScope||characterDeletionImpactScope);
+      await repository.beginAccountScope(accountId, memoryV3Mode(accountId),{readOnly});
+      if(characterDeletionImpactScope){const account=await client.query('SELECT 1 FROM accounts a JOIN account_interaction_controls c USING(account_id) WHERE a.account_id=$1 AND a.deleted_at IS NULL AND EXISTS(SELECT 1 FROM required_notices n WHERE n.account_id=a.account_id AND n.deleted_at IS NULL)',[accountId]);if(!account.rowCount)throw Object.assign(new Error('RESOURCE_NOT_FOUND'),{code:'RESOURCE_NOT_FOUND',status:404});}
+      if (!readOnly && Object.values(DEVELOPMENT_DATABASE_ACCOUNT_IDS).includes(accountId)) {
         await repository.seedDevelopmentAccount(accountId, noticeIdFor(accountId));
       }
       // Serialize memory writes, revocation and opt-out with chat/voice writes.
       // The lock is taken before loading the account-scoped snapshot.
-      if (lockDailyUsage || lockMemory) await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+      if (lockDailyUsage || lockMemory || lockPayment || roomScope || roomCallScope || activityScope || activitySourceScope || roomJournalSourceScope || shareGrantScope || journalScope || companionJobScope || interactionExportScope || interactionRetentionScope || characterDeletionScope) await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
       if (lockCharacterId) {
         // Serialize persona edits/restores before loading snapshots/idempotency.
         // RLS remains active; text comparison makes malformed UUIDs a 404 rather
         // than a PostgreSQL cast error. No provider call occurs while locked.
         await client.query('SELECT character_id FROM characters WHERE account_id = $1 AND character_id::text = $2 AND deleted_at IS NULL FOR UPDATE', [accountId, lockCharacterId]);
       }
-      const scopedStore = await PostgresRequestStore.load(client, accountId, { lockDailyUsage });
+      const scopedStore = await PostgresRequestStore.load(client, accountId, { lockDailyUsage, activityScope, activitySourceScope, roomJournalSourceScope, shareGrantScope, historyReadScope, roomSummaryScope, roomScope, roomListScope, roomEventScope, roomCallScope, journalScope, journalListScope, companionJobScope, interactionExportScope, interactionRetentionScope, characterDeletionScope });
+      if(characterDeletionImpactScope) await require('./postgres-character-deletion').loadCharacterDeletionScope(client,scopedStore,accountId,characterDeletionImpactScope);
       // 媒体权益按请求作用域绑定：账本与订阅都在本请求加载的 store 内。
       scopedStore.mediaEntitlementService = new MediaEntitlementService({ store: scopedStore });
       // SSE 的 produce 在 HTTP 路由返回之后才执行，不能继续使用这个即将提交并
       // 释放 client 的请求级 store。向流式响应暴露一个受控的延迟事务入口，确保
       // 助手终稿、用量与候选在 SSE 结束前真正 flush 到 PostgreSQL。
       scopedStore.runDeferredAccountTransaction = (deferredOperation, options = {}) => this.withAccountTransaction(accountId, deferredOperation, options);
+      scopedStore.onCommit = (effect) => committedEffects.push(effect);
+      scopedStore.onRollback = (cleanup) => rollbackEffects.push(cleanup);
       const result = await operation(scopedStore);
-      await scopedStore.flush();
+      const publishingMedia = [...scopedStore.mediaJobs.values()].filter(job =>
+        job.type === 'IMAGE_GENERATION' && job.state === 'COMPLETED' && scopedStore.baseline?.mediaJobs?.get(job.job_id)?.state !== 'COMPLETED');
+      if (publishingMedia.length) {
+        // Archive takes this same account lock before changing character state.
+        // Acquire it only after provider work, then re-read authoritative versions.
+        await client.query('SELECT account_id FROM accounts WHERE account_id = $1 FOR UPDATE', [accountId]);
+        for (const job of publishingMedia) {
+          const current = await client.query('SELECT status, version, deleted_at FROM characters WHERE account_id = $1 AND character_id = $2', [accountId, job.character_id]);
+          const character = current.rows[0];
+          if (!character || character.status !== 'ACTIVE' || character.deleted_at || job.character_version == null || Number(character.version) !== Number(job.character_version)) {
+            throw Object.assign(new Error('角色已更新，媒体结果不可提交'), { status: 409, code: 'CHARACTER_SCOPE_CHANGED', expose: true });
+          }
+        }
+      }
+      if (!readOnly) await scopedStore.flush();
+      commitAttempted = true;
       await repository.commit();
+      client.release(); released = true;
+      for (const effect of committedEffects) await effect();
       return result;
     } catch (error) {
-      try { await repository.rollback(); } catch { /* Preserve the original failure. */ }
+      try { if (!released) await repository.rollback(); } catch { /* Preserve the original failure. */ }
+      // A failed COMMIT may already have succeeded remotely; never delete its objects.
+      if (!commitAttempted) {
+        const cleanup = await Promise.allSettled(rollbackEffects.map(fn => Promise.resolve().then(fn)));
+        if (cleanup.some(item => item.status === 'rejected')) error.rollback_cleanup_failed = true;
+      }
       throw error;
     } finally {
-      client.release();
+      if (!released) client.release();
     }
   }
 
@@ -104,7 +146,7 @@ class PostgresStore {
       const client = await this.pool.connect();
       const repository = new PostgresRepository(client);
       try {
-        await repository.beginAccountScope(accountId);
+        await repository.beginAccountScope(accountId, write ? memoryV3Mode(accountId) : 'off');
         if (write) {
           // Avoid joining the foreground lock queue on a busy account. Fall back
           // to waiting after a short bound so sustained chat cannot starve memory.
@@ -140,13 +182,14 @@ class PostgresStore {
 async function loadAutomaticMemorySources(client, accountId, messageIds, evidenceIds = []) {
   const { rows } = await client.query(`
     SELECT a.account_status, a.revocation_epoch, a.automatic_memory_enabled, a.automatic_memory_preference_version,
-      a.proactive_preferences_json, controls.user_pause_state, c.status, c.character_id, m.message_id, m.conversation_id,
+      a.proactive_preferences_json, controls.user_pause_state, c.status, c.character_id, ch.version AS character_version, m.message_id, m.conversation_id,
       m.actor, m.attachments, m.created_at, m.retention_expires_at, convert_from(m.content_ciphertext, 'UTF8') AS text,
       history.messages AS history
     FROM messages m
     JOIN conversations c USING (conversation_id)
-    JOIN accounts a USING (account_id)
-    JOIN account_interaction_controls controls USING (account_id)
+    JOIN characters ch ON ch.character_id = c.character_id AND ch.account_id = c.account_id
+    JOIN accounts a ON a.account_id = c.account_id
+    JOIN account_interaction_controls controls ON controls.account_id = a.account_id
     CROSS JOIN LATERAL (
       SELECT COALESCE(jsonb_agg(h), '[]'::jsonb) AS messages
       FROM (
@@ -162,18 +205,19 @@ async function loadAutomaticMemorySources(client, accountId, messageIds, evidenc
         )
       ) h
     ) history
-    WHERE m.message_id = ANY($1::uuid[]) AND a.account_id = $2 AND m.deleted_at IS NULL AND a.deleted_at IS NULL`,
+    WHERE m.message_id = ANY($1::uuid[]) AND a.account_id = $2 AND m.deleted_at IS NULL AND a.deleted_at IS NULL
+      AND ch.status = 'ACTIVE' AND ch.deleted_at IS NULL AND c.deleted_at IS NULL`,
   [messageIds, accountId, evidenceIds]);
   return new Map(rows.map(({ history, ...row }) => {
     const messages = new Map(history.map((item) => [item.message_id, item]));
     messages.set(row.message_id, row);
-    const conversations = new Map([[row.conversation_id, { account_id: accountId, character_id: row.character_id, status: row.status }]]);
+    const conversations = new Map([[row.conversation_id, { account_id: accountId, character_id: row.character_id, character_version: Number(row.character_version), status: row.status }]]);
     return [row.message_id, { messages, conversations, account: () => ({ ...row, proactive_preferences: row.proactive_preferences_json }) }];
   }));
 }
 
 async function loadAutomaticMemoryChanges(client, accountId, characterId, suggestions) {
-  const keys = [...new Set(suggestions.flatMap(({ key, relatedKeys }) => [key, ...relatedKeys]))];
+  const keys = [...new Set(suggestions.flatMap(({ key, relatedKeys, legacyEventKeys = [] }) => [key, ...relatedKeys, ...legacyEventKeys]))];
   const quotes = suggestions.map(({ quote }) => quote);
   const { rows: [{ assets: assetRows, candidates: candidateRows, preference }] } = await client.query(`
     SELECT
@@ -224,6 +268,89 @@ async function loadAutomaticMemoryChanges(client, accountId, characterId, sugges
   } };
 }
 
+const memoryTopicAssetsQuery = `SELECT d.source_id AS asset_id, d.source_version::text AS version
+  FROM recallable_memory_topics t JOIN memory_derivations d USING (topic_id, account_id, character_id)
+  WHERE t.account_id = $1 AND t.character_id = $2 AND d.source_kind = 'ASSET'
+  ORDER BY t.updated_at DESC, t.topic_id, d.source_id LIMIT 20`;
+
+// Resolve the link at detail read time so event edits and source withdrawal
+// take effect immediately. A matching name alone cannot identify an occurrence.
+const memoryThreadsQuery = `SELECT t.thread_id, t.version::text, current.stage, current.display_text,
+  current.asset_id, current.asset_version::text, current.message_id, current.expressed_at, current.effective_date,
+  linked.event_id AS life_event_id, linked.version::text AS life_event_version,
+  CASE WHEN $6 THEN ARRAY(SELECT e.asset_id FROM recallable_memory_thread_entries e
+    WHERE e.thread_id = t.thread_id AND e.asset_id <> current.asset_id
+    ORDER BY e.chronology_date DESC, e.expressed_at DESC, e.asset_id DESC LIMIT 20) ELSE '{}'::uuid[] END AS prior_asset_ids
+  FROM memory_threads t CROSS JOIN LATERAL (
+    SELECT e.stage, e.display_text, e.asset_id, e.asset_version, e.message_id, e.expressed_at, e.effective_date::text
+    FROM recallable_memory_thread_entries e WHERE e.thread_id = t.thread_id
+    ORDER BY e.chronology_date DESC, e.expressed_at DESC, e.message_id DESC, e.asset_id DESC LIMIT 1
+  ) current
+  LEFT JOIN LATERAL (
+    SELECT le.event_id, le.version, count(*) OVER () AS match_count
+    FROM life_events le JOIN relationship_assets a ON a.asset_id = le.current_asset_id
+      AND a.account_id = le.account_id AND a.character_id = le.character_id AND a.version = le.asset_version
+    WHERE $5::uuid IS NOT NULL AND le.account_id = t.account_id AND le.character_id = t.character_id
+      AND le.domain = 'REAL_LIFE' AND le.deleted_at IS NULL
+      AND a.activation_actor = 'USER' AND a.state = 'ACTIVE' AND a.deleted_at IS NULL
+      AND a.valid_from <= statement_timestamp() AND (a.valid_until IS NULL OR a.valid_until > statement_timestamp())
+      AND t.anchor_digest = encode(sha256(convert_to(t.account_id::text || ':' || t.character_id::text || ':' ||
+        lower(normalize(le.title, NFKC) COLLATE "C"), 'UTF8')), 'hex')
+      AND EXISTS (SELECT 1 FROM recallable_memory_thread_entries e
+        WHERE e.thread_id = t.thread_id AND e.message_id = le.source_message_id)
+    ORDER BY le.event_id LIMIT 1
+  ) linked ON linked.match_count = 1
+  WHERE t.account_id = $1 AND t.character_id = $2 AND ($3::uuid IS NULL OR t.thread_id < $3)
+    AND ($5::uuid IS NULL OR t.thread_id = $5)
+  ORDER BY t.thread_id DESC LIMIT $4`;
+
+// Recall only needs source IDs and versions. Materialize the scoped sets so the
+// planner does not repeatedly expand the richer detail views and their joins.
+const memoryV3RecallQuery = `WITH scope AS MATERIALIZED (
+  SELECT a.account_id, c.character_id FROM accounts a JOIN characters c USING (account_id)
+  WHERE a.account_id = $1 AND c.character_id = $2 AND a.account_status = 'OPEN'
+    AND a.deleted_at IS NULL AND c.status = 'ACTIVE' AND c.deleted_at IS NULL
+), eligible_assets AS MATERIALIZED (
+  SELECT s.asset_id, s.version, s.automatic_source_message_id FROM relationship_assets s JOIN scope USING (account_id, character_id)
+  WHERE s.state = 'ACTIVE' AND s.deleted_at IS NULL AND s.valid_from <= statement_timestamp()
+    AND (s.valid_until IS NULL OR s.valid_until > statement_timestamp())
+), scoped_topics AS MATERIALIZED (
+  SELECT t.topic_id, t.updated_at FROM memory_topic_views t JOIN scope USING (account_id, character_id) WHERE t.summary IS NOT NULL
+), topic_dependencies AS MATERIALIZED (
+  SELECT d.topic_id, d.source_id, d.source_version, d.source_kind = 'ASSET' AND a.asset_id IS NOT NULL AS eligible
+  FROM memory_derivations d JOIN scoped_topics t USING (topic_id)
+  LEFT JOIN eligible_assets a ON a.asset_id = d.source_id AND a.version = d.source_version
+), recallable_memory_topics AS (
+  SELECT d.source_id AS asset_id, d.source_version::text AS version
+  FROM topic_dependencies d JOIN scoped_topics t USING (topic_id)
+  WHERE NOT EXISTS (SELECT 1 FROM topic_dependencies invalid WHERE invalid.topic_id = t.topic_id AND NOT invalid.eligible)
+  ORDER BY t.updated_at DESC, t.topic_id, d.source_id LIMIT 20
+), candidate_entries AS MATERIALIZED (
+  SELECT e.thread_id, e.asset_id, e.asset_version, e.message_id, e.message_version, e.effective_date, e.source_utc_offset_minutes
+  FROM memory_thread_entries e JOIN scope USING (account_id, character_id)
+  JOIN eligible_assets a ON a.asset_id = e.asset_id AND a.version = e.asset_version AND a.automatic_source_message_id = e.message_id
+), eligible_messages AS MATERIALIZED (
+  SELECT m.message_id, m.version, m.created_at FROM messages m JOIN conversations c USING (conversation_id)
+  JOIN scope USING (account_id, character_id)
+  WHERE m.message_id IN (SELECT message_id FROM candidate_entries)
+    AND m.actor = 'USER' AND m.safety_level = 'R0' AND m.deleted_at IS NULL AND m.retention_expires_at > statement_timestamp()
+    AND c.status <> 'DELETED' AND c.deleted_at IS NULL AND c.retention_expires_at > statement_timestamp()
+), recallable_memory_thread_entries AS MATERIALIZED (
+  SELECT e.thread_id, e.asset_id, e.asset_version, e.message_id, m.created_at AS expressed_at,
+    LEAST(e.effective_date, (m.created_at AT TIME ZONE 'UTC' + make_interval(mins => COALESCE(e.source_utc_offset_minutes, 0)))::date) AS chronology_date
+  FROM candidate_entries e JOIN eligible_messages m ON m.message_id = e.message_id AND m.version = e.message_version
+), latest AS (
+  SELECT DISTINCT ON (thread_id) thread_id, asset_id, asset_version::text
+  FROM recallable_memory_thread_entries ORDER BY thread_id DESC, chronology_date DESC, expressed_at DESC, message_id DESC, asset_id DESC LIMIT 20
+), threads AS (
+  SELECT l.asset_id, l.asset_version, ARRAY(SELECT e.asset_id FROM recallable_memory_thread_entries e
+    WHERE e.thread_id = l.thread_id AND e.asset_id <> l.asset_id
+    ORDER BY e.chronology_date DESC, e.expressed_at DESC, e.asset_id DESC LIMIT 20) AS prior_asset_ids
+  FROM latest l ORDER BY l.thread_id DESC
+) SELECT
+  COALESCE((SELECT jsonb_agg(t) FROM recallable_memory_topics t), '[]'::jsonb) AS "topicAssets",
+  COALESCE((SELECT jsonb_agg(t) FROM threads t), '[]'::jsonb) AS threads`;
+
 class PostgresRequestStore extends DevelopmentStore {
   constructor(client, accountId) {
     super({ accountIds: [] });
@@ -237,7 +364,62 @@ class PostgresRequestStore extends DevelopmentStore {
 
   resolveAccountId(developmentAccountId) { return DEVELOPMENT_DATABASE_ACCOUNT_IDS[developmentAccountId]; }
 
-  static async load(client, accountId, { lockDailyUsage = false } = {}) {
+  async listMemoryTopicAssets({ accountId, characterId }) {
+    if (accountId !== this.accountId || !characterId || !memoryV3ReadEnabled(accountId)) return [];
+    const { rows } = await this.client.query(memoryTopicAssetsQuery, [accountId, characterId]);
+    return rows;
+  }
+
+  async loadMemoryV3Recall({ accountId, characterId }) {
+    if (accountId !== this.accountId || !characterId || !memoryV3ReadEnabled(accountId)) return { topicAssets: [], threads: [] };
+    const { rows: [row] } = await this.client.query({
+      name: 'qiyu-memory-v3-recall-v3',
+      text: memoryV3RecallQuery,
+      values: [accountId, characterId]
+    });
+    return row;
+  }
+
+  async listMemoryTopics({ accountId, characterId }) {
+    if (accountId !== this.accountId || !characterId || !memoryV3ReadEnabled(accountId)) return [];
+    const { rows } = await this.client.query(`SELECT t.topic_key, t.version::text, t.updated_at,
+      jsonb_agg(jsonb_build_object('asset_id', s.asset_id, 'asset_version', s.version::text, 'display_text', s.display_text,
+        'message_id', evidence.message_id) ORDER BY s.created_at DESC, s.asset_id) AS entries
+      FROM recallable_memory_topics t JOIN memory_derivations d USING (topic_id, account_id, character_id)
+      JOIN relationship_assets s ON s.asset_id = d.source_id AND s.account_id = t.account_id AND s.character_id = t.character_id
+        AND s.version = d.source_version
+      LEFT JOIN LATERAL (
+        SELECT m.message_id FROM messages m JOIN conversations c USING (conversation_id)
+        WHERE m.message_id = s.automatic_source_message_id AND c.account_id = t.account_id AND c.character_id = t.character_id
+          AND m.actor = 'USER' AND m.deleted_at IS NULL AND m.retention_expires_at > statement_timestamp()
+          AND c.deleted_at IS NULL AND c.status <> 'DELETED' AND c.retention_expires_at > statement_timestamp()
+      ) evidence ON true
+      WHERE t.account_id = $1 AND t.character_id = $2 AND d.source_kind = 'ASSET'
+        AND t.topic_key IN ('communication', 'interests', 'goals', 'recent')
+      GROUP BY t.topic_id, t.topic_key, t.version, t.updated_at ORDER BY t.updated_at DESC, t.topic_key`, [accountId, characterId]);
+    return rows;
+  }
+
+  async listMemoryThreads({ accountId, characterId, cursor = null, limit = 20, threadId = null, includePrior = false }) {
+    if (accountId !== this.accountId || !characterId || !memoryV3ReadEnabled(accountId)) return [];
+    const { rows } = await this.client.query(memoryThreadsQuery, [accountId, characterId, cursor, limit, threadId, includePrior]);
+    return rows;
+  }
+
+  async listMemoryThreadEntries({ accountId, characterId, threadId, cursor = null, limit = 20 }) {
+    if (accountId !== this.accountId || !characterId || !memoryV3ReadEnabled(accountId)) return [];
+    const { rows } = await this.client.query(`SELECT e.stage, e.display_text, e.asset_id, e.asset_version, e.message_id, e.expressed_at, e.effective_date::text
+      FROM recallable_memory_thread_entries e WHERE e.account_id = $1 AND e.character_id = $2 AND e.thread_id = $3
+        AND ($4::uuid IS NULL OR (e.chronology_date, e.expressed_at, e.message_id, e.asset_id) < (
+          SELECT prior.chronology_date, prior.expressed_at, prior.message_id, prior.asset_id FROM recallable_memory_thread_entries prior
+          WHERE prior.account_id = $1 AND prior.character_id = $2 AND prior.thread_id = $3 AND prior.asset_id = $4
+        )) ORDER BY e.chronology_date DESC, e.expressed_at DESC, e.message_id DESC, e.asset_id DESC LIMIT $5`,
+    [accountId, characterId, threadId, cursor, limit]);
+    return rows;
+  }
+
+  static async load(client, accountId, { lockDailyUsage = false, activityScope = null, activitySourceScope = null, roomJournalSourceScope = null, shareGrantScope = null, historyReadScope = null, roomSummaryScope = null, roomScope = null, roomListScope = null, roomEventScope = null, roomCallScope = null, journalScope = null, journalListScope = null, companionJobScope = null, interactionExportScope = false, interactionRetentionScope = false, characterDeletionScope = null } = {}) {
+    if (activityScope || activitySourceScope || roomJournalSourceScope || shareGrantScope || roomScope || roomCallScope || journalScope || companionJobScope || interactionExportScope || interactionRetentionScope || characterDeletionScope) await require('./postgres-interaction-retention').purgeExpiredInteractions(client,accountId);
     const store = new PostgresRequestStore(client, accountId);
     const today = usageDate(new Date());
     // Only message creation needs a row lock.  It makes quota reservation and
@@ -258,7 +440,8 @@ class PostgresRequestStore extends DevelopmentStore {
       [`SELECT event_id, world_state_id, account_id, character_id, patch_json, source_type, previous_version, new_version, occurred_at
         FROM world_state_events WHERE account_id = $1 ORDER BY occurred_at ASC, new_version ASC`, [accountId]],
       [`SELECT m.message_id, m.conversation_id, m.actor, convert_from(m.content_ciphertext, 'UTF8') AS text,
-        m.provider, m.model_version, m.ai_generated, m.world_state_id, m.world_state_version, m.attachments, m.call_session_id, m.created_at, m.retention_expires_at FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id
+        m.provider, m.model_version, m.ai_generated, m.world_state_id, m.world_state_version, m.attachments, m.call_session_id, m.created_at, m.retention_expires_at,
+        m.version, m.safety_level, m.shared_dependencies FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id
         WHERE c.account_id = $1 AND m.deleted_at IS NULL`, [accountId]],
       [`SELECT summary_id, account_id, conversation_id, source_from_id, source_to_id, convert_from(summary_ciphertext, 'UTF8') AS text,
         model_route_id, prompt_version, source_checksum, revocation_epoch, state, created_at, invalidated_at, retention_expires_at
@@ -268,14 +451,15 @@ class PostgresRequestStore extends DevelopmentStore {
       [`SELECT event_id, account_id, character_id, aggregate_type, aggregate_id, event_type, payload_json, occurred_at
         FROM outbox_events WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
       [`SELECT candidate_id, account_id, character_id, state, version, type, normalized_value, display_text,
-        provider, expires_at, source_message_id, rejected_at, rejection_undo_until FROM memory_candidates WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
+        provider, expires_at, source_message_id, rejected_at, rejection_undo_until, v3_revision_asset_id,
+        v3_revision_asset_version, v3_revision_message_version FROM memory_candidates WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
       [`SELECT asset_id, account_id, character_id, type, value_json, display_text, state, index_state, version,
         source_candidate_id, activation_actor, automatic_source_message_id, automatic_policy_version, valid_until, superseded_by, created_at, deleted_at FROM relationship_assets WHERE account_id = $1`, [accountId]],
-      [`SELECT job_id, account_id, character_id, conversation_id, source_message_id, input_asset_id, reference_asset_id, entitlement_id, type, state, attempts,
+      [`SELECT job_id, account_id, character_id, character_version, conversation_id, source_message_id, input_asset_id, reference_asset_id, entitlement_id, type, state, attempts,
         provider, provider_request_id, provider_job_id, moderation_policy_version, result_asset_id, transcript_text, transcript_state, failure_code, provider_error_code, world_state_id, world_state_version, scene_contract, voice_id, voice_version, voice_gender, authorization_record_id, rights_review_id, rights_review_state, tts_text, emotion_category, emotion_intensity, emotion_source, tts_speed, created_at
         FROM media_jobs WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
       [`SELECT asset_id, account_id, character_id, job_id, type, state, media_type, mime_type, byte_length,
-        checksum, object_key, provider, provider_request_id, ai_generated, aigc_mark_version, confirmation_state, moderation_policy_version, failure_code, created_at, deleted_at, rights_review_id, conversation_id, message_id, width, height, metadata_stripped
+        checksum, object_key, object_version, provider, provider_request_id, ai_generated, aigc_mark_version, confirmation_state, moderation_policy_version, failure_code, created_at, deleted_at, rights_review_id, conversation_id, message_id, width, height, metadata_stripped
         FROM media_assets WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
       [`SELECT entitlement_ledger_id, account_id, entitlement_id, capability, action, job_id, quantity, reserved_quantity,
         idempotency_key, source, source_event_id, created_at
@@ -285,23 +469,24 @@ class PostgresRequestStore extends DevelopmentStore {
         FROM subscriptions WHERE account_id = $1 ORDER BY created_at ASC`, [accountId]],
       [`SELECT order_id, account_id, subscription_id, sku, amount_fen, currency, state, channel, auto_renew, disclosure_version, created_at
         FROM subscription_orders WHERE account_id = $1 ORDER BY created_at ASC`, [accountId]],
-      [`SELECT provider_event_id, account_id, subscription_id, event_type, transaction_ref_hash, event_hash, outcome, quarantine_reason, effective_at
+      [`SELECT provider_event_id, account_id, subscription_id, event_type, transaction_ref_hash, event_hash, outcome, quarantine_reason, effective_at,
+        refund_ref_hash, refund_amount_fen, refund_currency
         FROM payment_events WHERE account_id = $1 ORDER BY created_at ASC`, [accountId]],
       [`SELECT q.provider_event_id, q.reason, q.received_at, q.resolved_at, q.resolution_note
         FROM payment_event_quarantines q JOIN payment_events e USING (provider_event_id)
         WHERE e.account_id = $1 ORDER BY q.received_at ASC`, [accountId]],
-      [`SELECT deletion_job_id, account_id, asset_id, scope, state, revocation_epoch,
-        physical_cleanup_state, backup_deadline, receipt_version, created_at, note FROM deletion_jobs WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
+      [`SELECT deletion_job_id, account_id, asset_id, to_jsonb(deletion_jobs)->>'character_id' AS character_id, scope, state, revocation_epoch,
+        physical_cleanup_state, backup_deadline, receipt_version, created_at, note FROM deletion_jobs WHERE account_id = $1 AND deleted_at IS NULL`, [accountId], ''],
       [`SELECT deletion_target_id, deletion_job_id, account_id, target_type, target_ref, state, attempts,
-        provider_receipt, last_error_code, created_at, updated_at FROM deletion_targets WHERE account_id = $1 AND deleted_at IS NULL`, [accountId]],
+        provider_receipt, last_error_code, created_at, updated_at FROM deletion_targets WHERE account_id = $1 AND deleted_at IS NULL`, [accountId], ''],
       [`SELECT account_id, contact_name, relationship, phone, consent_version, updated_at
-        FROM emergency_contacts WHERE account_id = $1`, [accountId]],
+        FROM emergency_contacts WHERE account_id = $1`, [accountId], ''],
       [`SELECT complaint_id, account_id, kind, target_resource_id, description, state, resolution_note, created_at, updated_at
-        FROM complaints WHERE account_id = $1 ORDER BY created_at ASC`, [accountId]],
+        FROM complaints WHERE account_id = $1 ORDER BY created_at ASC`, [accountId], ' ORDER BY rows.created_at ASC'],
       [`SELECT event_id, account_id, character_id, type, title, due_at, time_of_day_local, state, created_at
-        FROM proactive_events WHERE account_id = $1`, [accountId]],
+        FROM proactive_events WHERE account_id = $1`, [accountId], ''],
       [`SELECT message_id, account_id, character_id, event_id, kind, template_slot, text, sent_at
-        FROM proactive_messages WHERE account_id = $1 ORDER BY sent_at ASC`, [accountId]],
+        FROM proactive_messages WHERE account_id = $1 ORDER BY sent_at ASC`, [accountId], ' ORDER BY rows.sent_at ASC'],
       [`SELECT account_id, usage_date, chat_rounds, billed_input_tokens, reserved_input_tokens, updated_at
         FROM daily_chat_usage WHERE account_id = $1 AND usage_date = $2::date${lockDailyUsage ? ' FOR UPDATE' : ''}`, [accountId, today]],
       [`SELECT metric_id, account_id, capability, provider, model_version, input_tokens, output_tokens, latency_ms, outcome, created_at
@@ -313,12 +498,12 @@ class PostgresRequestStore extends DevelopmentStore {
       , [`SELECT import_id, account_id, convert_from(source_bytes, 'UTF8') AS source_text, declaration_version, state, proposed_persona, created_at, retention_expires_at
         FROM oc_imports WHERE account_id = $1 AND retention_expires_at > CURRENT_TIMESTAMP`, [accountId]]
       , [`SELECT review_id, account_id, subject_type, subject_ref, declaration_version, risk_codes, state, reviewer_id, decision_reason, created_at, updated_at
-        FROM content_rights_reviews WHERE account_id = $1`, [accountId]]
-      , [`SELECT appeal_id, account_id, review_id, statement, state, created_at FROM content_rights_appeals WHERE account_id = $1`, [accountId]]
+        FROM content_rights_reviews WHERE account_id = $1`, [accountId], '']
+      , [`SELECT appeal_id, account_id, review_id, statement, state, created_at FROM content_rights_appeals WHERE account_id = $1`, [accountId], '']
       , [`SELECT decision_id, review_id, account_id, reviewer_id, decision, reason, decided_at
-        FROM content_rights_review_decisions WHERE account_id = $1 ORDER BY decided_at ASC`, [accountId]]
+        FROM content_rights_review_decisions WHERE account_id = $1 ORDER BY decided_at ASC`, [accountId], ' ORDER BY rows.decided_at ASC']
       , [`SELECT decision_id, account_id, reviewer_id, decision, reason, created_at
-        FROM age_review_decisions WHERE account_id = $1 ORDER BY created_at ASC`, [accountId]]
+        FROM age_review_decisions WHERE account_id = $1 ORDER BY created_at ASC`, [accountId], ' ORDER BY rows.created_at ASC']
       , [`SELECT job_id, account_id, character_id, asset_id, asset_version, state, attempt_count,
         next_attempt_at, exhausted_at, last_error, created_at, completed_at FROM asset_embedding_jobs WHERE account_id = $1`, [accountId]]
       , [`SELECT dead_letter_id, job_id, account_id, asset_id, attempt_count, error_code, state, replay_count,
@@ -328,7 +513,9 @@ class PostgresRequestStore extends DevelopmentStore {
       , [`SELECT feedback_id, account_id, category, rating, note, created_at FROM trial_feedback
         WHERE account_id = $1 ORDER BY created_at DESC`, [accountId]]
       , [`SELECT call_id, account_id, conversation_id, character_id, state, end_reason, started_at, ended_at,
-        last_activity_at, turn_count, interrupted_turn_count, asr_seconds_used, tts_seconds_used
+        last_activity_at, turn_count, interrupted_turn_count, asr_seconds_used, tts_seconds_used,
+        to_jsonb(call_sessions)->>'kind' AS kind, to_jsonb(call_sessions)->>'room_id' AS room_id,
+        to_jsonb(call_sessions)->'room_payload_json' AS room_payload_json, to_jsonb(call_sessions)->>'room_version' AS room_version
         FROM call_sessions WHERE account_id = $1`, [accountId]]
       , [`SELECT turn_id, call_session_id, account_id, turn_index, state, user_message_id, assistant_message_id,
         asr_job_id, tts_job_id, audio_bytes, chunk_count, transcript_text, interrupted, failure_code, created_at, ended_at
@@ -341,13 +528,13 @@ class PostgresRequestStore extends DevelopmentStore {
     const coreSnapshotQueries = [
       [`SELECT notice_id, account_id, type, notice_version, state, displayed_at
         FROM required_notices WHERE account_id = $1 AND deleted_at IS NULL ORDER BY due_at ASC LIMIT 1`, ""],
-      [`SELECT character_id, account_id, display_name, status, version, active_persona_version, persona_json
+      [`SELECT character_id, account_id, display_name, status, version, active_persona_version, persona_json, (to_jsonb(characters)->>'active_slot')::smallint AS active_slot
         FROM characters WHERE account_id = $1 AND deleted_at IS NULL`, ""],
       [`SELECT character_id, version, persona_json, changed_fields, note, state, parent_version, evaluation_json, canary_json, rollback_json, restored_from_version, created_at, updated_at
         FROM persona_versions WHERE account_id = $1 ORDER BY version ASC`, " ORDER BY rows.version ASC"],
       [`SELECT world_state_id, account_id, character_id, mood_code, location_code, wardrobe_asset_id, active_event_refs,
         source, state_version, expires_at, reset_at, updated_at FROM character_world_states WHERE account_id = $1`, ""],
-      [`SELECT conversation_id, account_id, character_id, status, created_at
+      [`SELECT conversation_id, account_id, character_id, status, created_at, retention_expires_at
         FROM conversations WHERE account_id = $1 AND deleted_at IS NULL`, ""],
       [`SELECT notification_id, account_id, dedupe_key, type, title, body, read_at, created_at FROM notifications
         WHERE account_id = $1 ORDER BY created_at DESC LIMIT 50`, " ORDER BY rows.created_at DESC"],
@@ -379,28 +566,43 @@ class PostgresRequestStore extends DevelopmentStore {
         expires_at, result_ref, failure_code, idempotency_key, approved_at, executed_at, created_at, updated_at
         FROM action_requests WHERE account_id = $1`,
     ];
-    const results = [];
-    for (const [sql, values] of queries) results.push(await client.query(sql, values));
+    if(characterDeletionScope){
+      const full=sql=>sql.replace(/ AND (?:[a-z]\.)?deleted_at IS NULL/g,'').replace(/ AND state IN \('PENDING', '(?:PROCESSING|LEASED)',? ?'?READY'?\)/g,'');
+      for(const query of queries)query[0]=full(query[0]);for(const query of coreSnapshotQueries)query[0]=full(query[0]);for(let i=0;i<companionQueries.length;i++)companionQueries[i]=full(companionQueries[i]);
+    }
     const aggregate = (sql, order = '') =>
       `(SELECT COALESCE(jsonb_agg(rows${order}), '[]'::jsonb) FROM (${sql}) rows)`;
+    // A defined aggregate order opts small, account-only reads into the snapshot.
+    // Keep lock-taking and history-heavy reads as native queries.
+    const results = [];
+    const batched = [];
+    for (const [index, [sql, values, order]] of queries.entries()) {
+      if (order === undefined) results[index] = await client.query(sql, values);
+      else batched.push({ index, projection: aggregate(sql, order) });
+    }
     const projections = [
       ...coreSnapshotQueries.map(([sql, order]) => aggregate(sql, order)),
-      ...companionQueries.map((sql) => aggregate(sql))
+      ...companionQueries.map((sql) => aggregate(sql)),
+      ...batched.map(({ projection }) => projection)
     ];
     const { rows: [{ scoped_snapshot: snapshots }] } = await client.query(
       `SELECT jsonb_build_array(${projections.join(',\n')}) AS scoped_snapshot`, [accountId]);
     // pg returns timestamptz as Date; restore that shape before the existing mappers.
     const snapshotDates = ['displayed_at', 'reset_at', 'read_at', 'scheduled_at', 'created_at', 'updated_at', 'deleted_at', 'next_attempt_at',
       'exhausted_at', 'completed_at', 'allowed_from', 'expires_at', 'consented_at', 'revoked_at', 'due_at',
-      'lease_expires_at', 'published_at', 'accepted_at', 'paused_at', 'cancelled_at', 'approved_at', 'executed_at'];
+      'lease_expires_at', 'published_at', 'accepted_at', 'paused_at', 'cancelled_at', 'approved_at', 'executed_at',
+      'backup_deadline', 'sent_at', 'decided_at'];
     const scopedRows = snapshots.map((rows) => rows.map((row) => {
       for (const field of snapshotDates) if (row[field] != null) row[field] = new Date(row[field]);
       return row;
     }));
+    const batchedOffset = coreSnapshotQueries.length + companionQueries.length;
+    for (const [offset, { index }] of batched.entries()) results[index] = { rows: scopedRows[batchedOffset + offset] };
     const [accountRows, worldStateEventRows, messageRows, conversationSummaryRows, conversationSummaryJobRows, outboxEventRows, candidateRows, assetRows, mediaJobRows, mediaAssetRows, entitlementLedgerRows, subscriptionRows, subscriptionOrderRows, paymentEventRows, paymentQuarantineRows, deletionRows, deletionTargetRows, contactRows, complaintRows, proactiveEventRows, proactiveMessageRows, dailyUsageRows, operationMetricRows, idempotencyRows, messageFeedbackRows, ocImportRows, contentRightsReviewRows, contentRightsAppealRows, contentRightsDecisionRows, ageReviewDecisionRows, assetEmbeddingJobRows, assetEmbeddingDeadLetterRows, assetEmbeddingRows, trialFeedbackRows, callSessionRows, callTurnRows, messageMemoryRefRows, followupSuppressionCounterRows] = results.map((result) => result.rows);
     const [noticeRows, characterRows, personaVersionRows, worldStateRows, conversationRows, notificationRows, userPreferenceRows,
       lifeEventRows, lifeEventExtractionJobRows, followupGrantRows, followupJobRows, proactiveDailySlotRows, companionPlanRows, companionPlanStepRows, artifactCardRows, actionRequestRows] = scopedRows;
     const account = accountRows[0];
+    if (historyReadScope && (!account || !noticeRows[0])) throw Object.assign(new Error('RESOURCE_NOT_FOUND'), {code:'RESOURCE_NOT_FOUND',status:404});
     if (!account) throw new Error('Scoped development account was not available after seed');
     store.accounts.set(account.account_id, {
       account_id: account.account_id, account_status: account.account_status, age_status: account.age_status,
@@ -430,7 +632,7 @@ class PostgresRequestStore extends DevelopmentStore {
       model_version: row.model_version, input_tokens: Number(row.input_tokens), output_tokens: Number(row.output_tokens),
       latency_ms: Number(row.latency_ms), outcome: row.outcome, created_at: dateTimeValue(row.created_at)
     });
-    for (const row of characterRows) store.characters.set(row.character_id, { character_id: row.character_id, account_id: row.account_id, name: row.display_name, status: row.status, version: Number(row.version), active_persona_version: Number(row.active_persona_version ?? row.version), persona: parseJson(row.persona_json) ?? {}, persona_history: [] });
+    for (const row of characterRows) store.characters.set(row.character_id, { character_id: row.character_id, account_id: row.account_id, name: row.display_name, status: row.status, active_slot: row.active_slot == null ? null : Number(row.active_slot), version: Number(row.version), active_persona_version: Number(row.active_persona_version ?? row.version), persona: parseJson(row.persona_json) ?? {}, persona_history: [] });
     for (const row of personaVersionRows) {
       const character = store.characters.get(row.character_id);
       if (character) character.persona_history.push({ version: Number(row.version), persona: parseJson(row.persona_json) ?? {}, changed_fields: row.changed_fields ?? [], note: row.note ?? '', state: row.state || 'STABLE', parent_version: row.parent_version === null || row.parent_version === undefined ? null : Number(row.parent_version), evaluation: parseJson(row.evaluation_json), canary: parseJson(row.canary_json), rollback: parseJson(row.rollback_json), ...(row.restored_from_version == null ? {} : { restored_from_version: Number(row.restored_from_version) }), created_at: dateTimeValue(row.created_at), updated_at: dateTimeValue(row.updated_at ?? row.created_at) });
@@ -439,7 +641,7 @@ class PostgresRequestStore extends DevelopmentStore {
     for (const row of worldStateRows) store.worldStates.set(row.character_id, { world_state_id: row.world_state_id, account_id: row.account_id, character_id: row.character_id, mood_code: row.mood_code, location_code: row.location_code, wardrobe_asset_id: row.wardrobe_asset_id, active_event_refs: parseJson(row.active_event_refs) ?? [], source: row.source, state_version: Number(row.state_version), expires_at: row.expires_at ? dateTimeValue(row.expires_at) : null, reset_at: dateTimeValue(row.reset_at), updated_at: dateTimeValue(row.updated_at) });
     for (const row of worldStateEventRows) store.worldStateEvents.set(row.event_id, { event_id: row.event_id, world_state_id: row.world_state_id, account_id: row.account_id, character_id: row.character_id, patch: parseJson(row.patch_json) ?? {}, source_type: row.source_type, previous_version: Number(row.previous_version), new_version: Number(row.new_version), occurred_at: dateTimeValue(row.occurred_at) });
     for (const row of userPreferenceRows) store.userPreferences.set(`${row.account_id}:${row.character_id}`, { account_id: row.account_id, character_id: row.character_id, address_terms: parseJson(row.address_terms) ?? {}, taboos: parseJson(row.taboos) ?? [], schedule: parseJson(row.schedule) ?? {}, style: parseJson(row.style) ?? {}, version: Number(row.version), updated_at: dateTimeValue(row.updated_at) });
-    for (const row of callSessionRows) store.callSessions.set(row.call_id, { call_id: row.call_id, account_id: row.account_id, conversation_id: row.conversation_id, character_id: row.character_id, state: row.state, end_reason: row.end_reason ?? null, started_at: dateTimeValue(row.started_at), ended_at: row.ended_at ? dateTimeValue(row.ended_at) : null, last_activity_at: dateTimeValue(row.last_activity_at), turn_count: Number(row.turn_count), interrupted_turn_count: Number(row.interrupted_turn_count), asr_seconds_used: Number(row.asr_seconds_used), tts_seconds_used: Number(row.tts_seconds_used) });
+    for (const row of callSessionRows) store.callSessions.set(row.call_id, row.kind === 'ROOM' ? decodeRoomCall(row) : { call_id: row.call_id, account_id: row.account_id, conversation_id: row.conversation_id, character_id: row.character_id, state: row.state, end_reason: row.end_reason ?? null, started_at: dateTimeValue(row.started_at), ended_at: row.ended_at ? dateTimeValue(row.ended_at) : null, last_activity_at: dateTimeValue(row.last_activity_at), turn_count: Number(row.turn_count), interrupted_turn_count: Number(row.interrupted_turn_count), asr_seconds_used: Number(row.asr_seconds_used), tts_seconds_used: Number(row.tts_seconds_used) });
     for (const row of callTurnRows) store.callTurns.set(row.turn_id, { turn_id: row.turn_id, call_id: row.call_session_id, account_id: row.account_id, turn_index: Number(row.turn_index), state: row.state, user_message_id: row.user_message_id ?? null, assistant_message_id: row.assistant_message_id ?? null, asr_job_id: row.asr_job_id ?? null, tts_job_id: row.tts_job_id ?? null, audio_bytes: Number(row.audio_bytes), chunk_count: Number(row.chunk_count), transcript_text: row.transcript_text ?? null, interrupted: Boolean(row.interrupted), failure_code: row.failure_code ?? null, created_at: dateTimeValue(row.created_at), ended_at: row.ended_at ? dateTimeValue(row.ended_at) : null });
     for (const row of lifeEventRows) store.lifeEvents.set(row.event_id, { event_id: row.event_id, account_id: row.account_id, character_id: row.character_id, current_asset_id: row.current_asset_id, asset_version: Number(row.asset_version), version: Number(row.version), domain: row.domain, event_kind: row.event_kind, title: row.title, scheduled_at: row.scheduled_at ? dateTimeValue(row.scheduled_at) : null, timezone: row.timezone ?? null, time_precision: row.time_precision, status: row.status, clarification_required: Boolean(row.clarification_required), source_message_id: row.source_message_id ?? null, created_at: dateTimeValue(row.created_at), updated_at: dateTimeValue(row.updated_at), deleted_at: row.deleted_at ? dateTimeValue(row.deleted_at) : null });
     for (const row of lifeEventExtractionJobRows) store.lifeEventExtractionJobs.set(row.job_id, { job_id: row.job_id, account_id: row.account_id, character_id: row.character_id, conversation_id: row.conversation_id, message_id: row.message_id, captured_revocation_epoch: Number(row.captured_revocation_epoch), state: row.state, attempt_count: Number(row.attempt_count), next_attempt_at: dateTimeValue(row.next_attempt_at), exhausted_at: row.exhausted_at ? dateTimeValue(row.exhausted_at) : null, last_error: row.last_error ?? null, created_at: dateTimeValue(row.created_at), completed_at: row.completed_at ? dateTimeValue(row.completed_at) : null });
@@ -452,19 +654,21 @@ class PostgresRequestStore extends DevelopmentStore {
     for (const row of artifactCardRows) store.artifactCards.set(row.artifact_id, { artifact_id: row.artifact_id, account_id: row.account_id, character_id: row.character_id, type: row.type, source_type: row.source_type, source_id: row.source_id, source_version: Number(row.source_version), schema_version: row.schema_version, created_at: dateTimeValue(row.created_at) });
     for (const row of actionRequestRows) store.actionRequests.set(row.action_id, { action_id: row.action_id, account_id: row.account_id, character_id: row.character_id, action_type: row.action_type, target_ref: row.target_ref, target_version: row.target_version === null || row.target_version === undefined ? null : Number(row.target_version), parameters_digest: row.parameters_digest, state: row.state, expires_at: dateTimeValue(row.expires_at), result_ref: row.result_ref ?? null, failure_code: row.failure_code ?? null, idempotency_key: row.idempotency_key, approved_at: row.approved_at ? dateTimeValue(row.approved_at) : null, executed_at: row.executed_at ? dateTimeValue(row.executed_at) : null, created_at: dateTimeValue(row.created_at), updated_at: dateTimeValue(row.updated_at) });
     for (const row of followupSuppressionCounterRows) store.followupSuppressionCounters.set(`${row.action}|${row.reason}`, Number(row.count));
-    for (const row of conversationRows) store.conversations.set(row.conversation_id, { conversation_id: row.conversation_id, account_id: row.account_id, character_id: row.character_id, status: mapConversationState(row.status), created_at: row.created_at });
-    for (const row of messageRows) store.messages.set(row.message_id, { message_id: row.message_id, conversation_id: row.conversation_id, actor: row.actor, text: row.text, attachments: parseJson(row.attachments) ?? [], provider: row.provider, model_version: row.model_version, ai_generated: row.ai_generated, world_state_id: row.world_state_id, world_state_version: row.world_state_version === null ? null : Number(row.world_state_version), call_session_id: row.call_session_id ?? null, created_at: row.created_at, retention_expires_at: row.retention_expires_at ? dateTimeValue(row.retention_expires_at) : null });
+    for (const row of conversationRows) store.conversations.set(row.conversation_id, { conversation_id: row.conversation_id, account_id: row.account_id, character_id: row.character_id, status: mapConversationState(row.status), created_at: row.created_at,
+      ...(row.retention_expires_at ? { retention_expires_at: dateTimeValue(row.retention_expires_at) } : {}) });
+    for (const row of messageRows) store.messages.set(row.message_id, { message_id: row.message_id, conversation_id: row.conversation_id, actor: row.actor, text: row.text, attachments: parseJson(row.attachments) ?? [], shared_dependencies: parseJson(row.shared_dependencies) ?? [], provider: row.provider, model_version: row.model_version, ai_generated: row.ai_generated, world_state_id: row.world_state_id, world_state_version: row.world_state_version === null ? null : Number(row.world_state_version), call_session_id: row.call_session_id ?? null, created_at: row.created_at, retention_expires_at: row.retention_expires_at ? dateTimeValue(row.retention_expires_at) : null, ...(row.version ? { source_version: String(row.version), safety_level: row.safety_level } : {}) });
     for (const row of conversationSummaryRows) store.conversationSummaries.set(row.summary_id, { summary_id: row.summary_id, account_id: row.account_id, conversation_id: row.conversation_id, source_from_id: row.source_from_id, source_to_id: row.source_to_id, text: row.text, model_route_id: row.model_route_id, prompt_version: row.prompt_version, source_checksum: row.source_checksum, revocation_epoch: Number(row.revocation_epoch), state: row.state, created_at: dateTimeValue(row.created_at), invalidated_at: row.invalidated_at ? dateTimeValue(row.invalidated_at) : null, retention_expires_at: dateTimeValue(row.retention_expires_at) });
     for (const row of conversationSummaryJobRows) store.conversationSummaryJobs.set(row.job_id, { job_id: row.job_id, account_id: row.account_id, conversation_id: row.conversation_id, source_to_id: row.source_to_id, captured_revocation_epoch: Number(row.captured_revocation_epoch), state: row.state, attempt_count: Number(row.attempt_count), next_attempt_at: dateTimeValue(row.next_attempt_at), last_error: row.last_error, created_at: dateTimeValue(row.created_at), completed_at: row.completed_at ? dateTimeValue(row.completed_at) : null });
     for (const row of outboxEventRows) store.outboxEvents.set(row.event_id, { event_id: row.event_id, account_id: row.account_id, character_id: row.character_id, aggregate_type: row.aggregate_type, aggregate_id: row.aggregate_id, event_type: row.event_type, payload: parseJson(row.payload_json) ?? {}, occurred_at: dateTimeValue(row.occurred_at) });
-    for (const row of candidateRows) store.candidates.set(row.candidate_id, { candidate_id: row.candidate_id, account_id: row.account_id, character_id: row.character_id, state: row.state, version: Number(row.version), type: row.type, normalized_value: parseJson(row.normalized_value), display_text: row.display_text, provider: row.provider, expires_at: row.expires_at, source_message_id: row.source_message_id, rejected_at: row.rejected_at ? dateTimeValue(row.rejected_at) : null, rejection_undo_until: row.rejection_undo_until ? dateTimeValue(row.rejection_undo_until) : null });
+    for (const row of candidateRows) store.candidates.set(row.candidate_id, { candidate_id: row.candidate_id, account_id: row.account_id, character_id: row.character_id, state: row.state, version: Number(row.version), type: row.type, normalized_value: parseJson(row.normalized_value), display_text: row.display_text, provider: row.provider, expires_at: row.expires_at, source_message_id: row.source_message_id, rejected_at: row.rejected_at ? dateTimeValue(row.rejected_at) : null, rejection_undo_until: row.rejection_undo_until ? dateTimeValue(row.rejection_undo_until) : null,
+      ...(row.v3_revision_asset_id ? { v3_revision: { asset_id: row.v3_revision_asset_id, asset_version: String(row.v3_revision_asset_version), message_version: String(row.v3_revision_message_version) } } : {}) });
     for (const row of assetRows) {
       const asset = { asset_id: row.asset_id, account_id: row.account_id, character_id: row.character_id, type: row.type, value: row.value_json, display_text: row.display_text, state: row.state, index_state: row.index_state || 'PENDING', version: Number(row.version), source_candidate_id: row.source_candidate_id, origin: row.activation_actor === 'SYSTEM' ? 'AUTOMATIC' : 'USER_CONFIRMED', automatic_source_message_id: row.automatic_source_message_id, automatic_policy_version: row.automatic_policy_version, valid_until: row.valid_until ? dateTimeValue(row.valid_until) : null, created_at: row.created_at, deleted_at: row.deleted_at };
       if (row.superseded_by) asset.superseded_by = row.superseded_by;
       store.assets.set(row.asset_id, asset);
     }
-    for (const row of mediaJobRows) store.mediaJobs.set(row.job_id, { job_id: row.job_id, account_id: row.account_id, character_id: row.character_id, conversation_id: row.conversation_id, source_message_id: row.source_message_id, input_asset_id: row.input_asset_id, reference_asset_id: row.reference_asset_id, entitlement_id: row.entitlement_id, type: row.type, state: row.state, attempts: Number(row.attempts), provider: row.provider, provider_request_id: row.provider_request_id, provider_job_id: row.provider_job_id, moderation_policy_version: row.moderation_policy_version, result_asset_id: row.result_asset_id, transcript_text: row.transcript_text, transcript_state: row.transcript_state, failure_code: row.failure_code, provider_error_code: row.provider_error_code, world_state_id: row.world_state_id, world_state_version: row.world_state_version === null ? null : Number(row.world_state_version), scene_contract: row.scene_contract, voice_id: row.voice_id, voice_version: row.voice_version, voice_gender: row.voice_gender ?? null, authorization_record_id: row.authorization_record_id, rights_review_id: row.rights_review_id, rights_review_state: row.rights_review_state, tts_text: row.tts_text, emotion_category: row.emotion_category, emotion_intensity: row.emotion_intensity === null || row.emotion_intensity === undefined ? null : Number(row.emotion_intensity), emotion_source: row.emotion_source, tts_speed: row.tts_speed === null || row.tts_speed === undefined ? null : Number(row.tts_speed), created_at: row.created_at });
-    for (const row of mediaAssetRows) store.mediaAssets.set(row.asset_id, { asset_id: row.asset_id, account_id: row.account_id, character_id: row.character_id, conversation_id: row.conversation_id, message_id: row.message_id, job_id: row.job_id, type: row.type, state: row.state, media_type: row.media_type, mime_type: row.mime_type, byte_length: Number(row.byte_length), checksum: row.checksum, object_key: row.object_key, provider: row.provider, provider_request_id: row.provider_request_id, ai_generated: row.ai_generated, aigc_mark_version: row.aigc_mark_version, confirmation_state: row.confirmation_state, moderation_policy_version: row.moderation_policy_version, failure_code: row.failure_code, width: row.width === null ? null : Number(row.width), height: row.height === null ? null : Number(row.height), metadata_stripped: row.metadata_stripped, created_at: row.created_at, deleted_at: row.deleted_at, rights_review_id: row.rights_review_id });
+    for (const row of mediaJobRows) store.mediaJobs.set(row.job_id, { character_version: row.character_version == null ? null : Number(row.character_version), job_id: row.job_id, account_id: row.account_id, character_id: row.character_id, conversation_id: row.conversation_id, source_message_id: row.source_message_id, input_asset_id: row.input_asset_id, reference_asset_id: row.reference_asset_id, entitlement_id: row.entitlement_id, type: row.type, state: row.state, attempts: Number(row.attempts), provider: row.provider, provider_request_id: row.provider_request_id, provider_job_id: row.provider_job_id, moderation_policy_version: row.moderation_policy_version, result_asset_id: row.result_asset_id, transcript_text: row.transcript_text, transcript_state: row.transcript_state, failure_code: row.failure_code, provider_error_code: row.provider_error_code, world_state_id: row.world_state_id, world_state_version: row.world_state_version === null ? null : Number(row.world_state_version), scene_contract: row.scene_contract, voice_id: row.voice_id, voice_version: row.voice_version, voice_gender: row.voice_gender ?? null, authorization_record_id: row.authorization_record_id, rights_review_id: row.rights_review_id, rights_review_state: row.rights_review_state, tts_text: row.tts_text, emotion_category: row.emotion_category, emotion_intensity: row.emotion_intensity === null || row.emotion_intensity === undefined ? null : Number(row.emotion_intensity), emotion_source: row.emotion_source, tts_speed: row.tts_speed === null || row.tts_speed === undefined ? null : Number(row.tts_speed), created_at: row.created_at });
+    for (const row of mediaAssetRows) store.mediaAssets.set(row.asset_id, { asset_id: row.asset_id, account_id: row.account_id, character_id: row.character_id, conversation_id: row.conversation_id, message_id: row.message_id, job_id: row.job_id, type: row.type, state: row.state, media_type: row.media_type, mime_type: row.mime_type, byte_length: Number(row.byte_length), checksum: row.checksum, object_key: row.object_key, object_version: row.object_version, provider: row.provider, provider_request_id: row.provider_request_id, ai_generated: row.ai_generated, aigc_mark_version: row.aigc_mark_version, confirmation_state: row.confirmation_state, moderation_policy_version: row.moderation_policy_version, failure_code: row.failure_code, width: row.width === null ? null : Number(row.width), height: row.height === null ? null : Number(row.height), metadata_stripped: row.metadata_stripped, created_at: row.created_at, deleted_at: row.deleted_at, rights_review_id: row.rights_review_id });
     for (const row of entitlementLedgerRows) store.entitlementLedgers.set(row.entitlement_ledger_id, { entitlement_ledger_id: row.entitlement_ledger_id, account_id: row.account_id, entitlement_id: row.entitlement_id, capability: row.capability, action: row.action, job_id: row.job_id, quantity: Number(row.quantity), reserved_quantity: row.reserved_quantity === null ? null : Number(row.reserved_quantity), idempotency_key: row.idempotency_key, source: row.source, source_event_id: row.source_event_id, created_at: row.created_at });
     // node-postgres returns timestamptz columns as Date objects by default.
     // Domain entitlement checks intentionally use ISO strings, so normalize at
@@ -481,11 +685,12 @@ class PostgresRequestStore extends DevelopmentStore {
     for (const row of subscriptionOrderRows) store.subscriptionOrders.set(row.order_id, { order_id: row.order_id, account_id: row.account_id, subscription_id: row.subscription_id, sku: row.sku, amount_fen: Number(row.amount_fen), currency: row.currency, state: row.state, channel: row.channel, auto_renew: row.auto_renew, disclosure_version: row.disclosure_version, created_at: row.created_at });
     for (const row of paymentEventRows) {
       const result = Object.freeze({ outcome: row.outcome, reason: row.quarantine_reason || undefined, subscription: row.outcome === 'APPLIED' ? store.subscriptions.get(row.subscription_id) || null : null, entitlement_grant: null });
-      store.paymentEvents.set(row.provider_event_id, { provider_event_id: row.provider_event_id, account_id: row.account_id, subscription_id: row.subscription_id, event_type: row.event_type, transaction_ref_hash: row.transaction_ref_hash, event_hash: row.event_hash, outcome: row.outcome, quarantine_reason: row.quarantine_reason, effective_at: row.effective_at, result });
+      store.paymentEvents.set(row.provider_event_id, { provider_event_id: row.provider_event_id, account_id: row.account_id, subscription_id: row.subscription_id, event_type: row.event_type, transaction_ref_hash: row.transaction_ref_hash, event_hash: row.event_hash, outcome: row.outcome, quarantine_reason: row.quarantine_reason, effective_at: row.effective_at,
+        refund_ref_hash: row.refund_ref_hash, refund_amount_fen: row.refund_amount_fen, refund_currency: row.refund_currency, result });
       if (row.outcome === 'APPLIED') store.paymentTransactionOwners.set(row.transaction_ref_hash, row.account_id);
     }
     for (const row of paymentQuarantineRows) store.paymentEventQuarantines.set(row.provider_event_id, { provider_event_id: row.provider_event_id, reason: row.reason, received_at: row.received_at, resolved_at: row.resolved_at, resolution_note: row.resolution_note });
-    for (const row of deletionRows) store.deletionJobs.set(row.deletion_job_id, { deletion_job_id: row.deletion_job_id, account_id: row.account_id, asset_id: row.asset_id, scope: row.scope, state: row.state, revocation_epoch: Number(row.revocation_epoch), physical_cleanup_state: row.physical_cleanup_state, backup_deadline: row.backup_deadline ? dateTimeValue(row.backup_deadline) : null, receipt_version: row.receipt_version, created_at: row.created_at, note: row.note });
+    for (const row of deletionRows) store.deletionJobs.set(row.deletion_job_id, { deletion_job_id: row.deletion_job_id, account_id: row.account_id, asset_id: row.asset_id, character_id:row.character_id, scope: row.scope, state: row.state, revocation_epoch: Number(row.revocation_epoch), physical_cleanup_state: row.physical_cleanup_state, backup_deadline: row.backup_deadline ? dateTimeValue(row.backup_deadline) : null, receipt_version: row.receipt_version, created_at: row.created_at, note: row.note });
     for (const row of deletionTargetRows) store.deletionTargets.set(row.deletion_target_id, { deletion_target_id: row.deletion_target_id, deletion_job_id: row.deletion_job_id, account_id: row.account_id, target_type: row.target_type, target_ref: row.target_ref, state: row.state, attempts: Number(row.attempts), provider_receipt: row.provider_receipt, last_error_code: row.last_error_code, created_at: row.created_at, updated_at: row.updated_at });
     for (const row of idempotencyRows) store.idempotency.set(store.idempotencyKey(accountId, row.request_method, row.request_path, row.idempotency_key), { bodyHash: row.body_hash, result: { status: row.response_status, body: row.response_body } });
     for (const row of messageFeedbackRows) store.messageFeedback.set(row.feedback_id, { feedback_id: row.feedback_id, account_id: row.account_id, message_id: row.message_id, conversation_id: row.conversation_id, type: row.type, severity: row.severity, note: row.note, provider: row.provider, model_version: row.model_version, world_state_id: row.world_state_id, world_state_version: row.world_state_version === null ? null : Number(row.world_state_version), created_at: dateTimeValue(row.created_at) });
@@ -506,7 +711,97 @@ class PostgresRequestStore extends DevelopmentStore {
       } catch { embedding = null; }
       if (Array.isArray(embedding)) store.assetEmbeddings.set(row.asset_id, { asset_id: row.asset_id, account_id: row.account_id, character_id: row.character_id, embedding, embedding_model_version: row.embedding_model_version, created_at: dateTimeValue(row.created_at), updated_at: dateTimeValue(row.updated_at), version: Number(row.version) });
     }
+    if (interactionExportScope) {
+      for (const [table, collection, id] of [
+        ['companion_room_summaries', 'companionRoomSummaries', 'summary_id'],
+        ['companion_rooms', 'companionRooms', 'room_id'],
+        ['companion_activities', 'companionActivities', 'activity_id'],
+        ['companion_journal_entries', 'companionJournalEntries', 'entry_id'],
+        ['companion_jobs', 'companionJobs', 'job_id']
+      ]) {
+        const exists = await client.query('SELECT to_regclass($1) AS table_name', [`public.${table}`]);
+        if (!exists.rows[0]?.table_name) continue;
+        const rows = await client.query(`SELECT payload_json,version FROM ${table} WHERE account_id=$1`, [accountId]);
+        for (const row of rows.rows) {
+          const item = { ...row.payload_json, version: Number(row.version) };
+          store[collection].set(item[id], item);
+        }
+      }
+    }
+    if (interactionExportScope) {
+      const exists = await client.query("SELECT to_regclass('public.companion_room_messages') AS table_name");
+      if (exists.rows[0]?.table_name) {
+        const rows = await client.query(`SELECT payload_json FROM companion_room_messages WHERE account_id=$1 AND (payload_json->>'retention_expires_at')::timestamptz>now() AND COALESCE(payload_json->>'state','COMMITTED')='COMMITTED' ORDER BY room_id,seq`, [accountId]);
+        for (const row of rows.rows) store.companionRoomMessages.set(row.payload_json.message_id,row.payload_json);
+      }
+    }
+    if (roomCallScope?.callId) {
+      const call=store.callSessions.get(roomCallScope.callId);
+      if (call?.account_id===accountId && call.kind==='ROOM') await loadRoomState(client,store,accountId,{roomId:call.room_id});
+    }
+    if(historyReadScope){const conversation=store.conversations.get(historyReadScope.conversationId);if(conversation?.account_id===accountId)await loadShareGrants(client,store,accountId,{targetCharacterId:conversation.character_id});}
+    if(shareGrantScope?.mediaAssetId){
+      const asset=store.mediaAssets.get(shareGrantScope.mediaAssetId),job=asset?.job_id&&store.mediaJobs.get(asset.job_id),message=job?.source_message_id&&store.messages.get(job.source_message_id);
+      if(asset?.account_id===accountId&&message?.shared_dependencies?.length)await loadShareGrants(client,store,accountId,{sourceRefs:message.shared_dependencies.map(ref=>({source_type:ref.source_type,source_id:ref.source_id}))});
+    } else if (shareGrantScope?.conversationId) {
+      const conversation=store.conversations.get(shareGrantScope.conversationId);
+      if(conversation?.account_id===accountId)await loadShareGrants(client,store,accountId,{targetCharacterId:conversation.character_id});
+    } else if (shareGrantScope) await loadShareGrants(client,store,accountId,shareGrantScope);
+    if (interactionExportScope && (await client.query("SELECT to_regclass('public.companion_share_grants') AS table_name")).rows[0]?.table_name) await loadShareGrants(client,store,accountId,{exportOnly:true,exportSources:true});
+    const sharedTargetRoom=roomScope?.roomId || (roomCallScope?.callId && store.callSessions.get(roomCallScope.callId)?.room_id);
+    if (sharedTargetRoom && (await client.query("SELECT to_regclass('public.companion_share_grants') AS table_name")).rows[0]?.table_name) await loadShareGrants(client,store,accountId,{targetRoomId:sharedTargetRoom});
+    if (roomListScope) store.roomListRows = await listRoomMetadata(client, accountId, roomListScope);
+    if (roomEventScope) await loadRoomEvents(client,store,accountId,roomEventScope);
+    if (roomSummaryScope || roomScope?.roomId || roomCallScope?.callId) { const summaryRoomId=roomSummaryScope?.roomId||roomScope?.roomId||store.callSessions.get(roomCallScope.callId)?.room_id; if(summaryRoomId)await require("./postgres-room-summaries").loadRoomSummaries(client,store,accountId,{roomId:summaryRoomId,sourceIds:roomSummaryScope?.sourceIds,requestId:roomSummaryScope?.requestId}); }
+    if (roomScope?.roomId) await loadRoomState(client, store, accountId, roomScope);
+    // Voice bindings are read only, and only for members of the scoped room.
+    // Older schemas have no bindings and therefore cannot authorize a real voice.
+    const voiceRoomId=roomScope?.roomId || (roomCallScope?.callId && store.callSessions.get(roomCallScope.callId)?.room_id);
+    const voiceRoom=voiceRoomId && store.companionRooms.get(voiceRoomId);
+    store.characterVoiceBindings=new Map();
+    if(voiceRoom?.participant_ids?.length && (await client.query("SELECT to_regclass('public.character_voice_bindings') AS table_name")).rows[0]?.table_name){
+      const rows=await client.query('SELECT account_id,character_id,voice_id,authorization_version,authorization_record_id,rights_review_id,state,revoked_at FROM character_voice_bindings WHERE account_id=$1 AND character_id=ANY($2::uuid[])',[accountId,voiceRoom.participant_ids]);
+      for(const row of rows.rows)store.characterVoiceBindings.set(row.character_id,{...row,authorization_version:Number(row.authorization_version)});
+    }
+    if (activityScope) await loadActivityState(client, store, accountId, activityScope);
+    // Character-scoped activity recovery also needs its current chain job so
+    // the client can resume read-only polling after navigation or reload.
+    if (activityScope && !activityScope.activityId && activityScope.characterId) {
+      const activeChain = [...store.companionActivities.values()].find(item => item.type === 'CHAIN');
+      if (activeChain) await loadCompanionJob(client,store,accountId,{activityId:activeChain.activity_id});
+    }
+    if (activityScope?.activityId && !activityScope.includeMessages && companionJobScope?.activityId !== activityScope.activityId
+      && store.companionActivities.get(activityScope.activityId)?.type === 'CHAIN') {
+      await loadCompanionJob(client,store,accountId,{activityId:activityScope.activityId});
+    }
+    if (companionJobScope?.jobId || companionJobScope?.activityId || companionJobScope?.recovery) await loadCompanionJob(client, store, accountId, companionJobScope);
+    if (journalListScope) store.journalListRows = await listJournalEntries(client, accountId, journalListScope);
+    if (journalScope?.entryId) await loadJournalState(client, store, accountId, journalScope);
+    if (activitySourceScope) await loadActivityMessageSources(client, store, accountId, activitySourceScope);
+    if (roomJournalSourceScope) await require('./postgres-room-journal-sources').loadRoomJournalSources(client, store, accountId, {room_id:roomJournalSourceScope.roomId,domain:'ROOM_REAL',sources:roomJournalSourceScope.sourceRefs});
+    for (const item of [...store.companionJobs.values(), ...store.companionJournalEntries.values()]) {
+      if (item.sources?.some(ref => ref.source_type === 'ACTIVITY_MESSAGE')) await loadActivityMessageSources(client, store, accountId, { sourceRefs: item.sources });
+    }
+    if ((roomScope || companionJobScope || roomCallScope) && lockDailyUsage) {
+      const receipts = [...store.companionRoomTurns.values(),...store.companionJobs.values()].flatMap(turn => Object.values(turn.usage_receipts || {}));
+      if(roomCallScope) receipts.push(...[...store.callSessions.values()].filter(call=>call.kind==='ROOM').flatMap(call=>Object.values(call.media_usage_receipts||{})));
+      const dates = [...new Set(receipts
+        .filter(receipt => receipt.state === 'RESERVED' && receipt.reservation?.account_id === accountId)
+        .map(receipt => receipt.reservation.usage_date)
+        .filter(day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) && !store.dailyChatUsage.has(`${accountId}:${day}`)))];
+      if (dates.length) {
+        const oldUsage = await client.query('SELECT account_id,usage_date,chat_rounds,billed_input_tokens,reserved_input_tokens,updated_at FROM daily_chat_usage WHERE account_id=$1 AND usage_date=ANY($2::date[]) ORDER BY usage_date FOR UPDATE', [accountId,dates]);
+        for (const row of oldUsage.rows) {
+          const day=databaseDate(row.usage_date);
+          store.dailyChatUsage.set(usageKey(row.account_id, `${day}T00:00:00+08:00`), { account_id:row.account_id,usage_date:day,
+            chat_rounds:Number(row.chat_rounds),billed_input_tokens:Number(row.billed_input_tokens),reserved_input_tokens:Number(row.reserved_input_tokens),updated_at:dateTimeValue(row.updated_at) });
+        }
+      }
+    }
+    if(characterDeletionScope)await require('./postgres-character-deletion').loadCharacterDeletionScope(client,store,accountId,characterDeletionScope);
+    if(interactionRetentionScope)await loadShareGrants(client,store,accountId,{exportOnly:true,exportSources:true});
     store.baseline = snapshot(store);
+    if(interactionRetentionScope)require('../domain/shared-summary-cleanup').cleanupSharedSummaries(store,accountId);
     return store;
   }
 
@@ -560,11 +855,23 @@ class PostgresRequestStore extends DevelopmentStore {
   }
 
   async flush() {
+    if(this.characterDeletionScopeComplete)require('./postgres-character-deletion').prepareCharacterDeletionFlush(this);
     const before = this.baseline;
     const account = this.account(this.accountId);
     if (changed(before.accounts.get(this.accountId), account)) {
-      await this.client.query('UPDATE accounts SET age_status = $2, retention_policy_id = $3, revocation_epoch = GREATEST(revocation_epoch, $4), account_status = $5, proactive_preferences_json = $6::jsonb WHERE account_id = $1', [this.accountId, account.age_status, account.raw_interaction_retention_days === 90 ? 'RETENTION_90D' : 'RETENTION_30D', account.revocation_epoch, account.account_status, JSON.stringify(account.proactive_preferences ?? {})]);
-      await this.client.query('UPDATE account_interaction_controls SET safety_mode = $2 WHERE account_id = $1', [this.accountId, account.safety_mode]);
+      // A late request must not restore an earlier age decision or reopen a closed account.
+      const previous = before.accounts.get(this.accountId);
+      const update = await this.client.query(`UPDATE accounts SET age_status = $2, retention_policy_id = $3,
+        revocation_epoch = GREATEST(revocation_epoch, $4), account_status = $5, proactive_preferences_json = $6::jsonb
+        WHERE account_id = $1 AND age_status = $7 AND account_status = $8`, [
+        this.accountId, account.age_status, account.raw_interaction_retention_days === 90 ? 'RETENTION_90D' : 'RETENTION_30D',
+        account.revocation_epoch, account.account_status, JSON.stringify(account.proactive_preferences ?? {}),
+        previous.age_status, previous.account_status
+      ]);
+      if (update.rowCount === 0) {
+        throw Object.assign(new Error('账号状态已变化，请刷新后重试'), { status: 409, code: 'ACCOUNT_STATE_CHANGED' });
+      }
+      await this.client.query('UPDATE account_interaction_controls SET safety_mode = $2, user_pause_state = $3 WHERE account_id = $1', [this.accountId, account.safety_mode, account.user_pause_state]);
       await this.client.query('UPDATE required_notices SET state = $2, displayed_at = $3 WHERE notice_id = $1 AND account_id = $4', [account.required_notice.notice_id, mapNoticeState(account.required_notice.state), account.required_notice.displayed_at, this.accountId]);
       await syncEmergencyContact(this.client, this.accountId, account);
     }
@@ -587,7 +894,8 @@ class PostgresRequestStore extends DevelopmentStore {
     await syncRows(this.client, this.worldStateEvents, before.worldStateEvents, persistWorldStateEvent);
     await syncRows(this.client, this.conversations, before.conversations, (client, item, exists) => persistConversation(client, item, exists, retentionDays));
     // call_sessions 必须先于 messages：messages.call_session_id 外键依赖本表行。
-    await syncRows(this.client, this.callSessions, before.callSessions, persistCallSession);
+    await syncRows(this.client, this.callSessions, before.callSessions, (client, item, exists) =>
+      item.kind === 'ROOM' ? persistRoomCall(client, item, before.callSessions.get(item.call_id)) : persistCallSession(client, item, exists));
     await syncRows(this.client, this.conversationSummaries, before.conversationSummaries, persistConversationSummary, deleteConversationSummary);
     await syncRows(this.client, this.conversationSummaryJobs, before.conversationSummaryJobs, persistConversationSummaryJob);
     assertAppendOnly(before.outboxEvents, this.outboxEvents);
@@ -596,16 +904,23 @@ class PostgresRequestStore extends DevelopmentStore {
     for (const job of this.automaticMemoryJobs) {
       if (!newMessageJobs.has(job.messageId)) newMessageJobs.set(job.messageId, job);
     }
+    const newMessageRefs = new Map([...this.messageMemoryRefs.values()]
+      .filter((ref) => !before.messageMemoryRefs.has(ref.ref_id))
+      .map((ref) => [ref.message_id, ref]));
+    const inlineRefIds = new Set();
     await syncRows(this.client, this.messages, before.messages, (client, item, exists) => {
       const job = exists ? undefined : newMessageJobs.get(item.message_id);
       if (job) newMessageJobs.delete(item.message_id);
-      return persistMessage(client, item, exists, retentionDays, job, this.accountId);
+      const ref = !exists && !job ? newMessageRefs.get(item.message_id) : undefined;
+      if (ref) inlineRefIds.add(ref.ref_id);
+      return persistMessage(client, item, exists, retentionDays, job, this.accountId, ref);
     }, deleteMessage);
     // A job for an already persisted source still uses the idempotent insert.
     for (const job of newMessageJobs.values()) {
       await this.client.query(
-        'INSERT INTO automatic_memory_jobs (message_id, account_id, preference_version, revocation_epoch, mode) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (message_id) DO NOTHING',
-        [job.messageId, this.accountId, job.preferenceVersion, job.revocationEpoch, job.mode]
+        `INSERT INTO automatic_memory_jobs (message_id, account_id, preference_version, revocation_epoch, mode, source_utc_offset_minutes)
+          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (message_id) DO NOTHING`,
+        [job.messageId, this.accountId, job.preferenceVersion, job.revocationEpoch, job.mode, job.sourceUtcOffsetMinutes]
       );
     }
     await syncRows(this.client, this.candidates, before.candidates, persistCandidate);
@@ -636,22 +951,64 @@ class PostgresRequestStore extends DevelopmentStore {
     // 覆盖（域层已先删后插，这里防御同事务多次落库）。
     await syncRows(this.client, this.lifeEvents, before.lifeEvents, persistLifeEvent);
     await syncRows(this.client, this.lifeEventExtractionJobs, before.lifeEventExtractionJobs, persistLifeEventExtractionJob);
-    await syncRows(this.client, this.messageMemoryRefs, before.messageMemoryRefs, persistMessageMemoryRef, deleteMessageMemoryRef);
+    await syncRows(this.client, this.messageMemoryRefs, before.messageMemoryRefs,
+      (client, ref, exists) => inlineRefIds.has(ref.ref_id) ? undefined : persistMessageMemoryRef(client, ref, exists), deleteMessageMemoryRef);
     // 六项能力 A2：许可/任务/槽位。任务 UPDATE 守卫在途三态——0 行说明独立
     // Worker 已终结该任务（PUBLISHED 等），取消落空是合法竞态结果，跳过不回写
     //（方案：消息先提交则不声称能撤回已被看到的内容）。
     await syncRows(this.client, this.followupGrants, before.followupGrants, persistFollowupGrant);
     await syncRows(this.client, this.followupJobs, before.followupJobs, persistFollowupJob);
     await syncRows(this.client, this.proactiveDailySlots, before.proactiveDailySlots, persistProactiveDailySlot);
+    for (const [id,item] of this.companionRooms) if (changed(before.companionRooms.get(id),item)) await persistRoom(this.client,item,before.companionRooms.get(id));
+    for (const [id,item] of this.companionRoomSummaries) if(changed(before.companionRoomSummaries.get(id),item)) await require("./postgres-room-summaries").persistRoomSummary(this.client,item,before.companionRoomSummaries.get(id));
+    for (const [id,item] of this.companionShareGrants) if (changed(before.companionShareGrants.get(id),item)) await persistShareGrant(this.client,item,before.companionShareGrants.get(id));
+    // Release old generators before inserting a replacement for an interrupting input.
+    const changedTurns = [...this.companionRoomTurns].filter(([id,item]) => changed(before.companionRoomTurns.get(id),item));
+    changedTurns.sort((a,b) => Number(['PENDING','LEASED'].includes(a[1].state)) - Number(['PENDING','LEASED'].includes(b[1].state)));
+    for (const [,item] of changedTurns) await persistRoomTurn(this.client,item);
+    for (const [id,item] of this.companionRoomMessages) if (!before.companionRoomMessages.has(id)) await persistRoomMessage(this.client,item);
+    for (const [id,item] of this.companionRoomActions) if (!before.companionRoomActions.has(id)) await persistRoomAction(this.client,item);
+    for (const [id,item] of this.companionRoomEvents) if (!before.companionRoomEvents.has(id)) await persistRoomEvent(this.client,item);
+    // Cancel even jobs absent from a partial request snapshot, atomically with archive.
+    for (const character of this.characters.values()) {
+      if (character.status !== 'ARCHIVED' || before.characters.get(character.character_id)?.status === 'ARCHIVED') continue;
+      const scope = [this.accountId, character.character_id];
+      await cancelCharacterRooms(this.client, this.accountId, character.character_id);
+      await this.client.query(`UPDATE automatic_memory_jobs j SET state='CANCELLED', lease_id=NULL, result_code='CHARACTER_ARCHIVED'
+        FROM messages m JOIN conversations c ON c.conversation_id=m.conversation_id
+        WHERE j.message_id=m.message_id AND j.account_id=$1 AND c.account_id=$1 AND c.character_id=$2 AND j.state IN ('PENDING','PROCESSING')`, scope);
+      await this.client.query(`UPDATE conversation_summary_jobs j SET state='CANCELLED', completed_at=now(), last_error='CHARACTER_ARCHIVED'
+        FROM conversations c WHERE j.conversation_id=c.conversation_id AND j.account_id=$1 AND c.account_id=$1 AND c.character_id=$2 AND j.state IN ('PENDING','PROCESSING')`, scope);
+      await this.client.query(`UPDATE followup_jobs SET state='CANCELLED', lease_owner=NULL, lease_expires_at=NULL
+        WHERE account_id=$1 AND character_id=$2 AND state IN ('PENDING','LEASED','READY')`, scope);
+      // Rolling upgrade compatibility: DB-A installations have no activity tables yet.
+      const activityTable = await this.client.query("SELECT to_regclass('public.companion_activities') AS table_name");
+      if (activityTable.rows[0]?.table_name) await this.client.query(`UPDATE companion_activities
+        SET state='CANCELLED', version=version+1, updated_at=now(),
+          payload_json=payload_json || jsonb_build_object('state','CANCELLED','version',version+1,'updated_at',now())
+        WHERE account_id=$1 AND character_id=$2 AND state IN ('READY','ACTIVE','PAUSED')`, scope);
+      const jobsTable = await this.client.query("SELECT to_regclass('public.companion_jobs') AS table_name");
+      if (jobsTable.rows[0]?.table_name) await this.client.query(`UPDATE companion_jobs
+        SET state='CANCELLED', version=version+1, epoch=epoch+1, lease_token=NULL, lease_until=NULL, updated_at=now(),
+          payload_json=payload_json || jsonb_build_object('state','CANCELLED','version',version+1,'epoch',epoch+1,
+            'lease_token',NULL,'lease_until',NULL,'error_code','CHARACTER_ARCHIVED','updated_at',now())
+        WHERE account_id=$1 AND character_id=$2 AND state IN ('PENDING','RUNNING')`, scope);
+    }
     // 六项能力 A3：计划→步骤（复合 FK 依赖）→卡片→审批。无后台 Worker，
     // 全部写入来自用户操作驱动的请求事务；plan UPDATE 不带版本守卫（同 A1
     // 事件投影：并发裁决在请求事务+域层状态机）。
+    for (const [id,item] of this.companionJobs) if (changed(before.companionJobs.get(id),item)) await persistCompanionJob(this.client,item,before.companionJobs.get(id));
+    for (const [id,item] of this.companionActivities) if (changed(before.companionActivities.get(id),item)) await persistActivity(this.client,item,before.companionActivities.get(id));
+    for (const [id,item] of this.companionActivityActions) if (!before.companionActivityActions.has(id)) await persistActivityAction(this.client,item);
+    for (const [id,item] of this.companionActivityMessages) if (changed(before.companionActivityMessages.get(id),item)) await persistActivityMessage(this.client,item,before.companionActivityMessages.get(id));
+    for (const [id,item] of this.companionJournalEntries) if (changed(before.companionJournalEntries.get(id),item)) await persistJournal(this.client,item,before.companionJournalEntries.get(id));
     await syncRows(this.client, this.companionPlans, before.companionPlans, persistCompanionPlan);
     await syncRows(this.client, this.companionPlanSteps, before.companionPlanSteps, persistCompanionPlanStep);
     await syncRows(this.client, this.artifactCards, before.artifactCards, persistArtifactCard);
     await syncRows(this.client, this.actionRequests, before.actionRequests, persistActionRequest);
     // A4 注销清理硬删除落地（演练抓到的缺口：只删内存 Map 时 DB 行残留而
     // 账本已标 COMPLETED）：按 hardDelete 登记的 id 精确发 DELETE。
+    await invalidateJournalSources(this.client, this.accountId, changedJournalSources(before, this));
     await drainPendingHardDeletes(this);
     await syncRows(this.client, this.mediaAssets, before.mediaAssets, persistMediaAsset);
     assertAppendOnly(before.entitlementLedgers, this.entitlementLedgers);
@@ -668,6 +1025,7 @@ class PostgresRequestStore extends DevelopmentStore {
     await syncRows(this.client, this.trialFeedback, before.trialFeedback, persistTrialFeedback);
     await syncRows(this.client, this.notifications, before.notifications, persistNotification);
     await syncIdempotency(this.client, this, before.idempotency);
+    if(this.characterDeletionScopeComplete)await require('./postgres-character-deletion').finishCharacterDeletionFlush(this);
   }
 }
 
@@ -679,6 +1037,14 @@ async function syncRows(client, current, previous, persist, remove) {
 // A4：注销清理登记的硬删除按 id 精确落地（表名→[主键列, account 过滤列]）。
 // 槽位表键是 `${account}:${date}` 复合字符串，单独拆列处理。
 async function drainPendingHardDeletes(store) {
+  if (store.pendingInteractionAccountDeletion === store.accountId) {
+    for (const table of ['companion_room_summaries', 'companion_share_grants', 'companion_room_actions', 'companion_room_messages', 'companion_room_turns', 'companion_room_members', 'companion_rooms', 'companion_journal_sources', 'companion_journal_entries', 'companion_jobs',
+      'companion_activity_actions', 'companion_activity_messages', 'companion_activities']) {
+      const exists = await store.client.query('SELECT to_regclass($1) AS table_name', [`public.${table}`]);
+      if (exists.rows[0]?.table_name) await store.client.query(`DELETE FROM ${table} WHERE account_id=$1`, [store.accountId]);
+    }
+    store.pendingInteractionAccountDeletion = null;
+  }
   const pending = store.pendingHardDeletes;
   if (!pending) return;
   const plan = [
@@ -763,21 +1129,36 @@ async function persistConversation(client, item, exists, retentionDays) {
   if (exists) return client.query('UPDATE conversations SET status = $2, deleted_at = $3 WHERE conversation_id = $1 AND account_id = $4', [item.conversation_id, mapConversationStatus(item.status), item.deleted_at || null, item.account_id]);
   return client.query("INSERT INTO conversations (conversation_id, account_id, character_id, status, created_at, retention_expires_at) VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, CURRENT_TIMESTAMP), COALESCE($5::timestamptz, CURRENT_TIMESTAMP) + make_interval(days => $6))", [item.conversation_id, item.account_id, item.character_id, mapConversationStatus(item.status), item.created_at || null, retentionDays]);
 }
-async function persistMessage(client, item, exists, retentionDays, job, accountId) {
+async function persistMessage(client, item, exists, retentionDays, job, accountId, ref) {
   if (exists) return;
+  const { effectiveChatSource, effectiveChatStartedAt, effectiveChatSessionKey } = require('../domain/effective-chat-turn');
+  const metadata = [
+    ['effective_chat_source_id', item[effectiveChatSource], 'uuid'],
+    ['effective_chat_started_at', item[effectiveChatStartedAt], 'timestamptz'],
+    ['effective_chat_session_key', item[effectiveChatSessionKey], 'uuid']
+  ].filter(([, value]) => value != null);
+  const sourceColumn = metadata.map(([column]) => ', ' + column).join('');
+  const sourceValue = metadata.map(([, , type], index) => `, $${15 + index}::${type}`).join('');
+  const offset = metadata.length;
   const insert = `INSERT INTO messages (
     message_id, conversation_id, actor, content_ciphertext, created_at, retention_expires_at, provider, model_version,
-    ai_generated, world_state_id, world_state_version, attachments, call_session_id
+    ai_generated, world_state_id, world_state_version, attachments, call_session_id, shared_dependencies${sourceColumn}
   ) VALUES ($1, $2, $3, convert_to($4, 'UTF8'), COALESCE($5::timestamptz, CURRENT_TIMESTAMP),
-    COALESCE($5::timestamptz, CURRENT_TIMESTAMP) + make_interval(days => $6), $7, $8, $9, $10, $11, $12::jsonb, $13)`;
+    COALESCE($5::timestamptz, CURRENT_TIMESTAMP) + make_interval(days => $6), $7, $8, $9, $10, $11, $12::jsonb, $13, $14::jsonb${sourceValue})`;
   const values = [item.message_id, item.conversation_id, item.actor, item.text, item.created_at || null, retentionDays,
     item.provider || null, item.model_version || null, Boolean(item.ai_generated), item.world_state_id || null,
-    item.world_state_version || null, JSON.stringify(item.attachments ?? []), item.call_session_id || null];
+    item.world_state_version || null, JSON.stringify(item.attachments ?? []), item.call_session_id || null, JSON.stringify(item.shared_dependencies ?? [])];
+  values.push(...metadata.map(([, value]) => value));
+  if (ref) return client.query(`WITH source AS (${insert} RETURNING message_id, conversation_id)
+    INSERT INTO message_memory_refs (ref_id, message_id, account_id, character_id, conversation_id, refs_json, context_bundle_version, created_at)
+    SELECT $${15 + offset}, message_id, $${16 + offset}, $${17 + offset}, conversation_id, $${18 + offset}::jsonb, $${19 + offset}, $${20 + offset}::timestamptz FROM source
+    ON CONFLICT (message_id) DO UPDATE SET refs_json = EXCLUDED.refs_json, context_bundle_version = EXCLUDED.context_bundle_version`,
+  [...values, ref.ref_id, ref.account_id, ref.character_id, JSON.stringify(ref.refs_json ?? { refs: [] }), ref.context_bundle_version, ref.created_at]);
   if (!job) return client.query(insert, values);
   return client.query(`WITH source AS (${insert} RETURNING message_id)
-    INSERT INTO automatic_memory_jobs (message_id, account_id, preference_version, revocation_epoch, mode)
-    SELECT message_id, $14, $15, $16, $17 FROM source ON CONFLICT (message_id) DO NOTHING`,
-  [...values, accountId, job.preferenceVersion, job.revocationEpoch, job.mode]);
+    INSERT INTO automatic_memory_jobs (message_id, account_id, preference_version, revocation_epoch, mode, source_utc_offset_minutes)
+    SELECT message_id, $${15 + offset}, $${16 + offset}, $${17 + offset}, $${18 + offset}, $${19 + offset} FROM source ON CONFLICT (message_id) DO NOTHING`,
+  [...values, accountId, job.preferenceVersion, job.revocationEpoch, job.mode, job.sourceUtcOffsetMinutes]);
 }
 async function persistCallSession(client, item, exists) {
   if (exists) {
@@ -855,7 +1236,7 @@ async function deleteOcImport(client, item) { return client.query('DELETE FROM o
 async function persistCandidate(client, item, exists) { if (exists) return client.query('UPDATE memory_candidates SET state = $2, normalized_value = $3, display_text = $4, last_transition_actor = $5, version = $6, rejected_at = $7::timestamptz, rejection_undo_until = $8::timestamptz, updated_at = CURRENT_TIMESTAMP WHERE candidate_id = $1 AND account_id = $9', [item.candidate_id, item.state, JSON.stringify(item.normalized_value), item.display_text, 'USER', item.version, item.rejected_at || null, item.rejection_undo_until || null, item.account_id]); return client.query(`INSERT INTO memory_candidates (candidate_id, account_id, character_id, state, type, normalized_value, display_text, provider, expires_at, source_message_id, rejected_at, rejection_undo_until) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $12::timestamptz)`, [item.candidate_id, item.account_id, item.character_id, item.state, item.type, JSON.stringify(item.normalized_value), item.display_text, item.provider, item.expires_at, item.source_message_id, item.rejected_at || null, item.rejection_undo_until || null]); }
 async function persistAsset(client, item, exists) { if (exists) return client.query('UPDATE relationship_assets SET state = $2, deleted_at = $3, superseded_by = $5, index_state = $6 WHERE asset_id = $1 AND account_id = $4', [item.asset_id, item.state, item.deleted_at || null, item.account_id, item.superseded_by || null, item.index_state || 'PENDING']); return client.query(`INSERT INTO relationship_assets (asset_id, account_id, character_id, type, value_json, display_text, state, index_state, source_candidate_id, activation_actor, automatic_source_message_id, automatic_policy_version, valid_until) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz)`, [item.asset_id, item.account_id, item.character_id, item.type, JSON.stringify(item.value), item.display_text, item.state, item.index_state || 'PENDING', item.source_candidate_id || null, item.origin === 'AUTOMATIC' ? 'SYSTEM' : 'USER', item.automatic_source_message_id || null, item.automatic_policy_version || null, item.valid_until || null]); }
 async function persistMediaJob(client, item, exists) {
-  const values = [item.job_id, item.account_id, item.character_id, item.conversation_id || null, item.source_message_id || null, item.input_asset_id || null, item.reference_asset_id || null, item.entitlement_id || null, item.type, item.state, item.attempts, item.provider || null, item.provider_request_id || null, item.provider_job_id || null, item.moderation_policy_version || null, item.result_asset_id || null, item.transcript_text || null, item.transcript_state || null, item.failure_code || null, item.provider_error_code || null, item.world_state_id || null, item.world_state_version || null, item.scene_contract ? JSON.stringify(item.scene_contract) : null, item.voice_id || null, item.voice_version || null, item.voice_gender || null, item.authorization_record_id || null, item.rights_review_id || null, item.rights_review_state || null, item.tts_text || null, item.emotion_category || null, item.emotion_intensity ?? null, item.emotion_source || null, item.tts_speed ?? null, item.created_at || null];
+  const values = [item.job_id, item.account_id, item.character_id, item.conversation_id || null, item.source_message_id || null, item.input_asset_id || null, item.reference_asset_id || null, item.entitlement_id || null, item.type, item.state, item.attempts, item.provider || null, item.provider_request_id || null, item.provider_job_id || null, item.moderation_policy_version || null, item.result_asset_id || null, item.transcript_text || null, item.transcript_state || null, item.failure_code || null, item.provider_error_code || null, item.world_state_id || null, item.world_state_version || null, item.scene_contract ? JSON.stringify(item.scene_contract) : null, item.voice_id || null, item.voice_version || null, item.voice_gender || null, item.authorization_record_id || null, item.rights_review_id || null, item.rights_review_state || null, item.tts_text || null, item.emotion_category || null, item.emotion_intensity ?? null, item.emotion_source || null, item.tts_speed ?? null, item.created_at || null, item.character_version ?? null];
   if (exists) {
     // UPDATE must bind only referenced, consecutively numbered parameters.
     // PostgreSQL otherwise raises 42P18 for unused null parameters such as the
@@ -871,29 +1252,29 @@ async function persistMediaJob(client, item, exists) {
       item.voice_version || null, item.voice_gender || null, item.authorization_record_id || null,
       item.rights_review_id || null, item.rights_review_state || null, item.tts_text || null,
       item.emotion_category || null, item.emotion_intensity ?? null, item.emotion_source || null,
-      item.tts_speed ?? null
+      item.tts_speed ?? null, item.character_version ?? null
     ];
-    return client.query('UPDATE media_jobs SET conversation_id = $3, source_message_id = $4, input_asset_id = $5, reference_asset_id = $6, entitlement_id = $7, state = $8, attempts = $9, provider = $10, provider_request_id = $11, provider_job_id = $12, moderation_policy_version = $13, result_asset_id = $14, transcript_text = $15, transcript_state = $16, failure_code = $17, provider_error_code = $18, world_state_id = $19, world_state_version = $20, scene_contract = $21::jsonb, voice_id = $22, voice_version = $23, voice_gender = $24, authorization_record_id = $25, rights_review_id = $26, rights_review_state = $27, tts_text = $28, emotion_category = $29, emotion_intensity = $30, emotion_source = $31, tts_speed = $32::numeric WHERE job_id = $1 AND account_id = $2', updateValues);
+    return client.query('UPDATE media_jobs SET conversation_id = $3, source_message_id = $4, input_asset_id = $5, reference_asset_id = $6, entitlement_id = $7, state = $8, attempts = $9, provider = $10, provider_request_id = $11, provider_job_id = $12, moderation_policy_version = $13, result_asset_id = $14, transcript_text = $15, transcript_state = $16, failure_code = $17, provider_error_code = $18, world_state_id = $19, world_state_version = $20, scene_contract = $21::jsonb, voice_id = $22, voice_version = $23, voice_gender = $24, authorization_record_id = $25, rights_review_id = $26, rights_review_state = $27, tts_text = $28, emotion_category = $29, emotion_intensity = $30, emotion_source = $31, tts_speed = $32::numeric, character_version = $33 WHERE job_id = $1 AND account_id = $2', updateValues);
   }
-  return client.query('INSERT INTO media_jobs (job_id, account_id, character_id, conversation_id, source_message_id, input_asset_id, reference_asset_id, entitlement_id, type, state, attempts, provider, provider_request_id, provider_job_id, moderation_policy_version, result_asset_id, transcript_text, transcript_state, failure_code, provider_error_code, world_state_id, world_state_version, scene_contract, voice_id, voice_version, voice_gender, authorization_record_id, rights_review_id, rights_review_state, tts_text, emotion_category, emotion_intensity, emotion_source, tts_speed, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23::jsonb, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34::numeric, COALESCE($35::timestamptz, CURRENT_TIMESTAMP))', values);
+  return client.query('INSERT INTO media_jobs (job_id, account_id, character_id, conversation_id, source_message_id, input_asset_id, reference_asset_id, entitlement_id, type, state, attempts, provider, provider_request_id, provider_job_id, moderation_policy_version, result_asset_id, transcript_text, transcript_state, failure_code, provider_error_code, world_state_id, world_state_version, scene_contract, voice_id, voice_version, voice_gender, authorization_record_id, rights_review_id, rights_review_state, tts_text, emotion_category, emotion_intensity, emotion_source, tts_speed, created_at, character_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23::jsonb, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34::numeric, COALESCE($35::timestamptz, CURRENT_TIMESTAMP), $36)', values);
 }
 async function persistMediaAsset(client, item, exists) {
   if (exists) {
     const updateValues = [
       item.asset_id, item.account_id, item.state, item.byte_length, item.checksum, item.object_key,
       item.provider_request_id || null, item.confirmation_state || null, item.moderation_policy_version || null,
-      item.failure_code || null, item.deleted_at || null, item.rights_review_id || null, item.message_id || null
+      item.failure_code || null, item.deleted_at || null, item.rights_review_id || null, item.message_id || null, item.object_version ?? null
     ];
-    return client.query('UPDATE media_assets SET state = $3, byte_length = $4, checksum = $5, object_key = $6, provider_request_id = $7, confirmation_state = $8, moderation_policy_version = $9, failure_code = $10, deleted_at = $11::timestamptz, rights_review_id = $12, message_id = $13 WHERE asset_id = $1 AND account_id = $2', updateValues);
+    return client.query('UPDATE media_assets SET state = $3, byte_length = $4, checksum = $5, object_key = $6, provider_request_id = $7, confirmation_state = $8, moderation_policy_version = $9, failure_code = $10, deleted_at = $11::timestamptz, rights_review_id = $12, message_id = $13, object_version = $14 WHERE asset_id = $1 AND account_id = $2', updateValues);
   }
   const insertValues = [
     item.asset_id, item.account_id, item.character_id, item.job_id || null, item.type, item.state,
     item.media_type, item.mime_type, item.byte_length, item.checksum, item.object_key, item.provider,
     item.provider_request_id || null, Boolean(item.ai_generated), item.aigc_mark_version,
     item.confirmation_state || null, item.moderation_policy_version || null, item.failure_code || null,
-    item.created_at || null, item.rights_review_id || null, item.conversation_id || null, item.message_id || null, item.width || null, item.height || null, item.metadata_stripped ?? null
+    item.created_at || null, item.rights_review_id || null, item.conversation_id || null, item.message_id || null, item.width || null, item.height || null, item.metadata_stripped ?? null, item.object_version ?? null
   ];
-  return client.query('INSERT INTO media_assets (asset_id, account_id, character_id, job_id, type, state, media_type, mime_type, byte_length, checksum, object_key, provider, provider_request_id, ai_generated, aigc_mark_version, confirmation_state, moderation_policy_version, failure_code, created_at, rights_review_id, conversation_id, message_id, width, height, metadata_stripped) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, CURRENT_TIMESTAMP), $20, $21, $22, $23, $24, $25)', insertValues);
+  return client.query('INSERT INTO media_assets (asset_id, account_id, character_id, job_id, type, state, media_type, mime_type, byte_length, checksum, object_key, provider, provider_request_id, ai_generated, aigc_mark_version, confirmation_state, moderation_policy_version, failure_code, created_at, rights_review_id, conversation_id, message_id, width, height, metadata_stripped, object_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, CURRENT_TIMESTAMP), $20, $21, $22, $23, $24, $25, $26)', insertValues);
 }
 async function persistEntitlementLedger(client, item, exists) {
   if (exists) return;
@@ -909,19 +1290,32 @@ async function persistSubscription(client, item, exists) {
 }
 async function persistSubscriptionOrder(client, item, exists) {
   const values = [item.order_id, item.account_id, item.subscription_id, item.sku, item.amount_fen, item.currency, item.state, item.channel, Boolean(item.auto_renew), item.disclosure_version, item.created_at || null];
-  if (exists) return client.query('UPDATE subscription_orders SET state = $7 WHERE order_id = $1 AND account_id = $2', values);
+  if (exists) return client.query('UPDATE subscription_orders SET state = $3 WHERE order_id = $1 AND account_id = $2', [item.order_id, item.account_id, item.state]);
+  if (item.channel === 'DEVELOPMENT_SIMULATED') return client.query(`INSERT INTO subscription_orders
+    (order_id, account_id, subscription_id, sku, amount_fen, currency, state, channel, auto_renew, disclosure_version, created_at, development_exposure_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,statement_timestamp(),
+      (SELECT exposure_id FROM development_offer_exposures
+       WHERE account_id = $2 AND exposure_id = $11 AND sku = $4 AND amount_fen = $5 AND currency = $6
+         AND viewed_at <= statement_timestamp()
+         AND viewed_at > statement_timestamp() - INTERVAL '7 days'))`, [...values.slice(0, -1), item.development_exposure_id || null]);
   return client.query('INSERT INTO subscription_orders (order_id, account_id, subscription_id, sku, amount_fen, currency, state, channel, auto_renew, disclosure_version, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::timestamptz, CURRENT_TIMESTAMP))', values);
 }
 async function persistPaymentEvent(client, item, exists) {
   if (exists) return;
-  return client.query('INSERT INTO payment_events (provider_event_id, account_id, subscription_id, event_type, transaction_ref_hash, event_hash, outcome, quarantine_reason, effective_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz)', [item.provider_event_id, item.account_id || null, item.subscription_id || null, item.event_type, item.transaction_ref_hash, item.event_hash, item.outcome, item.quarantine_reason || null, item.effective_at]);
+  return client.query(`INSERT INTO payment_events (provider_event_id, account_id, subscription_id, event_type, transaction_ref_hash,
+    event_hash, outcome, quarantine_reason, effective_at, refund_ref_hash, refund_amount_fen, refund_currency)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10, $11, $12)`,
+  [item.provider_event_id, item.account_id || null, item.subscription_id || null, item.event_type, item.transaction_ref_hash,
+    item.event_hash, item.outcome, item.quarantine_reason || null, item.effective_at,
+    item.refund_ref_hash ?? null, item.refund_amount_fen ?? null, item.refund_currency ?? null]);
 }
 async function persistPaymentQuarantine(client, item, exists) {
   if (exists) return;
   return client.query('INSERT INTO payment_event_quarantines (provider_event_id, reason, received_at) VALUES ($1, $2, $3::timestamptz)', [item.provider_event_id, item.reason, item.received_at]);
 }
 async function persistDeletionJob(client, item, exists) {
-  if (!exists) return client.query(`INSERT INTO deletion_jobs (deletion_job_id, account_id, asset_id, scope, state, online_disabled_at, revocation_epoch, physical_cleanup_state, note) VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, $6, $7, $8)`, [item.deletion_job_id, item.account_id, item.asset_id, item.scope, item.state, item.revocation_epoch, item.physical_cleanup_state, item.note]);
+  if(!exists&&item.scope!=='CHARACTER')return client.query(`INSERT INTO deletion_jobs (deletion_job_id,account_id,asset_id,scope,state,online_disabled_at,revocation_epoch,physical_cleanup_state,note) VALUES($1,$2,$3,$4,$5,CURRENT_TIMESTAMP,$6,$7,$8)`,[item.deletion_job_id,item.account_id,item.asset_id,item.scope,item.state,item.revocation_epoch,item.physical_cleanup_state,item.note]);
+  if (!exists) return client.query(`INSERT INTO deletion_jobs (deletion_job_id, account_id, asset_id, scope, state, online_disabled_at, revocation_epoch, physical_cleanup_state, note, character_id) VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, $6, $7, $8, $9)`, [item.deletion_job_id, item.account_id, item.asset_id, item.scope, item.state, item.revocation_epoch, item.physical_cleanup_state, item.note, item.character_id||null]);
   // 清理 Worker 的状态流转（ONLINE_DISABLED → COMPLETED）与回执字段。
   return client.query(`UPDATE deletion_jobs SET state = $2, physical_cleanup_state = $3, note = $4, backup_deadline = COALESCE($5::timestamptz, backup_deadline), receipt_version = COALESCE($6, receipt_version), updated_at = CURRENT_TIMESTAMP WHERE deletion_job_id = $1`, [item.deletion_job_id, item.state, item.physical_cleanup_state, item.note, item.backup_deadline || null, item.receipt_version || null]);
 }
@@ -967,7 +1361,7 @@ async function persistDailyChatUsage(client, item, exists) {
   [item.account_id, item.usage_date, item.chat_rounds, item.billed_input_tokens, item.reserved_input_tokens, item.updated_at]);
 }
 async function persistConversationSummary(client, item, exists) {
-  if (exists) return client.query('UPDATE conversation_summaries SET state = $2, invalidated_at = $3::timestamptz WHERE summary_id = $1 AND account_id = $4', [item.summary_id, item.state, item.invalidated_at || null, item.account_id]);
+  if (exists) return client.query("UPDATE conversation_summaries SET state = $2, invalidated_at = $3::timestamptz, summary_ciphertext=convert_to($5, 'UTF8') WHERE summary_id = $1 AND account_id = $4", [item.summary_id, item.state, item.invalidated_at || null, item.account_id, item.text]);
   return client.query(`INSERT INTO conversation_summaries (summary_id, account_id, conversation_id, source_from_id, source_to_id, summary_ciphertext, model_route_id, prompt_version, source_checksum, revocation_epoch, state, created_at, invalidated_at, retention_expires_at)
     VALUES ($1, $2, $3, $4, $5, convert_to($6, 'UTF8'), $7, $8, $9, $10, $11, $12::timestamptz, $13::timestamptz, $14::timestamptz)`,
   [item.summary_id, item.account_id, item.conversation_id, item.source_from_id, item.source_to_id, item.text, item.model_route_id, item.prompt_version, item.source_checksum, item.revocation_epoch, item.state, item.created_at, item.invalidated_at, item.retention_expires_at]);
@@ -1089,9 +1483,25 @@ async function persistOperationMetric(client, item, exists) {
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, CURRENT_TIMESTAMP))`,
   [item.metric_id, item.account_id, item.capability, item.provider, item.model_version || null, item.input_tokens, item.output_tokens, item.latency_ms, item.outcome, item.created_at || null]);
 }
-async function syncIdempotency(client, store, previous) { for (const [storageKey, item] of store.idempotency) { if (previous.has(storageKey)) continue; const segments = storageKey.split(':'); const method = segments[1]; const requestPath = segments[2]; const key = segments.slice(3).join(':'); await client.query(`INSERT INTO idempotency_keys (account_id, request_method, request_path, idempotency_key, request_hash, response_status, response_body) VALUES ($1, $2, $3, $4, decode($5, 'hex'), $6, $7::jsonb)`, [store.accountId, method, requestPath, key, item.bodyHash, item.result.status, JSON.stringify(item.result.body)]); } }
+async function syncIdempotency(client, store, previous) {
+ for (const [storageKey,item] of store.idempotency) {
+  const segments=storageKey.split(':'),method=segments[1],requestPath=segments[2],key=segments.slice(3).join(':');
+  const old=previous.get(storageKey);
+  if(old){
+   if(!changed(old,item))continue;
+   if(item.bodyHash!==old.bodyHash||item.result?.status!==410||item.result?.body?.error?.code!=='CONTENT_REVOKED')throw Error('IDEMPOTENCY_CACHE_MUTATION_INVALID');
+   // A cache entry may only become a content-free tombstone. Retain the hash
+   // and identity so deleting content never enables the paid action to rerun.
+   const body={error:{code:'CONTENT_REVOKED',message:'原响应的消息来源已失效',retryable:false,details:{}}};
+   const result=await client.query(`UPDATE idempotency_keys SET response_status=410,response_body=$6::jsonb,updated_at=now() WHERE account_id=$1 AND request_method=$2 AND request_path=$3 AND idempotency_key=$4 AND request_hash=decode($5,'hex') RETURNING idempotency_key`,[store.accountId,method,requestPath,key,old.bodyHash,JSON.stringify(body)]);
+   if(result.rowCount!==1)throw Error('IDEMPOTENCY_CACHE_CONFLICT');
+   continue;
+  }
+  await client.query(`INSERT INTO idempotency_keys (account_id, request_method, request_path, idempotency_key, request_hash, response_status, response_body) VALUES ($1, $2, $3, $4, decode($5, 'hex'), $6, $7::jsonb)`,[store.accountId,method,requestPath,key,item.bodyHash,item.result.status,JSON.stringify(item.result.body)]);
+ }
+}
 
-function snapshot(store) { return Object.freeze({ accounts: cloneMap(store.accounts), characters: cloneMap(store.characters), worldStates: cloneMap(store.worldStates), worldStateEvents: cloneMap(store.worldStateEvents), userPreferences: cloneMap(store.userPreferences), conversations: cloneMap(store.conversations), messages: cloneMap(store.messages), conversationSummaries: cloneMap(store.conversationSummaries), conversationSummaryJobs: cloneMap(store.conversationSummaryJobs), outboxEvents: cloneMap(store.outboxEvents), candidates: cloneMap(store.candidates), assets: cloneMap(store.assets), mediaJobs: cloneMap(store.mediaJobs), mediaAssets: cloneMap(store.mediaAssets), callSessions: cloneMap(store.callSessions), callTurns: cloneMap(store.callTurns), entitlementLedgers: cloneMap(store.entitlementLedgers), subscriptions: cloneMap(store.subscriptions), subscriptionOrders: cloneMap(store.subscriptionOrders), paymentEvents: cloneMap(store.paymentEvents), paymentEventQuarantines: cloneMap(store.paymentEventQuarantines), deletionJobs: cloneMap(store.deletionJobs), deletionTargets: cloneMap(store.deletionTargets), complaints: cloneMap(store.complaints), proactiveEvents: cloneMap(store.proactiveEvents), proactiveMessages: cloneMap(store.proactiveMessages), dailyChatUsage: cloneMap(store.dailyChatUsage), operationMetrics: cloneMap(store.operationMetrics), messageFeedback: cloneMap(store.messageFeedback), trialFeedback: cloneMap(store.trialFeedback), notifications: cloneMap(store.notifications), ocImports: cloneMap(store.ocImports), contentRightsReviews: cloneMap(store.contentRightsReviews), contentRightsAppeals: cloneMap(store.contentRightsAppeals), contentRightsDecisions: cloneMap(store.contentRightsDecisions), ageReviewDecisions: cloneMap(store.ageReviewDecisions), assetEmbeddingJobs: cloneMap(store.assetEmbeddingJobs), assetEmbeddings: cloneMap(store.assetEmbeddings), assetEmbeddingDeadLetters: cloneMap(store.assetEmbeddingDeadLetters), lifeEvents: cloneMap(store.lifeEvents), lifeEventExtractionJobs: cloneMap(store.lifeEventExtractionJobs), messageMemoryRefs: cloneMap(store.messageMemoryRefs), followupGrants: cloneMap(store.followupGrants), followupJobs: cloneMap(store.followupJobs), proactiveDailySlots: cloneMap(store.proactiveDailySlots), companionPlans: cloneMap(store.companionPlans), companionPlanSteps: cloneMap(store.companionPlanSteps), artifactCards: cloneMap(store.artifactCards), actionRequests: cloneMap(store.actionRequests), idempotency: cloneMap(store.idempotency) }); }
+function snapshot(store) { return Object.freeze({ companionRoomSummaries: cloneMap(store.companionRoomSummaries), companionShareGrants: cloneMap(store.companionShareGrants), companionRoomEvents: cloneMap(store.companionRoomEvents), companionRooms: cloneMap(store.companionRooms), companionRoomTurns: cloneMap(store.companionRoomTurns), companionRoomMessages: cloneMap(store.companionRoomMessages), companionRoomActions: cloneMap(store.companionRoomActions), companionJobs: cloneMap(store.companionJobs), companionJournalEntries: cloneMap(store.companionJournalEntries), companionActivities: cloneMap(store.companionActivities), companionActivityActions: cloneMap(store.companionActivityActions), companionActivityMessages: cloneMap(store.companionActivityMessages), accounts: cloneMap(store.accounts), characters: cloneMap(store.characters), worldStates: cloneMap(store.worldStates), worldStateEvents: cloneMap(store.worldStateEvents), userPreferences: cloneMap(store.userPreferences), conversations: cloneMap(store.conversations), messages: cloneMap(store.messages), conversationSummaries: cloneMap(store.conversationSummaries), conversationSummaryJobs: cloneMap(store.conversationSummaryJobs), outboxEvents: cloneMap(store.outboxEvents), candidates: cloneMap(store.candidates), assets: cloneMap(store.assets), mediaJobs: cloneMap(store.mediaJobs), mediaAssets: cloneMap(store.mediaAssets), callSessions: cloneMap(store.callSessions), callTurns: cloneMap(store.callTurns), entitlementLedgers: cloneMap(store.entitlementLedgers), subscriptions: cloneMap(store.subscriptions), subscriptionOrders: cloneMap(store.subscriptionOrders), paymentEvents: cloneMap(store.paymentEvents), paymentEventQuarantines: cloneMap(store.paymentEventQuarantines), deletionJobs: cloneMap(store.deletionJobs), deletionTargets: cloneMap(store.deletionTargets), complaints: cloneMap(store.complaints), proactiveEvents: cloneMap(store.proactiveEvents), proactiveMessages: cloneMap(store.proactiveMessages), dailyChatUsage: cloneMap(store.dailyChatUsage), operationMetrics: cloneMap(store.operationMetrics), messageFeedback: cloneMap(store.messageFeedback), trialFeedback: cloneMap(store.trialFeedback), notifications: cloneMap(store.notifications), ocImports: cloneMap(store.ocImports), contentRightsReviews: cloneMap(store.contentRightsReviews), contentRightsAppeals: cloneMap(store.contentRightsAppeals), contentRightsDecisions: cloneMap(store.contentRightsDecisions), ageReviewDecisions: cloneMap(store.ageReviewDecisions), assetEmbeddingJobs: cloneMap(store.assetEmbeddingJobs), assetEmbeddings: cloneMap(store.assetEmbeddings), assetEmbeddingDeadLetters: cloneMap(store.assetEmbeddingDeadLetters), lifeEvents: cloneMap(store.lifeEvents), lifeEventExtractionJobs: cloneMap(store.lifeEventExtractionJobs), messageMemoryRefs: cloneMap(store.messageMemoryRefs), followupGrants: cloneMap(store.followupGrants), followupJobs: cloneMap(store.followupJobs), proactiveDailySlots: cloneMap(store.proactiveDailySlots), companionPlans: cloneMap(store.companionPlans), companionPlanSteps: cloneMap(store.companionPlanSteps), artifactCards: cloneMap(store.artifactCards), actionRequests: cloneMap(store.actionRequests), idempotency: cloneMap(store.idempotency) }); }
 function cloneMap(map) { return new Map([...map].map(([key, value]) => [key, JSON.parse(JSON.stringify(value))])); }
 function changed(previous, current) { return JSON.stringify(previous) !== JSON.stringify(current); }
 function noticeIdFor(accountId) { return accountId === DEVELOPMENT_DATABASE_ACCOUNT_IDS.acct_dev_alice ? '00000000-0000-7000-8000-0000000000a3' : '00000000-0000-7000-8000-0000000000b3'; }
@@ -1109,3 +1519,9 @@ function databaseDate(value) {
 function dateTimeValue(value) { return value instanceof Date ? value.toISOString() : String(value); }
 
 module.exports = { DEVELOPMENT_DATABASE_ACCOUNT_IDS, PostgresStore, PostgresRequestStore };
+
+
+
+
+
+

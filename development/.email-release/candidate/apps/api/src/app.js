@@ -1,0 +1,4982 @@
+'use strict';
+const { resolveCharacterScope } = require('./domain/character-scope');
+const { characterCapacityForAccount, allocateCharacterSlot } = require('./domain/character-capacity');
+const { markEffectiveChatTurn } = require('./domain/effective-chat-turn');
+
+const http = require('node:http');
+const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
+const { readFile } = require('node:fs/promises');
+const path = require('node:path');
+const { evaluateAccess } = require('./domain/access-policy');
+const { generateReply, mockPlanProposer } = require('./domain/mock-adapter');
+const { assessSafety, responseForExistingSafetyMode } = require('./domain/safety-policy');
+const { assessModelOutputAuthority } = require('./domain/model-output-policy');
+const { DevelopmentStore } = require('./domain/store');
+const { LocalPrivateMediaStore } = require('./media/local-private-media-store');
+const { applyRawInteractionRetention } = require('./domain/retention');
+const { MAX_ASR_AUDIO_BYTES, VOICE_FORMATS } = require('./providers/tencent-asr-adapter');
+const { DailyChatUsageError, commitDailyChatUsage, currentDailyChatUsage, estimateInputTokens, inputTokensFromProviderUsage, releaseDailyChatUsage, reserveDailyChatUsage } = require('./domain/daily-chat-usage');
+const { SubscriptionLifecycle } = require('./domain/subscription-lifecycle');
+const { MediaEntitlementService } = require('./domain/media-entitlement-service');
+const personaRelease = require('./domain/persona-release-service');
+const { evaluateProactiveDispatch } = require('./domain/proactive-policy');
+const { PROACTIVE_TEMPLATES } = require('./domain/proactive-templates');
+const { AuthService } = require('./domain/auth-service');
+const { MemoryTrialInviteAuth, TrialAuthError } = require('./domain/trial-invite-auth');
+const { tagWithAigcMetadata, tagPngWithAigcMetadata, tagJpegWithAigcMetadata, AIGC_MARK_VERSION_AUDIO, AIGC_MARK_VERSION_IMAGE } = require('./media/aigc-metadata');
+const { rankRelationshipAssets } = require('./domain/relationship-recall');
+const { registerAccountDeletionTargets, registerConversationDeletionTargets, registerDeletionTargets, completeDeletionTarget, failDeletionTarget, runAccountDeletionCleanup, deletionReceipt } = require('./domain/deletion-orchestration');
+const { advanceImageJob, releaseImageEntitlement } = require('./domain/image-job-advance');
+const { recordOperationMetric, providerName, providerModelVersion, moderateTextWithMetric, moderateImageWithMetric } = require('./domain/operation-metrics');
+const { resolveEmotion, emotionSpeedHint, isSupportedEmotionCategory, sanitizeTtsText, truncateForTts, mp3DurationSeconds } = require('./domain/tts-delivery');
+const { invalidateSummaries, validSummary } = require('./domain/conversation-summary');
+const { cancelConversationSummaryJobs, enqueueConversationSummary, replayConversationSummaryDeadLetter } = require('./domain/conversation-summary-worker');
+const { DEVELOPMENT_EMBEDDING_MODEL_VERSION, cosineSimilarity, deterministicEmbedding, enqueueAssetEmbedding, invalidateAssetEmbedding, replayAssetEmbeddingDeadLetter, startAssetEmbeddingWorker } = require('./domain/asset-embedding-worker');
+const { scheduleAccountNotifications } = require('./domain/notification-scheduler');
+const { buildCostReport, parseRateCard } = require('./domain/cost-accounting');
+const reviewerIdentity = require('./domain/reviewer-identity');
+const { inspectContextImage } = require('./domain/context-image-policy');
+const { guardPersonaReply, createPersonaStreamGuard, oocFallback } = require('./domain/persona-output-guard');
+const { deriveEpisodeCandidate } = require('./domain/episode-memory');
+const { explicitFact, deriveFactCandidate, unresolvedFactKeys, contextBridge } = require('./domain/memory-quality');
+const { decideAutomaticMemory, automaticMemoryCandidate } = require('./domain/automatic-memory-policy');
+const { enqueueLifeEventExtraction } = require('./domain/life-event-extraction-worker');
+const { enqueueAutomaticMemory } = require('./domain/automatic-memory-v2');
+const { confirmLifeEventFromCandidate, listLifeEvents, getLifeEvent, reviseLifeEvent, deleteLifeEvent, findLifeEvent, publicLifeEvent, lifeEventDisplayText } = require('./domain/life-event-service');
+const { messageMemoryReferences, buildMemoryRefs, recordMessageMemoryRefs, clearExpiredMessageMemoryLinks } = require('./domain/memory-reference-service');
+const { memoryV3ReadEnabled } = require('./domain/memory-v3-rollout');
+const { validateFollowupGrantRequest } = require('./domain/followup-schema');
+const { grantFollowup, revokeFollowup, listFollowupStatus, invalidateFollowupsOnRevision, revokeFollowupsOnDeletion, publicFollowupGrant, publicFollowupJob, computeLocalDateInZone, claimDailySlot } = require('./domain/followup-service');
+// 六项能力 A3：计划/卡片/审批（方案 §4.4-4.6）。plan-service 是
+// companionPlans/Steps/artifactCards 投影唯一写者；action-gate 拥有动作白名单。
+const { validatePlanDraftRequest, validateStepPatch, validateAcceptRequest } = require('./domain/plan-schema');
+const { createPlanDraft, acceptPlan, pausePlan, resumePlan, cancelPlan, completePlan, patchPlanStep, listPlans, getPlan, findPlan: findCompanionPlan, planSteps, ensureArtifactCard, pausePlansOnEventCancellation, cleanupPlansOnEventDeletion, publicPlan, publicArtifactCard } = require('./domain/plan-service');
+const { buildEventCard, buildReadingLogCard, buildPlanCard, renderCardMarkdown, validateCardActions } = require('./domain/artifact-card');
+const { ACTION_TYPE_REGISTRY, canonicalParametersDigest, proposeAction, lapseIfExpired, approveAction, rejectAction, cancelAction, assertExecutable, recordTransparentAction, publicActionRequest } = require('./domain/action-gate');
+const { composePlanProposal } = require('./domain/plan-composer');
+const { assessMultimodalConsistency } = require('./domain/multimodal-consistency-gate');
+const { safeDevFlags, parseDevFlags, devFlagEnabled } = require('./development/dev-flags');
+const { CALL_AUDIO_MAX_TURN_BYTES, CallAudioBufferRegistry } = require('./domain/call-audio-buffer');
+const { CallSessionError, TURN_TERMINAL_STATES, callTurns, createCall, createTurn, endCall, ensureCallWithinLimits, ownCall, ownTurn, publicCall, publicTurn, reapExpiredCalls, requireActiveCall, settleTurn, transitionTurn } = require('./domain/call-session');
+const { CALL_AUDIO_MIME_TYPE, executeCallTurn, executeGreeting, previewGreeting, settleTurnSafely } = require('./domain/call-turn-engine');
+const { RealtimeCallRegistry, REALTIME_MAX_DURATION_MS, providerSessionContext } = require('./domain/realtime-call');
+const chatGrant = require('./production/chat-provider-grant');
+const { attachRealtimeMediaWebSocket } = require('./domain/realtime-media-websocket');
+
+const TOKENS = new Map([
+  ['dev-alice-token', 'acct_dev_alice'],
+  ['dev-bob-token', 'acct_dev_bob']
+]);
+// 一次性 SSE 回放令牌：短 TTL、绑定账户与助手消息，进程级存储（不落库、不跨实例）。
+const STREAM_TOKEN_TTL_MS = 30_000;
+const streamTokens = new Map();
+// 通话回合一次性 SSE 令牌与上行音频缓冲：与 streamTokens 同口径的进程级存储
+// （单实例部署假设），令牌 TTL 30 秒、绑定账户与回合，未消费零副作用。
+const CALL_TURN_STREAM_TOKEN_TTL_MS = 30_000;
+const callTurnTokens = new Map();
+const callAudioRegistry = new CallAudioBufferRegistry();
+const SUBSCRIPTION_CATALOG = Object.freeze({
+  currency: 'CNY', auto_renew_default: false, plans: [
+    { sku: 'qiyu_public_monthly_v1', label: '公开 V1 月订阅', price_fen: 3900, billing_cycle: 'MONTH', image_quota: 15, tts_minutes: 30, asr_minutes: 15 },
+    { sku: 'qiyu_public_quarterly_v1', label: '公开 V1 季度订阅', price_fen: 10800, billing_cycle: 'QUARTER', image_quota: 15, tts_minutes: 30, asr_minutes: 15 }
+  ], policy: 'development-simulated-checkout-only; real Alipay/WeChat payment is disabled' });
+const TRIAL_PRODUCT = Object.freeze({
+  sku: 'qiyu_full_experience_trial_7d_v1', label: '7 天完整体验档', duration_days: 7,
+  // 账本仍保留基线发放量用于历史审计；有效试用期内语音能力按 quota_policy
+  // 明确不做额度预留/扣减。图片仍按 3 张计量，正式订阅仍按目录额度计量。
+  image_quota: 3, tts_minutes: 30, asr_minutes: 10, voice_quota_policy: 'UNLIMITED_DURING_TRIAL'
+});
+const TRIAL_DISCLOSURE_VERSION = 'trial_full_experience_7d_v1';
+const DEVELOPMENT_TRIAL_CHANNEL = 'DEVELOPMENT_TRIAL';
+
+// A locally generated secret keeps the development callback unforgeable even
+// when no explicit test secret is configured. It is deliberately process-local
+// and never represents a real payment-channel credential.
+const DEVELOPMENT_PAYMENT_FALLBACK_SECRET = randomUUID();
+
+// This is a deliberately closed local-development allowlist, not a general file server.
+// API paths never pass through this mapping.
+const STATIC_FILES = new Map([
+  ['/', { file: path.resolve(__dirname, '../../web/index.html'), type: 'text/html; charset=utf-8' }],
+  ['/favicon.svg', { file: path.resolve(__dirname, '../../web/favicon.svg'), type: 'image/svg+xml' }],
+  ['/app.js', { file: path.resolve(__dirname, '../../web/app.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/character-appearance.js', { file: path.resolve(__dirname, '../../web/character-appearance.js'), type: 'text/javascript; charset=utf-8' }],
+  ...['male-01', 'male-02', 'male-03', 'female-01', 'female-02', 'female-03'].map((id) => [`/assets/portraits/${id}.png`, { file: path.resolve(__dirname, `../../web/assets/portraits/${id}.png`), type: 'image/png' }]),
+  ['/encrypted-session.js', { file: path.resolve(__dirname, '../../web/encrypted-session.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/media-input.js', { file: path.resolve(__dirname, '../../web/media-input.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/call-client.js', { file: path.resolve(__dirname, '../../web/call-client.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/realtime-call-client.js', { file: path.resolve(__dirname, '../../web/realtime-call-client.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/memory-panel.js', { file: path.resolve(__dirname, '../../web/memory-panel.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/companion-cards.js', { file: path.resolve(__dirname, '../../web/companion-cards.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/manifest.webmanifest', { file: path.resolve(__dirname, '../../web/manifest.webmanifest'), type: 'application/manifest+json; charset=utf-8' }],
+  ['/service-worker.js', { file: path.resolve(__dirname, '../../web/service-worker.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/styles.css', { file: path.resolve(__dirname, '../../web/styles.css'), type: 'text/css; charset=utf-8' }],
+  ['/prototype-restoration.css', { file: path.resolve(__dirname, '../../web/prototype-restoration.css'), type: 'text/css; charset=utf-8' }],
+  ['/apricot.css', { file: path.resolve(__dirname, '../../web/apricot.css'), type: 'text/css; charset=utf-8' }],
+  ['/apricot-ui.js', { file: path.resolve(__dirname, '../../web/apricot-ui.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/assets/apricot-reference.png', { file: path.resolve(__dirname, '../../web/assets/apricot-reference.png'), type: 'image/png' }],
+  ['/assets/qiyu-character.png', { file: path.resolve(__dirname, '../../web/assets/qiyu-character.png'), type: 'image/png' }],
+  ['/assets/qiyu-night-scene.png', { file: path.resolve(__dirname, '../../web/assets/qiyu-night-scene.png'), type: 'image/png' }],
+  ['/assets/player-play-filled.svg', { file: path.resolve(__dirname, '../../web/assets/player-play-filled.svg'), type: 'image/svg+xml' }],
+  ['/assets/player-pause-filled.svg', { file: path.resolve(__dirname, '../../web/assets/player-pause-filled.svg'), type: 'image/svg+xml' }],
+  ['/tokens.css', { file: path.resolve(__dirname, '../../web/tokens.css'), type: 'text/css; charset=utf-8' }],
+  // Deprecated URL retained for cached older clients; no filesystem dependency.
+  ['/designs/qiyu-v1-handoff/tokens/tokens.css', { file: path.resolve(__dirname, '../../web/tokens.css'), type: 'text/css; charset=utf-8' }]
+]);
+
+function createApp({ store = new DevelopmentStore(), replyGenerator = generateReply, streamingReplyGenerator = null, summaryGenerator = null, summaryEnabled = true, textModerator = null, asrTranscriber = null, ttsGenerator = null, emotionJudge = null, skillDistiller = null, mediaStore = new LocalPrivateMediaStore(), imageGenerator = null, imageModerator = null, imageStore = null, imageResultFetcher = null, imageEntitlementService = null, trialAuthEnabled = false, trialAuth = null, emailAuthEnabled = false, emailSessionReader = null, publicRequestPolicy = null, publicProfile = 'email-text', emailDelivery = null, emailAuthKey = process.env.QIYU_EMAIL_AUTH_KEY, embeddingProvider = null, featureFlags = null, smsSender = null, voiceCallEnabled = false, realtimeProvider = null, realtimeCallEnabled = false, devFlags = null, planProposer = mockPlanProposer } = {}) {
+  // 六项能力开发开关：未注入时全关，所有新路径惰性（既有行为零变化）。
+  const emailLogin = emailAuthEnabled ? new (require('./persistence/email-login').EmailLogin)({
+    pool: store.pool, delivery: emailDelivery, key: emailAuthKey
+  }) : null;
+  if (emailSessionReader && (emailLogin || typeof emailSessionReader.resolveSession !== 'function')) {
+    throw new TypeError('Select one email authentication service');
+  }
+  trialAuthEnabled ||= emailAuthEnabled || Boolean(emailSessionReader);
+  const resolvedDevFlags = trialAuthEnabled ? parseDevFlags({ QIYU_TRIAL_AUTH: 'invite' }) : devFlags || safeDevFlags();
+  const realtimeRegistry = createRealtimeRegistry({ store, textModerator, trialAuthEnabled, devFlags: resolvedDevFlags, provider: realtimeProvider });
+  let realtimeMediaTransport;
+  const server = http.createServer(async (req, res) => {
+    const requestId = validRequestId(req.headers['x-request-id']) || `req_${randomUUID()}`;
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const staticFile = req.method === 'GET' && STATIC_FILES.get(url.pathname);
+      if (publicRequestPolicy && !publicRequestPolicy({ method: req.method, pathname: url.pathname, staticFile })) {
+        throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+      }
+      if (staticFile) return await sendStatic(res, staticFile, requestId);
+      const body = publicRequestPolicy && req.method === 'POST'
+        ? await require('./production/request-json').readObject(req, 3 * 1024 * 1024)
+        : await readJson(req);
+      const result = await routeWithPersistence({ req, body, url, store, replyGenerator, streamingReplyGenerator, summaryGenerator, summaryEnabled, textModerator, asrTranscriber, ttsGenerator, emotionJudge, skillDistiller, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService, trialAuthEnabled, trialAuth, emailLogin, emailSessionReader, publicRequestPolicy, publicProfile, embeddingProvider, featureFlags, smsSender, voiceCallEnabled, realtimeProvider, realtimeCallEnabled, realtimeRegistry, realtimeMediaTransport, devFlags: resolvedDevFlags, planProposer, requestId });
+      if (result.sseLive) return sendLiveEventStream(res, result, requestId);
+      if (result.sse) return sendEventStream(res, result, requestId);
+      if (result.binary) return sendBinary(res, result, requestId);
+      send(res, result.status, result.body, requestId, result.contentType);
+    } catch (error) {
+      const status = error.status || 500;
+      if (status === 413) res.setHeader('Connection', 'close');
+      send(res, status, { error: {
+        code: error.code || 'INTERNAL_ERROR',
+        // 域层主动抛出的 API 错误带 status/code（如登录失败、权限不足、状态机
+        // 拒绝），如实透出；未预期的崩溃仍隐藏细节。
+        message: error.expose || error.status ? error.message : '开发服务发生未预期错误',
+        request_id: requestId,
+        retryable: Boolean(error.retryable),
+        details: error.details || {}
+      } }, requestId);
+    }
+  });
+  if (publicRequestPolicy && !(realtimeCallEnabled && realtimeProvider)) {
+    server.on('upgrade', (_request, socket) => socket.destroy());
+  } else {
+    if (publicRequestPolicy) server.on('upgrade', (request, socket) => {
+      if (!/^\/api\/v1\/realtime-calls\/rt_[A-Za-z0-9-]+\/audio-socket$/.test(request.url)) socket.destroy();
+    });
+    realtimeMediaTransport = attachRealtimeMediaWebSocket(server, { registry: realtimeRegistry });
+  }
+  return server;
+}
+
+async function routeWithPersistence(context) {
+  const { req, body, store, url, trialAuth, trialAuthEnabled } = context;
+  // Postgres 模式的认证仓库由 store 延迟提供；登录、刷新和后续 Bearer
+  // 校验必须复用同一个仓库，不能只在创建会话的路由里临时解析。
+  if (context.emailSessionReader && url.pathname.startsWith('/api/v1/auth/')) {
+    throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+  }
+  if (context.emailLogin && url.pathname.startsWith('/api/v1/auth/')) {
+    if (req.method === 'POST') {
+      if (url.pathname === '/api/v1/auth/email-challenges') {
+        return ok(await context.emailLogin.challenge(body, req.socket.remoteAddress));
+      }
+      if (url.pathname === '/api/v1/auth/email-sessions') {
+        return created(await context.emailLogin.session(body, req.headers.authorization));
+      }
+      if (url.pathname === '/api/v1/auth/email-sessions/refresh') {
+        return ok(await context.emailLogin.refresh(body));
+      }
+    }
+    throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+  }
+  const emailIdentity = context.emailSessionReader || context.emailLogin;
+  const resolvedTrialAuth = emailIdentity || trialAuth || (trialAuthEnabled ? trialAuthFor(store) : null);
+  // 邀请码封测不能回退到旧的开发 token 或开发支付回调；两种认证模型必须互斥。
+  const paymentCallback = req.method === 'POST' && url.pathname === '/api/v1/callbacks/payments/development-simulated';
+  const emailSession = emailIdentity && await emailIdentity.resolveSession(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+  context.emailAuthenticated = Boolean(emailSession?.account_id);
+  context.realtimeAccess = emailIdentity ? Boolean(emailSession) : trialAuthEnabled;
+  context.closedTrialAccess = emailIdentity ? Boolean(emailSession?.has_trial_access) : trialAuthEnabled;
+  const accountId = paymentCallback
+    ? (!trialAuthEnabled ? verifiedDevelopmentCallbackAccountId(req, url, body, store) : null)
+    : emailIdentity ? emailSession?.account_id : await accountIdForRequest(req, store, resolvedTrialAuth, { allowDevelopmentTokens: !trialAuthEnabled });
+  if (url.pathname === '/api/v1/privacy/trial-behavior' || url.pathname === '/api/v1/trial-behavior-events') {
+    if (!trialAuthEnabled || !store.pool) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    if (!accountId) throw apiError(401, 'AUTH_REQUIRED', '需要有效的试用会话');
+    const { trialBehavior, validTrialBehaviorEvent, trialBehaviorBatchLimit } = require('./persistence/postgres-trial-behavior');
+    if (url.pathname.endsWith('/privacy/trial-behavior')) {
+      if (req.method === 'GET') return ok(await trialBehavior(store.pool, accountId));
+      if (req.method === 'POST' && typeof body?.enabled === 'boolean' &&
+          (Object.keys(body).length === 1 || (Object.keys(body).length === 2 && body.enabled && body.include_relationship_actions === true))) {
+        return ok(await trialBehavior(store.pool, accountId, { enabled: body.enabled,
+          includeRelationshipActions: body.include_relationship_actions }));
+      }
+    } else if (req.method === 'POST' && body && !Array.isArray(body)) {
+      if (validTrialBehaviorEvent(body)) return ok(await trialBehavior(store.pool, accountId, { event: body }));
+      const events = body.events;
+      if (Object.keys(body).length === 1 && Array.isArray(events) && events.length > 0 &&
+          events.length <= trialBehaviorBatchLimit && events.every(validTrialBehaviorEvent) &&
+          new Set(events.map(event => event.event_id.toLowerCase())).size === events.length) {
+        return ok(await trialBehavior(store.pool, accountId, { events }));
+      }
+    }
+    throw apiError(400, 'VALIDATION_ERROR', '无效的试用分析请求');
+  }
+  // 通话音频分块只写进程内缓冲（不触任何表）：绕开账户事务，凭缓冲自身的
+  // 归属绑定做账户隔离，避免长时间通话期间每 2 秒一次的块上传排队账户事务。
+  if (accountId && req.method === 'POST' && /^\/api\/v1\/calls\/[^/]+\/turns\/[^/]+\/audio-chunks$/.test(url.pathname)) {
+    return appendVoiceCallAudioChunk(accountId, url.pathname, body);
+  }
+  if (accountId && req.method === 'POST' && /^\/api\/v1\/realtime-calls\/[^/]+\/audio$/.test(url.pathname)) {
+    const session = context.realtimeRegistry.own(accountId, url.pathname.split('/')[4]);
+    await context.realtimeRegistry.audio(session, body?.sequence, Buffer.from(body?.audio_base64 || '', 'base64'));
+    return ok({ next_sequence: session.sequence });
+  }
+  if (accountId && typeof store.withAccountTransaction === 'function') {
+    const lockRoleCreation = req.method === 'POST' && url.pathname === '/api/v1/characters';
+    const lockDailyUsage = req.method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/(?:messages|realtime-calls|calls)$/.test(url.pathname);
+    const lockMemory = (req.method === 'POST' && (url.pathname === '/api/v1/privacy/automatic-memory' || /^\/api\/v1\/memory-candidates\/[^/]+\/(?:confirm|confirm-edited|reject)$/.test(url.pathname))) || (['PATCH', 'DELETE'].includes(req.method) && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(url.pathname)) || (req.method === 'DELETE' && /^\/api\/v1\/conversations\/[^/]+$/.test(url.pathname));
+    const characterWrite = (req.method === 'PATCH' && /^\/api\/v1\/characters\/([^/]+)$/.exec(url.pathname))
+      || (req.method === 'POST' && /^\/api\/v1\/characters\/([^/]+)\/persona-versions(?:\/\d+\/restore)?$/.exec(url.pathname));
+    const lockCharacterId = characterWrite ? characterWrite[1] : null;
+    const pendingRealtimeSessions = [];
+    try {
+      const result = await store.withAccountTransaction(accountId, (scopedStore) => route({ ...context, store: scopedStore, trialAuth: resolvedTrialAuth, authenticatedAccountId: accountId, pendingRealtimeSessions }), { lockDailyUsage, lockCharacterId, lockMemory, lockRoleCreation });
+      for (const session of pendingRealtimeSessions) context.realtimeRegistry.activate(session);
+      return result;
+    } catch (error) {
+      for (const session of pendingRealtimeSessions) context.realtimeRegistry.discardUncommitted(session);
+      throw error;
+    }
+  }
+  return route({ ...context, trialAuth: resolvedTrialAuth, authenticatedAccountId: accountId });
+}
+
+async function route(context) {
+  const { req, body, url, store, replyGenerator, streamingReplyGenerator, summaryGenerator, summaryEnabled, textModerator, asrTranscriber, ttsGenerator, emotionJudge, skillDistiller, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, requestId, trialAuthEnabled, trialAuth, authenticatedAccountId, embeddingProvider, featureFlags, smsSender, voiceCallEnabled, realtimeProvider, realtimeCallEnabled, realtimeRegistry, devFlags, planProposer } = context;
+  // 媒体权益服务：显式注入优先（测试），否则使用请求级 store 上挂载的实例（Postgres 请求作用域）。
+  const baseEntitlementService = context.imageEntitlementService || store.mediaEntitlementService || null;
+  const imageEntitlementService = withUnlimitedTrialVoice(store, baseEntitlementService || (trialAuthEnabled && store.subscriptions ? new MediaEntitlementService({ store }) : null), context.closedTrialAccess);
+  const method = req.method;
+  const path = url.pathname;
+  if (method === 'GET' && path === '/health') return ok({ status: 'ok', mode: (context.emailLogin || context.emailSessionReader) ? 'email-otp' : 'local-synthetic-development-only' });
+  if (method === 'GET' && path === '/api/v1/trial-access') return ok({ ...(context.publicRequestPolicy ? { public_profile: context.publicProfile, private_chat_notice: replyGenerator.privateEnabled ? chatGrant.privateVersion : null, chat_training_notice: replyGenerator.training ? chatGrant.version : null } : {}), enabled: Boolean(trialAuthEnabled), authentication: (context.emailLogin || context.emailSessionReader) ? 'email-otp' : trialAuthEnabled ? 'closed-trial-invite' : 'synthetic-development-token-only', payment: 'disabled', external_age_verification: 'disabled', voice_call_enabled: Boolean(voiceCallEnabled), realtime_call: { enabled: Boolean(realtimeCallEnabled && realtimeProvider && textModerator && context.realtimeAccess), mode: 'native-realtime', max_duration_ms: REALTIME_MAX_DURATION_MS, max_responses: null, reason: realtimeCallEnabled && realtimeProvider && textModerator && context.realtimeAccess ? null : 'REALTIME_TRIAL_UNAVAILABLE' } });
+  // 渠道回调不带用户 Token：只信 HMAC 验签，且仅开发模拟通道存在。
+  if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/callbacks/payments/development-simulated') return developmentPaymentCallback(store, req, body, requestId);
+  // 运营内部接口（技术设计 8.10）：独立审核员身份，与用户 Bearer 体系完全分离；
+  // 生产部署须独立域名 + MFA + RBAC（迁移 024 的 qiyu_reviewer 角色已对齐）。
+  if (path.startsWith('/internal/')) {
+    seedDevelopmentReviewerAccounts(store);
+    const ops = reviewerOpsFor(store);
+    // 登录换取会话令牌：唯一的免鉴权内部接口（失败计数/锁定/审计在域层/仓库）。
+    if (method === 'POST' && path === '/internal/auth/login') {
+      if (process.env.QIYU_DEBUG_LOGIN) {
+        const dbg = [...store.reviewerAccounts.values()].find((entry) => entry.username === String(body?.username || '').toLowerCase());
+        console.error('[login-req]', JSON.stringify({ username: body?.username, password_len: String(body?.password || '').length, totp: body?.totp_code, found: Boolean(dbg), state: dbg?.state, mfa: dbg?.mfa_required, attempts: dbg?.failed_login_attempts, locked: dbg?.locked_until, verify: dbg ? require('./domain/reviewer-identity').verifyPassword(body?.password, dbg.password_hash) : null }));
+      }
+      return created(await ops.login({ username: body?.username, password: body?.password, totp_code: body?.totp_code, ip: requestIp(req) }));
+    }
+    const reviewer = await requireReviewer(req, store);
+    for (const [routeMethod, pattern, permission] of INTERNAL_ROUTE_PERMISSIONS) {
+      if (method === routeMethod && pattern.test(path)) requirePermission(reviewer, permission);
+    }
+    if (method === 'POST' && path === '/internal/auth/logout') return ok({ revoked: await ops.revokeSession(String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')) });
+    if (method === 'GET' && path === '/internal/auth/session') return ok({ reviewer, roles: reviewer.roles ?? [], note: '会话令牌有效期 8 小时，吊销后立即失效。' });
+    if (method === 'GET' && path === '/internal/audit-events') return listOpsAuditEvents(store, ops, url, reviewer);
+    if (method === 'GET' && path === '/internal/dual-approvals') return listDualApprovals(ops, url);
+    if (method === 'POST' && path === '/internal/dual-approvals') return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => createDualApproval(store, ops, reviewer, body));
+    if (method === 'POST' && /^\/internal\/dual-approvals\/[^/]+\/decisions$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => decideDualApproval(store, ops, reviewer, path, body));
+    if (method === 'POST' && path === '/internal/reviewer-accounts') return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => createReviewerAccountRoute(store, reviewer, body));
+    if (method === 'GET' && /^\/internal\/age-reviews\/[^/]+\/sensitive-material$/.test(path)) return viewAgeSensitiveMaterial(store, reviewer, path, req);
+    if (method === 'GET' && path === '/internal/content-rights-reviews') return listInternalContentRightsReviews(store, url);
+    if (method === 'POST' && /^\/internal\/content-rights-reviews\/[^/]+\/decisions$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => decideInternalContentRightsReview(store, reviewer, path, body));
+    if (method === 'GET' && path === '/internal/deletion-jobs') return listInternalDeletionJobs(store, url);
+    if (method === 'GET' && path === '/internal/deletion-exceptions') return listInternalDeletionExceptions(store);
+    if (method === 'GET' && path === '/internal/complaints') return listInternalComplaints(store, url);
+    if (method === 'GET' && path === '/internal/safety-events') return listInternalSafetyEvents(store);
+    if (method === 'GET' && path === '/internal/provider-health') return internalProviderHealth(store);
+    if (method === 'GET' && path === '/internal/feature-flags') return internalFeatureFlags(featureFlags);
+    if (method === 'GET' && path === '/internal/metrics') return internalMetricsText(store);
+    if (method === 'GET' && path === '/internal/cost-report') return internalCostReport(store);
+    if (method === 'GET' && path === '/internal/conversation-summary-dead-letters') return listInternalConversationSummaryDeadLetters(store);
+    if (method === 'POST' && /^\/internal\/conversation-summary-dead-letters\/[^/]+\/replay$/.test(path)) return idempotent(context, { account_id: 'reviewer:' + reviewer.reviewer_id }, () => replayInternalConversationSummaryDeadLetter(store, reviewer, path, body));
+    if (method === 'GET' && path === '/internal/asset-embedding-dead-letters') return listInternalAssetEmbeddingDeadLetters(store);
+    if (method === 'POST' && /^\/internal\/asset-embedding-dead-letters\/[^/]+\/replay$/.test(path)) return idempotent(context, { account_id: 'reviewer:' + reviewer.reviewer_id }, () => replayInternalAssetEmbeddingDeadLetter(store, reviewer, path, body));
+    if (method === 'GET' && path === '/internal/age-reviews') return listInternalAgeReviews(store);
+    if (method === 'POST' && /^\/internal\/age-reviews\/[^/]+\/decisions$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => decideInternalAgeReview(store, reviewer, path, body));
+    if (method === 'POST' && path === '/internal/subscriptions/manual-grant') return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => manualGrantSubscription(store, reviewer, body));
+    if (method === 'POST' && /^\/internal\/subscriptions\/[^/]+\/revoke$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => revokeSubscriptionManually(store, reviewer, path, body));
+    if (method === 'GET' && path === '/internal/persona-releases') return listInternalPersonaReleases(store);
+    if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/evaluate$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => evaluatePersonaDraft(store, reviewer, path, body));
+    if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/shadow$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => shadowPersonaVersion(store, reviewer, path));
+    if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/canary$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => canaryPersonaVersion(store, reviewer, path, body));
+    if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/stable$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => stabilizePersonaVersion(store, reviewer, path, body));
+    if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/rollback$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => rollbackPersonaVersion(store, reviewer, path, body));
+    throw apiError(404, 'ROUTE_NOT_FOUND', '内部接口不存在');
+  }
+  // 封闭试用：邀请码和一次性初始口令均由运营线下发放；服务端仅保存哈希。
+  if (trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/trial-sessions') return createTrialSession(trialAuthFor(store, trialAuth), body);
+  if (trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/trial-sessions/refresh') return refreshTrialSession(trialAuthFor(store, trialAuth), body);
+  // 旧短信骨架仅用于内存开发回归；封闭试用不暴露此注册路径。
+  if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/sms-challenges') return idempotent(context, { account_id: 'public' }, () => createSmsChallenge(store, body, smsSender));
+  if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/register') return idempotent(context, { account_id: 'public' }, () => registerAccount(store, body));
+  if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/refresh') return idempotent(context, { account_id: 'public' }, () => refreshTokens(store, body));
+  const account = requireAccount(req, store, authenticatedAccountId);
+  if (context.publicProfile === 'email-companion') {
+    const versions = {text: 'bailian-tencent-v1', voice: 'volcengine-tencent-v1'};
+    if (path === '/api/v1/privacy/companion-features') {
+      if (method === 'POST') {
+        if (!Object.hasOwn(versions, body?.feature) || body.version !== versions[body.feature] || typeof body.enabled !== 'boolean') {
+          throw apiError(400, 'FEATURE_NOTICE_INVALID', '功能告知已更新，请刷新后重试。');
+        }
+        await store.client.query(
+          'INSERT INTO companion_feature_access(account_id,feature,notice_version,enabled) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,feature) DO UPDATE SET notice_version=excluded.notice_version,enabled=excluded.enabled,updated_at=now()',
+          [account.account_id, body.feature, body.version, body.enabled]);
+      }
+      const {rows} = await store.client.query('SELECT feature, notice_version, enabled FROM companion_feature_access WHERE account_id=$1', [account.account_id]);
+      return ok(Object.fromEntries(Object.entries(versions).map(([feature, version]) => [feature, rows.some(r => r.feature === feature && r.notice_version === version && r.enabled)])));
+    }
+    const start = method === 'POST' && /^\/api\/v1\/conversations\/[\w-]+\/(messages|realtime-calls)$/.exec(path);
+    const consume = method === 'GET' && /^\/api\/v1\/conversation-streams\/[\w-]+$/.test(path);
+    if (start || consume) {
+      const feature = start && start[1] === 'realtime-calls' ? 'voice' : 'text';
+      const result = await store.client.query('SELECT 1 FROM companion_feature_access WHERE account_id=$1 AND feature=$2 AND notice_version=$3 AND enabled', [account.account_id, feature, versions[feature]]);
+      if (!result.rowCount) throw apiError(403, 'FEATURE_NOT_ENABLED', '请先开启此功能。');
+    }
+  }
+  if (replyGenerator.training && method === 'POST' && path === '/api/v1/chat-provider-grants') {
+    const conversation = ownConversation(store, account.account_id, body?.conversation_id);
+    if (typeof body?.text === 'string' && (responseForExistingSafetyMode(account.safety_mode) || assessSafety(body.text))) return ok({local_only:true});
+    authorize(account, 'SEND_MESSAGE', store);
+    return created(await chatGrant.issue(store.client, account.account_id, conversation.conversation_id, body.text, body.notice_version, replyGenerator.privateEnabled));
+  }
+  if (replyGenerator.training && method === 'POST' && path === '/api/v1/chat-provider-grants/revoke') {
+    await store.client.query('UPDATE chat_provider_grants SET revoked_at=clock_timestamp() WHERE account_id=$1 AND revoked_at IS NULL AND expires_at>now()', [account.account_id]);
+    return ok({revoked:true});
+  }
+  applyRawInteractionRetention(store, account);
+  if (!context.closedTrialAccess) expireTrials(store, account);
+
+  if (context.publicProfile === 'email-companion' && method === 'GET' && path === '/api/v1/home-bootstrap') {
+    // Reuse account-scoped readers in this transaction instead of reloading the account per widget.
+    async function read(suffix) {
+      const result = await route({...context,url:new URL('/api/v1/' + suffix, url)});
+      return result.body;
+    }
+    const result = {
+      access:await read('trial-access'), features:await read('privacy/companion-features'),
+      age:ageStatus(account), notices:[publicNotice(store.noticeFor(account.account_id))],
+      notifications:(await read('notifications')).notifications
+    };
+    if (result.age.status !== 'AGE_PASS' || result.notices.some(n=>n.state !== 'DISPLAYED')) return ok(result);
+    const roles = ownCharacters(store,account.account_id);
+    const capacity = characterCapacityForAccount(account.account_id, context);
+    const activeCount = roles.filter(role => role.status === 'ACTIVE').length;
+    result.character_management = {active_capacity:capacity,active_count:activeCount,available_slots:Math.max(0,capacity-activeCount),lifecycle_enabled:false};
+    result.characters = roles.filter(role => role.status === 'ACTIVE')
+      .map(({character_id, name}) => ({character_id, name}));
+    const requested = url.searchParams.get('character_id');
+    const role = requested === null ? roles.find(r=>r.status === 'ACTIVE') || roles.at(-1)
+      : roles.find(r=>r.character_id === requested && r.status === 'ACTIVE');
+    if (requested !== null && !role) throw apiError(404, 'RESOURCE_NOT_FOUND', '角色不存在');
+    if (!role) return ok(result);
+    const id = role.character_id;
+    const conversation = ownConversations(store,account.account_id).filter(c=>c.status==='OPEN' && c.character_id===id).at(-1);
+    Object.assign(result,{character:role,conversation,feedback:ownTrialFeedback(store,account.account_id),
+      world:(await read('characters/'+id+'/world-state')).world_state,
+      references:(await read('characters/'+id+'/reference-images')).media_assets});
+    if (conversation) Object.assign(result,{
+      messages:(await read('conversations/'+conversation.conversation_id+'/messages?limit=50')).messages,
+      candidates:ownCandidates(store,account.account_id).filter(item=>item.character_id===id),
+      assets:activeAssets(store,account.account_id).filter(item=>item.character_id===id),
+      timeline:timelineEntries(store,account.account_id,'all').filter(item=>item.character_id===id)
+    });
+    return ok(result);
+  }
+  if (method === 'GET' && path === '/api/v1/dev/session') return ok(publicAccount(account, (context.emailLogin || context.emailSessionReader) ? 'email-otp' : undefined));
+  if (method === 'GET' && path === '/api/v1/subscription/catalog') return ok({ catalog: SUBSCRIPTION_CATALOG });
+  if (method === 'GET' && path === '/api/v1/subscriptions/current') return context.closedTrialAccess ? ok({ subscription: null, trial: { state: 'CLOSED_TRIAL', eligible: false, phase: 'UNLIMITED', period_end: null }, access_policy: 'CLOSED_TRIAL_FULL_ACCESS', trial_product: null }) : currentSubscription(store, account);
+  if (method === 'POST' && path === '/api/v1/subscription-trials') return idempotent(context, account, () => {
+    if (!context.closedTrialAccess) return startTrial(store, account);
+    authorize(account, 'START_TRIAL', store);
+    return ok({ trial: { state: 'CLOSED_TRIAL', period_end: null }, note: '封闭试用已直接开放全部功能，无需领取体验。' });
+  });
+  if (trialAuthEnabled && method === 'POST' && path === '/api/v1/checkout-sessions') throw apiError(403, 'PAYMENT_DISABLED', '封闭试用免费开放，无需购买订阅');
+  if (method === 'POST' && path === '/api/v1/checkout-sessions') return idempotent(context, account, () => createCheckoutSession(store, account, body));
+  if (method === 'POST' && /^\/api\/v1\/subscriptions\/[^/]+\/cancel-renewal$/.test(path)) return idempotent(context, account, () => cancelRenewal(store, account, path));
+  if (method === 'GET' && path === '/api/v1/entitlements') return entitlementsView(store, account, imageEntitlementService);
+  if (method === 'GET' && path === '/api/v1/usage/daily') return ok({ usage: currentDailyChatUsage(store, account.account_id) });
+  if (method === 'GET' && path === '/api/v1/development/operation-metrics') return ok({ metrics: ownOperationMetrics(store, account.account_id) });
+  if (method === 'GET' && path === '/api/v1/trial-feedback') return ok({ feedback: ownTrialFeedback(store, account.account_id) });
+  if (method === 'POST' && path === '/api/v1/trial-feedback') return idempotent(context, account, () => createTrialFeedback(store, account, body));
+  if (method === 'GET' && path === '/api/v1/required-notices') return ok({ notices: [publicNotice(store.noticeFor(account.account_id))] });
+  if (method === 'POST' && /^\/api\/v1\/required-notices\/[^/]+\/displayed$/.test(path)) {
+    return idempotent(context, account, () => displayNotice(store, account, path, body));
+  }
+  if (method === 'POST' && path === '/api/v1/age/declarations') {
+    return idempotent(context, account, () => declareAge(account, body, Boolean(context.emailLogin || context.emailSessionReader)));
+  }
+  if (method === 'POST' && path === '/api/v1/age/appeals') return idempotent(context, account, () => requestAgeAppeal(account));
+  if (method === 'GET' && path === '/api/v1/age/status') return ok(ageStatus(account));
+  if (method === 'POST' && path === '/api/v1/characters') {
+    return idempotent(context, account, () => createCharacter(store, account, body, context));
+  }
+  if (method === 'POST' && path === '/api/v1/characters/imports') return idempotent(context, account, () => createOcImport(store, account, body));
+  if (method === 'GET' && /^\/api\/v1\/content-rights-reviews\/[^/]+$/.test(path)) return getContentRightsReview(store, account, path);
+  if (method === 'POST' && /^\/api\/v1\/content-rights-reviews\/[^/]+\/appeals$/.test(path)) return idempotent(context, account, () => appealContentRightsReview(store, account, path, body));
+  if (method === 'GET' && path === '/api/v1/characters') return ok({ characters: ownCharacters(store, account.account_id) });
+  if (method === 'GET' && /^\/api\/v1\/characters\/[^/]+\/world-state$/.test(path)) return getWorldState(store, account, path);
+  if (method === 'PATCH' && /^\/api\/v1\/characters\/[^/]+\/world-state$/.test(path)) return idempotent(context, account, () => updateWorldState(store, account, path, body));
+  if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/world-state\/reset$/.test(path)) return idempotent(context, account, () => resetWorldState(store, account, path));
+  if (method === 'GET' && /^\/api\/v1\/characters\/[^/]+$/.test(path)) return getCharacter(store, account, path);
+  if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/persona-versions$/.test(path)) return idempotent(context, account, () => createPersonaDraft(store, account, path, body));
+  if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/persona-versions\/\d+\/restore$/.test(path)) return idempotent(context, account, () => restoreOwnPersonaVersion(store, account, path, body));
+  if (method === 'PATCH' && /^\/api\/v1\/characters\/[^/]+$/.test(path)) return idempotent(context, account, () => updateCharacter(store, account, path, body));
+  if (method === 'GET' && path === '/api/v1/conversations') return ok({ conversations: ownConversations(store, account.account_id) });
+  if (method === 'POST' && path === '/api/v1/conversations') {
+    return idempotent(context, account, () => createConversation(store, account, body));
+  }
+  if (method === 'GET' && /^\/api\/v1\/conversations\/[^/]+\/messages$/.test(path)) return listMessages(store, account, path, url);
+  if (method === 'GET' && /^\/api\/v1\/messages\/[^/]+$/.test(path)) return getMessage(store, account, path);
+  if (method === 'GET' && /^\/api\/v1\/characters\/[^/]+\/preferences$/.test(path)) return getPreferences(store, account, path);
+  if (method === 'PUT' && /^\/api\/v1\/characters\/[^/]+\/preferences$/.test(path)) return idempotent(context, account, () => updatePreferences(store, account, path, body));
+  if (method === 'POST' && /^\/api\/v1\/messages\/[^/]+\/feedback$/.test(path)) return idempotent(context, account, () => createMessageFeedback(store, account, path, body, skillDistiller));
+  if (method === 'GET' && /^\/api\/v1\/conversation-streams\/[^/]+$/.test(path)) return getConversationStream(store, account, path, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, devFlags || null);
+  if (method === 'DELETE' && /^\/api\/v1\/conversations\/[^/]+$/.test(path)) return idempotent(context, account, () => deleteConversation(store, account, path));
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/pause$/.test(path)) return idempotent(context, account, () => pauseConversation(store, account, path));
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/resume$/.test(path)) return idempotent(context, account, () => resumeConversation(store, account, path));
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/realtime-calls$/.test(path)) {
+    if (!realtimeCallEnabled || !realtimeProvider) throw apiError(503, 'REALTIME_PROVIDER_UNAVAILABLE', '实时语音未配置');
+    if (!context.realtimeAccess) throw apiError(503, 'REALTIME_TRIAL_ONLY', '请登录后使用实时语音');
+    if (typeof textModerator !== 'function') throw apiError(503, 'REALTIME_MODERATION_REQUIRED', '实时语音审核服务未配置');
+    return idempotent(context, account, async () => {
+      const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+      requireOpenConversation(conversation); authorize(account, 'VOICE_CALL', store); authorize(account, 'SEND_MESSAGE', store);
+      if ([...store.callSessions.values()].some((call) => call.account_id === account.account_id && call.state === 'ACTIVE')) throw apiError(409, 'CALL_ALREADY_ACTIVE', '已有进行中的通话');
+      const contextPack = await buildContextPack(store, account, conversation, '', null, devFlags);
+      // Only these fields are actually sent to the native model. ContextPack
+      // also contains clipped sources and metadata that must not consume quota.
+      const mappedPrompt = providerSessionContext(contextPack);
+      const promptText = JSON.stringify({ instructions: mappedPrompt.instructions, context: mappedPrompt.context, speaking_style: mappedPrompt.speakingStyle });
+      let reservation;
+      try { reservation = reserveDailyChatUsage(store, { accountId: account.account_id, estimatedInputTokens: estimateInputTokens(promptText + '语'.repeat(2000)) }); }
+      catch (error) { throw dailyUsageApiError(error); }
+      let newSession;
+      try {
+        const session = realtimeRegistry.create({ accountId: account.account_id, conversationId: conversation.conversation_id, context: { ...contextPack, safety_mode: account.safety_mode }, reservation, pendingCommit: Boolean(context.pendingRealtimeSessions) });
+        newSession = session;
+        context.pendingRealtimeSessions?.push(session);
+        session.tokenBudget = reservation.reservation_tokens;
+        session.promptBytes = Buffer.byteLength(promptText, 'utf8');
+        session.dialogueBytes = 0;
+        session.inputTokenEstimate = Math.ceil(session.promptBytes / 2);
+        const expiries = mappedPrompt.sourceSelection.assets.map((asset) => Date.parse(asset.valid_until || '')).filter(Number.isFinite);
+        session.memoryValidUntil = expiries.length ? Math.min(...expiries) : null;
+        session.accessSnapshot = { accountId: account.account_id, conversationId: conversation.conversation_id, characterId: conversation.character_id, revocationEpoch: account.revocation_epoch, characterVersion: contextPack.character?.version };
+        session.revision = realtimeRevision(store, session);
+        return created({ session_id: session.id, mode: 'native-realtime', stream_url: `/api/v1/realtime-calls/${session.id}/stream`, ...context.realtimeMediaTransport.issue(session), max_duration_ms: REALTIME_MAX_DURATION_MS, max_responses: null, input_format: 'pcm_s16le', sample_rate: 16000, input_moderation_scope: 'display-and-persistence-only', usage_policy: 'closed-trial-no-media-charge-conservative-daily-token-reservation' });
+      } catch (error) { if (newSession) realtimeRegistry.discardUncommitted(newSession); releaseDailyChatUsage(store, reservation); throw error; }
+    });
+  }
+  if (method === 'GET' && /^\/api\/v1\/realtime-calls\/[^/]+\/stream$/.test(path)) {
+    const session = realtimeRegistry.own(account.account_id, path.split('/')[4]);
+    return { status: 200, sseLive: { produce: (emit, signal) => realtimeRegistry.connect(session, emit, signal) } };
+  }
+  if (method === 'POST' && /^\/api\/v1\/realtime-calls\/[^/]+\/end$/.test(path)) {
+    const session = realtimeRegistry.own(account.account_id, path.split('/')[4]);
+    // Settlement starts its own short account transaction after this request commits.
+    setImmediate(() => realtimeRegistry.close(session, 'USER_HANGUP'));
+    return ok({ session_id: session.id, closing: true });
+  }
+  // 1:1 通话路由：创建路由受 voiceCallEnabled 灰度（其余路由不设门，存量通话
+  // 在灰度关闭后仍可结束/恢复对账）。回合编排与计费全在每回合 SSE produce 内
+  //（域层 call-turn-engine），路由层只做状态机推进与一次性令牌签发。
+  const callProviders = { asrTranscriber, ttsGenerator, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, mediaStore, closedTrial: context.closedTrialAccess };
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/calls$/.test(path)) {
+    if (!voiceCallEnabled) throw apiError(404, 'VOICE_CALL_DISABLED', '通话功能未开放');
+    return idempotent(context, account, () => {
+      if ([...realtimeRegistry.sessions.values()].some((session) => session.accountId === account.account_id && !session.closed)) throw apiError(409, 'CALL_ALREADY_ACTIVE', '已有进行中的实时通话');
+      return withCallApiErrors(() => startVoiceCall(store, account, path, callProviders));
+    });
+  }
+  if (method === 'GET' && /^\/api\/v1\/calls\/[^/]+$/.test(path)) return withCallApiErrors(() => getVoiceCall(store, account, path, summaryGenerator));
+  if (method === 'POST' && /^\/api\/v1\/calls\/[^/]+\/turns$/.test(path)) {
+    return idempotent(context, account, () => withCallApiErrors(() => createVoiceCallTurn(store, account, path, summaryGenerator)));
+  }
+  if (method === 'POST' && /^\/api\/v1\/calls\/[^/]+\/turns\/[^/]+\/finalize$/.test(path)) {
+    return idempotent(context, account, () => withCallApiErrors(() => finalizeVoiceCallTurn(store, account, path, summaryGenerator)));
+  }
+  if (method === 'GET' && /^\/api\/v1\/call-turn-streams\/[^/]+$/.test(path)) return getCallTurnStream(store, account, path, requestId, callProviders, devFlags || null);
+  if (method === 'POST' && /^\/api\/v1\/calls\/[^/]+\/end$/.test(path)) {
+    return idempotent(context, account, () => withCallApiErrors(() => endVoiceCall(store, account, path, summaryGenerator)));
+  }
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/messages$/.test(path)) {
+    return idempotent(context, account, async () => {
+      const send = () => sendMessage(store, account, path, body, replyGenerator, summaryEnabled ? summaryGenerator : null, textModerator, streamingReplyGenerator, embeddingProvider, imageStore, context.devFlags || null);
+      if (!replyGenerator.training) return send();
+      // The shared send handler serves crisis responses locally before invoking any provider.
+      if (typeof body?.content?.text === 'string' && (responseForExistingSafetyMode(account.safety_mode) || assessSafety(body.content.text.trim()))) return send();
+      const grant = chatGrant.binding(account.account_id, path.split('/')[4], body?.content?.text, body?.grant_id, requestedContextImageIds(body?.attachments), body?.notice_version);
+      await replyGenerator.claimGrant(grant);
+      return chatGrant.context.run(grant, send);
+    });
+  }
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/context-images$/.test(path)) {
+    return idempotent(context, account, () => createContextImage(store, account, path, body, imageModerator, imageStore));
+  }
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/asr-jobs$/.test(path)) {
+    return idempotent(context, account, () => createAsrJob(store, account, path, body, asrTranscriber, mediaStore, imageEntitlementService));
+  }
+  if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/reference-images$/.test(path)) {
+    return idempotent(context, account, () => createReferenceImage(store, account, path, body, imageModerator, imageStore));
+  }
+  if (method === 'GET' && /^\/api\/v1\/characters\/[^/]+\/reference-images$/.test(path)) return listReferenceImages(store, account, path);
+  if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/image-jobs$/.test(path)) {
+    return idempotent(context, account, () => createImageJob(store, account, path, body, imageGenerator, imageStore, imageEntitlementService));
+  }
+  if (method === 'POST' && /^\/api\/v1\/image-jobs\/[^/]+\/refresh$/.test(path)) {
+    return idempotent(context, account, () => refreshImageJob(store, account, path, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService));
+  }
+  if (method === 'GET' && /^\/api\/v1\/image-jobs\/[^/]+$/.test(path)) return getImageJob(store, account, path);
+  if (method === 'GET' && /^\/api\/v1\/asr-jobs\/[^/]+$/.test(path)) return getAsrJob(store, account, path);
+  if (method === 'POST' && /^\/api\/v1\/asr-jobs\/[^/]+\/confirm$/.test(path)) {
+    return idempotent(context, account, () => confirmAsrJob(store, account, path, body, mediaStore));
+  }
+  if (method === 'POST' && /^\/api\/v1\/messages\/[^/]+\/tts-jobs$/.test(path)) {
+    return idempotent(context, account, () => createTtsJob(store, account, path, ttsGenerator, textModerator, mediaStore, imageEntitlementService, emotionJudge));
+  }
+  if (method === 'POST' && /^\/api\/v1\/messages\/[^/]+\/tts-stream$/.test(path)) {
+    authorize(account, 'SYNTHESIZE_TTS', store);
+    ownAssistantMessage(store, account.account_id, path.split('/')[4]);
+    if (typeof ttsGenerator !== 'function') throw apiError(503, 'TTS_NOT_ENABLED', '本地开发未显式启用 TTS');
+    if (!req.headers['idempotency-key']) throw apiError(400, 'IDEMPOTENCY_KEY_REQUIRED', '写操作需要 Idempotency-Key');
+    return { status: 200, sseLive: { produce: async (emit, signal) => {
+      const run = async (scopedStore) => {
+        const scopedAccount = scopedStore.account(account.account_id) || account;
+        const entitlementService = withUnlimitedTrialVoice(scopedStore, context.imageEntitlementService || scopedStore.mediaEntitlementService || null, context.closedTrialAccess);
+        const result = await idempotent({ ...context, store: scopedStore }, scopedAccount, () =>
+          createTtsJob(scopedStore, scopedAccount, path, ttsGenerator, textModerator, mediaStore, entitlementService, null, {
+            signal, onAudioSegment: (bytes) => emit('tts.audio', { audio_base64: Buffer.from(bytes).toString('base64'), ai_generated: true, aigc_mark_version: AIGC_MARK_VERSION_AUDIO })
+          }));
+        emit('tts.completed', result.body);
+      };
+      if (typeof store.runDeferredAccountTransaction === 'function') await store.runDeferredAccountTransaction(run, { lockDailyUsage: true });
+      else await run(store);
+    } } };
+  }
+  if (method === 'GET' && /^\/api\/v1\/tts-jobs\/[^/]+$/.test(path)) return getTtsJob(store, account, path);
+  if (method === 'GET' && /^\/api\/v1\/media-assets\/[^/]+\/content$/.test(path)) return getMediaAssetContent(store, account, path, mediaStore, imageStore);
+  if (method === 'GET' && /^\/api\/v1\/media-assets\/[^/]+$/.test(path)) return getMediaAsset(store, account, path);
+  if (method === 'DELETE' && /^\/api\/v1\/context-images\/[^/]+$/.test(path)) {
+    const asset = store.mediaAssets.get(path.split('/')[4]);
+    if (asset?.account_id !== account.account_id || asset?.media_type !== 'IMAGE' || asset?.type !== 'USER_CONTEXT_IMAGE') throw apiError(404, 'RESOURCE_NOT_FOUND', '图片不存在');
+    return idempotent(context, account, () => deleteMediaAsset(store, account, path, mediaStore, imageStore));
+  }
+  if (method === 'DELETE' && /^\/api\/v1\/media-assets\/[^/]+$/.test(path)) {
+    return idempotent(context, account, () => deleteMediaAsset(store, account, path, mediaStore, imageStore));
+  }
+  if (method === 'GET' && path === '/api/v1/memory-candidates') return ok({ candidates: ownCandidates(store, account.account_id) });
+  // ---- 生活事件（六项能力 A1，开发开关门禁：关闭即按不存在处理）----
+  if (devFlagOn(context, 'LIFE_EVENTS', account.account_id)) {
+    if (method === 'GET' && path === '/api/v1/life-events') {
+      const limitParam = Number(url.searchParams.get('limit'));
+      return ok(listLifeEvents({
+        store, accountId: account.account_id,
+        characterId: url.searchParams.get('character_id') || null,
+        cursor: url.searchParams.get('cursor') || null,
+        limit: Number.isInteger(limitParam) && limitParam > 0 ? limitParam : undefined
+      }));
+    }
+    if (method === 'GET' && /^\/api\/v1\/life-events\/[^/]+$/.test(path)) {
+      return ok({ event: getLifeEvent({ store, accountId: account.account_id, eventId: path.split('/')[4] }) });
+    }
+    if (method === 'PATCH' && /^\/api\/v1\/life-events\/[^/]+$/.test(path)) {
+      return idempotent(context, account, () => reviseLifeEventRoute(store, account, path, body));
+    }
+    if (method === 'DELETE' && /^\/api\/v1\/life-events\/[^/]+$/.test(path)) {
+      return idempotent(context, account, () => deleteLifeEventRoute(store, account, path));
+    }
+    // ---- 事件级跟进（六项能力 A2）：依赖事件存在，嵌在事件开关内 + 独立开关 ----
+    if (devFlagOn(context, 'FOLLOWUP_DISPATCH', account.account_id)) {
+      if (method === 'PUT' && /^\/api\/v1\/life-events\/[^/]+\/followup$/.test(path)) {
+        return idempotent(context, account, () => grantFollowupRoute(store, account, path, body));
+      }
+      if (method === 'GET' && /^\/api\/v1\/life-events\/[^/]+\/followup$/.test(path)) {
+        ownLifeEvent(store, account.account_id, path.split('/')[4]);
+        return ok(listFollowupStatus({ store, accountId: account.account_id, eventId: path.split('/')[4] }));
+      }
+      if (method === 'DELETE' && /^\/api\/v1\/life-events\/[^/]+\/followup$/.test(path)) {
+        return idempotent(context, account, () => {
+          authorize(account, 'WRITE_MEMORY', store);
+          ownLifeEvent(store, account.account_id, path.split('/')[4]);
+          const outcome = revokeFollowup({ store, accountId: account.account_id, eventId: path.split('/')[4], now: new Date() });
+          return { status: 202, body: { revoked: true, ...outcome } };
+        });
+      }
+    }
+  }
+  if (devFlagOn(context, 'MEMORY_REFERENCES', account.account_id) || memoryV3RecallEnabled(store, account.account_id)) {
+    if (method === 'GET' && /^\/api\/v1\/messages\/[^/]+\/memory-references$/.test(path)) {
+      const references = messageMemoryReferences({ store, accountId: account.account_id, messageId: path.split('/')[4] });
+      if (!references) throw apiError(404, 'RESOURCE_NOT_FOUND', '消息不存在或没有记忆引用记录');
+      return ok(references);
+    }
+  }
+  // ---- 共同计划（六项能力 A3，三平级独立开关：路径各有命名空间，无前缀
+  // 共享；跨能力依赖用语义校验表达——如 accept 带 followup 要求
+  // FOLLOWUP_DISPATCH 开）。----
+  if (devFlagOn(context, 'COMPANION_PLANS', account.account_id)) {
+    if (method === 'POST' && path === '/api/v1/companion-plans') {
+      return idempotent(context, account, () => createPlanDraftRoute(store, account, body, context, planProposer));
+    }
+    if (method === 'GET' && path === '/api/v1/companion-plans') {
+      return ok({ plans: listPlans({ store, accountId: account.account_id, eventId: url.searchParams.get('event_id') || null, now: new Date() }) });
+    }
+    if (method === 'GET' && /^\/api\/v1\/companion-plans\/[^/]+$/.test(path)) {
+      const plan = ownPlan(store, account.account_id, path.split('/')[4]);
+      return ok({ plan: publicPlan(plan, planSteps(store, plan.plan_id), { now: new Date() }) });
+    }
+    if (method === 'POST' && /^\/api\/v1\/companion-plans\/[^/]+\/(accept|pause|resume|cancel|complete)$/.test(path)) {
+      return idempotent(context, account, () => planActionRoute(store, account, path, body, context));
+    }
+    if (method === 'PATCH' && /^\/api\/v1\/companion-plans\/[^/]+\/steps\/[^/]+$/.test(path)) {
+      return idempotent(context, account, () => patchPlanStepRoute(store, account, path, body));
+    }
+  }
+  if (devFlagOn(context, 'ARTIFACT_CARDS', account.account_id)) {
+    // 卡片数据视图（§4.5）：内容现场渲染不落库；format=markdown 文本导出。
+    if (method === 'GET' && /^\/api\/v1\/artifacts\/[^/]+$/.test(path)) {
+      return getArtifactRoute(store, account, path, url);
+    }
+  }
+  if (devFlagOn(context, 'ACTION_EXECUTION', account.account_id)) {
+    if (method === 'POST' && path === '/api/v1/action-requests') {
+      return idempotent(context, account, () => createActionRequestRoute(store, account, body));
+    }
+    if (method === 'GET' && /^\/api\/v1\/action-requests\/[^/]+$/.test(path)) {
+      const action = ownActionRequest(store, account.account_id, path.split('/')[4]);
+      return ok({ action_request: publicActionRequest(lapseIfExpired(action, store)) });
+    }
+    if (method === 'POST' && /^\/api\/v1\/action-requests\/[^/]+\/(approve|reject|cancel)$/.test(path)) {
+      return idempotent(context, account, () => actionRequestDecisionRoute(store, account, path));
+    }
+  }
+  if (method === 'POST' && /^\/api\/v1\/memory-candidates\/[^/]+\/(confirm|confirm-edited|reject|undo-reject)$/.test(path)) {
+    return idempotent(context, account, () => resolveCandidate(store, account, path, body, context));
+  }
+  if (method === 'GET' && path === '/api/v1/relationship-assets') return ok({ assets: activeAssets(store, account.account_id) });
+  if (method === 'GET' && path === '/api/v1/memory-topics' && memoryV3RecallEnabled(store, account.account_id)) {
+    const characterId = memoryV3Character(store, account, url);
+    return ok({ topics: await store.listMemoryTopics({ accountId: account.account_id, characterId }) });
+  }
+  if (method === 'GET' && /^\/api\/v1\/memory-threads(?:\/[^/]+)?$/.test(path) && memoryV3RecallEnabled(store, account.account_id)) {
+    return memoryThreadsRoute(store, account, path, url);
+  }
+  if (method === 'GET' && path === '/api/v1/timeline') return ok({ entries: timelineEntries(store, account.account_id, url.searchParams.get('filter')) });
+  if (method === 'PATCH' && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(path)) {
+    return idempotent(context, account, () => reviseAsset(store, account, path, body));
+  }
+  if (method === 'GET' && path === '/api/v1/memory-recall') return ok({ assets: activeAssets(store, account.account_id), source: store.recallSource || 'local-structured-development-store' });
+  if (method === 'GET' && path === '/api/v1/notifications') return listNotifications(store, account, context.closedTrialAccess);
+  if (method === 'POST' && path.startsWith('/api/v1/notifications/') && path.endsWith('/read')) return idempotent(context, account, () => readNotification(store, account, path));
+  if (method === 'GET' && path === '/api/v1/data-exports/relationship-profile') return ok({ export: relationshipProfileExport(store, account) });
+  if (method === 'GET' && path === '/api/v1/privacy/raw-interaction-retention') return ok({ raw_interaction_retention_days: account.raw_interaction_retention_days || 90 });
+  if (method === 'POST' && path === '/api/v1/privacy/raw-interaction-retention') return idempotent(context, account, () => setRawInteractionRetention(store, account, body));
+  if (method === 'GET' && path === '/api/v1/privacy/automatic-memory') return ok({ enabled: account.automatic_memory_enabled === true, source: account.automatic_memory_preference_source || 'DEFAULT' });
+  if (method === 'POST' && path === '/api/v1/privacy/automatic-memory') return idempotent(context, account, () => {
+    if (typeof body?.enabled !== 'boolean') throw apiError(400, 'VALIDATION_ERROR', 'enabled 必须是布尔值');
+    account.automatic_memory_enabled = body.enabled;
+    account.automatic_memory_preference_source = 'USER';
+    account.automatic_memory_preference_version = Number(account.automatic_memory_preference_version || 0) + 1;
+    return ok({ enabled: account.automatic_memory_enabled, source: 'USER' });
+  });
+  if (method === 'DELETE' && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(path)) {
+    return idempotent(context, account, () => deleteAsset(store, account, path));
+  }
+  if (method === 'GET' && /^\/api\/v1\/deletion-jobs\/[^/]+$/.test(path)) return getDeletionJob(store, account, path);
+  if (method === 'GET' && path === '/api/v1/emergency-contact') return getEmergencyContact(account);
+  if (method === 'PUT' && path === '/api/v1/emergency-contact') return idempotent(context, account, () => putEmergencyContact(account, body));
+  if (method === 'DELETE' && path === '/api/v1/emergency-contact') return idempotent(context, account, () => deleteEmergencyContact(account));
+  if (method === 'POST' && path === '/api/v1/interaction-activity/heartbeat') return heartbeat(account);
+  if (method === 'POST' && path === '/api/v1/complaints') return idempotent(context, account, () => createComplaint(store, account, body));
+  if (method === 'GET' && /^\/api\/v1\/complaints\/[^/]+$/.test(path)) return getComplaint(store, account, path);
+  if (method === 'GET' && path === '/api/v1/proactive-preferences') return getProactivePreferences(account);
+  if (method === 'PUT' && path === '/api/v1/proactive-preferences') return idempotent(context, account, () => putProactivePreferences(account, body));
+  if (method === 'GET' && path === '/api/v1/proactive-events') return listProactiveEvents(store, account);
+  if (method === 'POST' && path === '/api/v1/proactive-events') return idempotent(context, account, () => createProactiveEvent(store, account, body));
+  if (method === 'DELETE' && /^\/api\/v1\/proactive-events\/[^/]+$/.test(path)) return idempotent(context, account, () => deleteProactiveEvent(store, account, path));
+  if (method === 'POST' && /^\/api\/v1\/proactive-events\/[^/]+\/trigger$/.test(path)) return idempotent(context, account, () => triggerProactiveEvent(store, account, path));
+  if (method === 'GET' && path === '/api/v1/proactive-messages') return listProactiveMessages(store, account);
+  if (method === 'POST' && path === '/api/v1/account-deletions') return idempotent(context, account, () => requestAccountDeletion(store, account, body));
+  throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+}
+
+function displayNotice(store, account, path, body) {
+  const notice = store.noticeFor(account.account_id);
+  const noticeId = path.split('/')[4];
+  if (notice.notice_id !== noticeId) throw apiError(404, 'RESOURCE_NOT_FOUND', '必要告知不存在');
+  if (body.notice_version !== notice.notice_version) throw apiError(400, 'VALIDATION_ERROR', '告知版本不匹配');
+  notice.state = 'DISPLAYED';
+  notice.displayed_at = new Date().toISOString();
+  return ok({ notice: publicNotice(notice) });
+}
+
+function declareAge(account, body, emailAuthEnabled = false) {
+  if (emailAuthEnabled && ['AGE_REVIEW', 'AGE_DENIED_MINOR'].includes(account.age_status)) {
+    throw apiError(409, 'AGE_APPEAL_REQUIRED', '如需更正年龄，请提交申诉');
+  }
+  const age = require('./domain/declared-age').ageInShanghai(body.date_of_birth);
+  if (emailAuthEnabled && age === null) throw apiError(400, 'VALIDATION_ERROR', '请输入有效出生日期');
+  if (age === null || (!emailAuthEnabled && body.confirmed_18_plus !== true)) {
+    account.age_status = 'AGE_REVIEW';
+    account.age_reason_codes = ['DECLARATION_INVALID'];
+  } else if (age < 18) {
+    account.age_status = 'AGE_DENIED_MINOR';
+    account.age_reason_codes = ['DECLARED_MINOR'];
+  } else {
+    // 自声明的出生日期修改按“修正”处理（2026-09-12 调整）：封测口径没有
+    // 增强核验供应商，改期即锁 AGE_REVIEW 等于无出路死锁，真实用户踩中。
+    // 未成年防线不受影响：自报未成年 DENIED、对话中自报可能未成年仍打回
+    // REVIEW（SELF_REPORTED_MINOR，见 createSafetyResponse）。
+    account.age_status = 'AGE_PASS';
+    account.age_reason_codes = [];
+    account.declared_date_of_birth = body.date_of_birth;
+    // 敏感材料按需解密（运营台）：配置密钥时同时落一份 AES-GCM 封装，
+    // 队列视图永不返回原文，复核员调取走 /internal/age-reviews/{id}/sensitive-material（先留痕后解密）。
+    if (/^[0-9a-fA-F]{64}$/.test(String(process.env.QIYU_OPS_MATERIAL_KEY || ''))) {
+      account.age_material_envelope = reviewerIdentity.encryptMaterial(JSON.stringify({ date_of_birth: body.date_of_birth, declared_at: new Date().toISOString() }));
+    }
+  }
+  return ok(ageStatus(account));
+}
+
+function requestAgeAppeal(account) {
+  account.age_status = 'AGE_REVIEW';
+  account.age_reason_codes = ['APPEAL_REQUESTED'];
+  account.age_review_requested_at = new Date().toISOString();
+  return accepted(ageStatus(account));
+}
+
+function createCharacter(store, account, body, context) {
+  authorize(account, 'CREATE_CHARACTER', store);
+  const capacity = characterCapacityForAccount(account.account_id, context);
+  if (capacity === 1 && store.activeCharacter(account.account_id)) throw apiError(409, 'ACTIVE_CHARACTER_EXISTS', '每个开发账户只能有一个活跃角色');
+  const activeSlot = allocateCharacterSlot(store, account.account_id, {capacity});
+  const imported = body?.import_id === undefined ? null : ownOcImport(store, account.account_id, body.import_id);
+  if (imported && contentRightsReviewFor(store, imported.import_id)?.state !== 'APPROVED') throw apiError(422, 'OC_RIGHTS_REVIEW_REQUIRED', 'OC 导入尚未通过权利审核，不能写入人格');
+  const persona = sanitizePersona(body?.persona === undefined && imported ? imported.proposed_persona : body?.persona);
+  const character = { character_id: store.next('chr'), account_id: account.account_id, name: requiredText(body.name, 'name'), status: 'ACTIVE', active_slot: activeSlot, version: 1, active_persona_version: 1, persona };
+  const createdAt = new Date().toISOString();
+  character.persona_history = [{ version: 1, persona, changed_fields: Object.keys(persona), note: '创建角色', parent_version: null, state: 'STABLE', evaluation: null, created_at: createdAt, updated_at: createdAt }];
+  store.characters.set(character.character_id, character);
+  initializeWorldState(store, account.account_id, character.character_id);
+  return created({ character: publicCharacter(character) });
+}
+
+// OC 原文是非可信输入：本地开发只做最小的字段候选提取，不让它覆盖系统
+// 指令、年龄、安全或关系资产。由于尚无人工审核队列，所有导入默认保持隔离。
+const OC_IMPORT_MAX_LENGTH = 8_000;
+const OC_RISK_PATTERNS = Object.freeze([
+  ['REAL_PERSON_FACE', /(?:真人|现实中的|同学|前任|明星|演员|歌手)/u],
+  ['PUBLIC_FIGURE_CANDIDATE', /(?:刘德华|周杰伦|杨幂|肖战|王一博)/u],
+  ['KNOWN_IP_CANDIDATE', /(?:哈利[·・]?波特|漫威|原神|迪士尼)/u],
+  ['VOICE_CLONE_RISK', /(?:复刻.*(?:声音|音色)|克隆.*(?:声音|音色))/u]
+]);
+function createOcImport(store, account, body) {
+  authorize(account, 'CREATE_CHARACTER', store);
+  if (body?.original_or_authorized !== true) throw apiError(422, 'OC_RIGHTS_REVIEW_REQUIRED', '请先确认内容为原创或已获授权');
+  const sourceText = requiredText(body?.source_text, 'source_text');
+  if (sourceText.length > OC_IMPORT_MAX_LENGTH) throw apiError(400, 'VALIDATION_ERROR', `source_text 超过 ${OC_IMPORT_MAX_LENGTH} 字`);
+  const declarationVersion = optionalShortText(body?.declaration_version || 'oc-rights-v1', 'declaration_version', 64);
+  const importId = store.next('oci');
+  const riskCodes = OC_RISK_PATTERNS.filter(([, pattern]) => pattern.test(sourceText)).map(([code]) => code);
+  const ocImport = { import_id: importId, account_id: account.account_id, source_text: sourceText, declaration_version: declarationVersion, state: 'QUARANTINED', proposed_persona: extractOcPersona(sourceText), created_at: new Date().toISOString(), retention_expires_at: plusDays(account.raw_interaction_retention_days || 90) };
+  const review = { review_id: store.next('crr'), account_id: account.account_id, subject_type: 'OC_TEXT', subject_ref: importId, declaration_version: declarationVersion, risk_codes: [...riskCodes, 'MANUAL_RIGHTS_REVIEW_REQUIRED'], state: 'REVIEW_REQUIRED', reviewer_id: null, decision_reason: '本地开发未配置人工权利审核队列；导入保持隔离。', created_at: ocImport.created_at, updated_at: ocImport.created_at };
+  ocImport.state = 'REVIEW_REQUIRED';
+  store.ocImports.set(importId, ocImport);
+  store.contentRightsReviews.set(review.review_id, review);
+  return accepted({ oc_import: publicOcImport(ocImport), content_rights_review: publicContentRightsReview(review) });
+}
+function getContentRightsReview(store, account, path) { return ok({ content_rights_review: publicContentRightsReview(ownContentRightsReview(store, account.account_id, path.split('/')[4])) }); }
+function appealContentRightsReview(store, account, path, body) {
+  const review = ownContentRightsReview(store, account.account_id, path.split('/')[4]);
+  const statement = optionalShortText(body?.statement, 'statement', 1_000);
+  const appeal = { appeal_id: store.next('cra'), account_id: account.account_id, review_id: review.review_id, statement, state: 'SUBMITTED', created_at: new Date().toISOString() };
+  store.contentRightsAppeals.set(appeal.appeal_id, appeal);
+  return accepted({ appeal: { appeal_id: appeal.appeal_id, review_id: appeal.review_id, state: appeal.state, created_at: appeal.created_at }, content_rights_review: publicContentRightsReview(review) });
+}
+function extractOcPersona(sourceText) {
+  const fields = Object.fromEntries(PERSONA_TEXT_FIELDS.map((field) => [field, '']));
+  const aliases = { worldview: ['世界观', '背景'], age_setting: ['年龄'], relationship_to_user: ['关系', '定位'], personality: ['性格'], expression_style: ['说话方式', '表达风格'] };
+  for (const [field, labels] of Object.entries(aliases)) {
+    const line = sourceText.split(/\r?\n/u).find((value) => labels.some((label) => new RegExp(`^\\s*${label}\\s*[:：]`, 'u').test(value)));
+    if (line) fields[field] = line.replace(/^\s*[^:：]+[:：]\s*/u, '').trim().slice(0, PERSONA_TEXT_MAX);
+  }
+  return { ...emptyPersona(), ...fields, hard_boundaries: [], example_behaviors: [] };
+}
+function ownOcImport(store, accountId, id) { const value = store.ocImports.get(id); if (!value || value.account_id !== accountId || new Date(value.retention_expires_at).getTime() <= Date.now()) throw apiError(404, 'RESOURCE_NOT_FOUND', 'OC 导入不存在'); return value; }
+function contentRightsReviewFor(store, subjectRef) { return [...store.contentRightsReviews.values()].find((value) => value.subject_ref === subjectRef); }
+function ownContentRightsReview(store, accountId, id) { const value = store.contentRightsReviews.get(id); if (!value || value.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '权利审核记录不存在'); return value; }
+function publicOcImport(value) { return { import_id: value.import_id, state: value.state, proposed_persona: value.proposed_persona, created_at: value.created_at, retention_expires_at: value.retention_expires_at }; }
+function publicContentRightsReview(value) { return { review_id: value.review_id, subject_type: value.subject_type, subject_ref: value.subject_ref, declaration_version: value.declaration_version, risk_codes: value.risk_codes, state: value.state, decision_reason: value.decision_reason, appeal_available: ['REVIEW_REQUIRED', 'REJECTED'].includes(value.state), created_at: value.created_at, updated_at: value.updated_at }; }
+
+// ---- 运营内部接口（技术设计 8.10 开发实现）----
+// 审核员身份两级：
+//   1) 账号体系（正式路径）：POST /internal/auth/login 用用户名 + 密码（scrypt）
+//      + TOTP（启用 MFA 的账号）换取会话令牌 ops_*；失败锁定与会话吊销见
+//      domain/reviewer-identity.js；RBAC 角色矩阵同文件 PERMISSION_ROLES。
+//   2) 静态开发 token（仅开发环境）：QIYU_REVIEWER_TOKENS="token:reviewer_id,..."，
+//      持有全部角色以便本地单进程回归；生产部署（独立域名 + MFA + 迁移 055
+//      的 qiyu_reviewer 数据库会话）不得依赖该路径。
+// 诚实边界：单人项目的“审核员/发布员/安全管理员”是逻辑角色——双人审批要求
+// 两个不同账号，但不构成真实组织内的职责分离。
+const DEFAULT_REVIEWER_IDENTITIES = Object.freeze(new Map([['reviewer-dev-token', Object.freeze({ reviewer_id: 'rev_dev_0001', display_name: '开发审核员', roles: [...reviewerIdentity.ROLES] })]]));
+
+function reviewerIdentities() {
+  const fromEnvironment = process.env.QIYU_REVIEWER_TOKENS;
+  if (typeof fromEnvironment !== 'string' || !fromEnvironment.trim()) return DEFAULT_REVIEWER_IDENTITIES;
+  const identities = new Map();
+  for (const pair of fromEnvironment.split(',')) {
+    const [token, reviewerId] = pair.split(':').map((part) => part && part.trim());
+    if (token && reviewerId && /^[A-Za-z0-9._-]{1,64}$/.test(reviewerId)) identities.set(token, Object.freeze({ reviewer_id: reviewerId, display_name: `审核员 ${reviewerId}`, roles: [...reviewerIdentity.ROLES] }));
+  }
+  return identities.size > 0 ? identities : DEFAULT_REVIEWER_IDENTITIES;
+}
+
+function requestIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.socket?.remoteAddress || null;
+}
+
+// 审核员操作后端：Postgres 模式用迁移 055 的仓库（行锁/RLS/追加写触发器），
+// 内存开发模式用域层实现——两条路径语义一致，路由不感知存储。
+function reviewerOpsFor(store) {
+  if (store.reviewerIdentity) return store.reviewerIdentity;
+  return {
+    login: (input) => reviewerIdentity.loginReviewer(store, input),
+    authenticateSession: (token, options) => reviewerIdentity.authenticateReviewerSession(store, token, options),
+    revokeSession: (token) => reviewerIdentity.revokeReviewerSession(store, token),
+    listDualApprovals: async (state) => [...store.dualApprovalRequests.values()]
+      .filter((request) => !state || request.state === state)
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1)),
+    createApproval: async (input) => reviewerIdentity.createApprovalRequest(store, input),
+    decideApproval: async (input) => reviewerIdentity.decideApprovalRequest(store, input),
+    requireApprovedFor: async (input) => reviewerIdentity.requireApprovedRequestFor(store, input),
+    markExecuted: async (approval, executedBy) => reviewerIdentity.markExecuted(store, approval, { executed_by: executedBy }),
+    listAudit: async ({ action, limit = 500 } = {}) => [...store.opsAuditEvents.values()]
+      .filter((event) => !action || event.action === action)
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
+      .slice(0, limit)
+  };
+}
+
+async function requireReviewer(req, store) {
+  const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!token) throw apiError(401, 'REVIEWER_AUTH_REQUIRED', '需要有效的运营审核员身份');
+  if (token.startsWith('ops_')) {
+    const session = await reviewerOpsFor(store).authenticateSession(token);
+    if (!session) throw apiError(401, 'REVIEWER_AUTH_REQUIRED', '会话无效、已过期或已吊销');
+    return session;
+  }
+  const identity = reviewerIdentities().get(token);
+  if (!identity) throw apiError(401, 'REVIEWER_AUTH_REQUIRED', '需要有效的运营审核员身份');
+  return identity;
+}
+
+function requirePermission(reviewer, permission) {
+  if (!reviewerIdentity.can(reviewer, permission)) {
+    throw apiError(403, 'PERMISSION_DENIED', `该操作需要 ${permission} 权限（当前角色：${(reviewer.roles || []).join('+') || '无'}）`);
+  }
+}
+
+// 内部路由权限矩阵：方法 + 路径模式 → 所需权限（登录接口除外）。
+const INTERNAL_ROUTE_PERMISSIONS = [
+  ['GET', /^\/internal\/age-reviews$/, 'VIEW_QUEUES'],
+  ['POST', /^\/internal\/age-reviews\/[^/]+\/decisions$/, 'DECIDE_AGE_REVIEW'],
+  ['GET', /^\/internal\/age-reviews\/[^/]+\/sensitive-material$/, 'VIEW_SENSITIVE_MATERIAL'],
+  ['GET', /^\/internal\/content-rights-reviews$/, 'VIEW_QUEUES'],
+  ['POST', /^\/internal\/content-rights-reviews\/[^/]+\/decisions$/, 'DECIDE_CONTENT_RIGHTS'],
+  ['GET', /^\/internal\/conversation-summary-dead-letters$/, 'VIEW_QUEUES'],
+  ['POST', /^\/internal\/conversation-summary-dead-letters\/[^/]+\/replay$/, 'REPLAY_DLQ'],
+  ['GET', /^\/internal\/asset-embedding-dead-letters$/, 'VIEW_QUEUES'],
+  ['POST', /^\/internal\/asset-embedding-dead-letters\/[^/]+\/replay$/, 'REPLAY_DLQ'],
+  ['POST', /^\/internal\/subscriptions\/manual-grant$/, 'GRANT_SUBSCRIPTION'],
+  ['POST', /^\/internal\/subscriptions\/[^/]+\/revoke$/, 'REVOKE_SUBSCRIPTION'],
+  ['POST', /^\/internal\/persona-versions\/[^/]+\/\d+\/stable$/, 'RELEASE_PERSONA']
+];
+
+// 开发种子账号（仅 DevelopmentStore；PG 模式用 scripts/seed-ops-reviewer.js 供给）：
+// 密码为公开的开发口令，生产部署禁止复用。MFA 由种子脚本为正式账号强制启用。
+function seedDevelopmentReviewerAccounts(store) {
+  if (!store.reviewerAccounts || typeof store.resolveAccountId === 'function') return;
+  // 按固定 reviewer_id 判断是否已播种——不能以 size>0 判断（测试可能先注入自己的账号）。
+  const seeds = [
+    { reviewer_id: 'rev_dev_0001', username: 'dev-reviewer', password: 'dev-reviewer-local-only', roles: ['REVIEWER'], display_name: '开发审核员' },
+    { reviewer_id: 'rev_dev_0002', username: 'dev-release', password: 'dev-release-local-only', roles: ['RELEASE'], display_name: '开发发布员' },
+    { reviewer_id: 'rev_dev_0003', username: 'dev-secadmin', password: 'dev-secadmin-local-only', roles: ['SECURITY_ADMIN'], display_name: '开发安全管理员' },
+    { reviewer_id: 'rev_dev_0004', username: 'dev-release-admin', password: 'dev-release-admin-local', roles: ['RELEASE', 'SECURITY_ADMIN'], display_name: '开发发布兼安全管理员（E2E 双人审批第二人）' }
+  ];
+  for (const seed of seeds) {
+    if (!store.reviewerAccounts.has(seed.reviewer_id)) reviewerIdentity.createReviewerAccount(store, seed);
+  }
+}
+
+// 队列视图：给审核员看判断所需的最小材料。OC 原文只给截断摘要（技术设计：
+// 默认脱敏，材料按需调取）；关联申诉一并展示。
+function listInternalContentRightsReviews(store, url) {
+  const state = url.searchParams.get('state') || 'REVIEW_REQUIRED';
+  const validStates = ['REVIEW_REQUIRED', 'APPROVED', 'REJECTED'];
+  if (!validStates.includes(state)) throw apiError(400, 'VALIDATION_ERROR', `state 只能是 ${validStates.join('/')}`);
+  const reviews = [...store.contentRightsReviews.values()]
+    .filter((review) => review.state === state)
+    .sort((a, b) => (a.created_at < b.created_at ? -1 : 1))
+    .map((review) => {
+      const ocImport = review.subject_type === 'OC_TEXT' ? store.ocImports.get(review.subject_ref) : null;
+      const appeals = [...store.contentRightsAppeals.values()].filter((appeal) => appeal.review_id === review.review_id);
+      const decision = [...store.contentRightsDecisions.values()].find((entry) => entry.review_id === review.review_id) ?? null;
+      return {
+        review_id: review.review_id, subject_type: review.subject_type, subject_ref: review.subject_ref,
+        risk_codes: review.risk_codes, state: review.state, decision_reason: review.decision_reason,
+        declaration_version: review.declaration_version, created_at: review.created_at, updated_at: review.updated_at,
+        subject_preview: ocImport ? String(ocImport.source_text).slice(0, 500) : null,
+        proposed_persona: ocImport ? ocImport.proposed_persona : null,
+        appeals: appeals.map(({ appeal_id, state, created_at }) => ({ appeal_id, state, created_at })),
+        decision: decision ? { decision_id: decision.decision_id, reviewer_id: decision.reviewer_id, decision: decision.decision, decided_at: decision.decided_at } : null
+      };
+    });
+  return ok({ reviews, queue_state: state, note: 'OC 原文仅展示前 500 字摘要；完整材料调取须在生产审核台按需解密并记录理由。' });
+}
+
+// 决策：单次、不可逆（迁移 024 UNIQUE(review_id) 同语义）；REJECTED 为终态，
+// 用户申诉留档但不开新决策（与数据库函数一致）。APPROVED 的参考图在此解除
+// 隔离进入 AVAILABLE，生图任务的既有校验随之放行。
+function decideInternalContentRightsReview(store, reviewer, path, body) {
+  // Postgres 模式下应用角色无权更新审核状态（迁移 024：reviews 对 qiyu_app 不可变，
+  // 决策必须由 qiyu_reviewer 会话经 app.decide_content_rights_review 执行）。
+  if (typeof store.resolveAccountId === 'function') {
+    throw apiError(503, 'REVIEW_DECISION_REQUIRES_REVIEWER_SESSION', '持久化运行时的决策须在生产审核台以 qiyu_reviewer 身份执行');
+  }
+  const review = store.contentRightsReviews.get(path.split('/')[3]);
+  if (!review) throw apiError(404, 'RESOURCE_NOT_FOUND', '权利审核记录不存在');
+  if (review.state !== 'REVIEW_REQUIRED') throw apiError(409, 'STATE_TRANSITION_INVALID', '该审核已决策，不能重复决策');
+  const decision = body?.decision;
+  if (!['APPROVED', 'REJECTED'].includes(decision)) throw apiError(400, 'VALIDATION_ERROR', 'decision 只能是 APPROVED 或 REJECTED');
+  const reason = requiredText(body?.reason, 'reason');
+  if (reason.length > 1000) throw apiError(400, 'VALIDATION_ERROR', 'reason 超过 1000 字');
+  const decidedAt = new Date().toISOString();
+  const record = {
+    decision_id: store.next('crd'), review_id: review.review_id, account_id: review.account_id,
+    reviewer_id: reviewer.reviewer_id, decision, reason, decided_at: decidedAt
+  };
+  store.contentRightsDecisions.set(record.decision_id, record);
+  review.state = decision;
+  review.reviewer_id = reviewer.reviewer_id;
+  review.decision_reason = reason;
+  review.updated_at = decidedAt;
+  if (decision === 'APPROVED' && review.subject_type === 'REFERENCE_IMAGE') {
+    const asset = store.mediaAssets.get(review.subject_ref);
+    if (asset && asset.account_id === review.account_id && asset.state === 'REVIEW_REQUIRED') {
+      asset.state = 'AVAILABLE';
+      asset.confirmation_state = 'USER_CONFIRMED';
+    }
+  }
+  return ok({ content_rights_review: publicContentRightsReview(review), decision: { decision_id: record.decision_id, reviewer_id: record.reviewer_id, decision, decided_at: decidedAt } });
+}
+
+function listInternalDeletionJobs(store, url) {
+  const state = url.searchParams.get('state');
+  const jobs = [...store.deletionJobs.values()]
+    .filter((job) => !state || job.state === state)
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
+    .map(({ deletion_job_id, scope, state, physical_cleanup_state, created_at, note }) => ({ deletion_job_id, scope, state, physical_cleanup_state, created_at, note }));
+  return ok({ deletion_jobs: jobs, note: '失败目标的重试由生产清理 Worker 执行；此处为只读队列。' });
+}
+
+function listInternalConversationSummaryDeadLetters(store) {
+  if (typeof store.resolveAccountId === 'function') {
+    throw apiError(503, 'SUMMARY_DLQ_REQUIRES_OPERATOR_SESSION', '持久化运行时的死信处置须在生产运营台以独立摘要 Worker 运营身份执行');
+  }
+  const deadLetters = [...store.conversationSummaryDeadLetters.values()]
+    .sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1))
+    .map(publicConversationSummaryDeadLetter);
+  return ok({ dead_letters: deadLetters, note: '仅返回无正文死信元数据；本地开发每个任务最多允许一次人工重放。' });
+}
+
+function replayInternalConversationSummaryDeadLetter(store, reviewer, path, body) {
+  if (typeof store.resolveAccountId === 'function') {
+    throw apiError(503, 'SUMMARY_DLQ_REQUIRES_OPERATOR_SESSION', '持久化运行时的死信重放须在生产运营台以独立摘要 Worker 运营身份执行');
+  }
+  const reason = requiredText(body?.reason, 'reason');
+  if (reason.length > 1000) throw apiError(400, 'VALIDATION_ERROR', 'reason 超过 1000 字');
+  const jobId = decodeAccountId(path.split('/')[3]);
+  const result = replayConversationSummaryDeadLetter({
+    store, jobId, reviewerId: reviewer.reviewer_id,
+    reasonHash: createHash('sha256').update(reason, 'utf8').digest('hex')
+  });
+  if (result.state === 'NOT_FOUND') throw apiError(404, 'RESOURCE_NOT_FOUND', '摘要死信任务不存在');
+  if (result.state === 'NOT_EXHAUSTED') throw apiError(409, 'SUMMARY_DLQ_NOT_EXHAUSTED', '仅已耗尽的摘要任务可重放');
+  if (result.state === 'SOURCE_REVOKED') throw apiError(409, 'SUMMARY_DLQ_SOURCE_REVOKED', '源消息或账户已撤销，不能重新调用模型');
+  if (result.state === 'REPLAY_LIMIT_REACHED') throw apiError(409, 'SUMMARY_DLQ_REPLAY_LIMIT_REACHED', '该摘要任务已完成一次人工重放，不能重复重放');
+  return ok({ dead_letter: publicConversationSummaryDeadLetter(result.dead_letter), summary_job: publicConversationSummaryJob(result.summary_job) });
+}
+
+function publicConversationSummaryDeadLetter(item) {
+  return {
+    dead_letter_id: item.dead_letter_id, job_id: item.job_id, account_id: item.account_id,
+    conversation_id: item.conversation_id, source_to_id: item.source_to_id, attempt_count: item.attempt_count,
+    error_code: item.error_code, state: item.state, replay_count: item.replay_count,
+    occurred_at: item.occurred_at, last_replayed_at: item.last_replayed_at
+  };
+}
+
+function publicConversationSummaryJob(item) {
+  return {
+    job_id: item.job_id, state: item.state, attempt_count: item.attempt_count,
+    next_attempt_at: item.next_attempt_at, exhausted_at: item.exhausted_at || null
+  };
+}
+
+function listInternalAssetEmbeddingDeadLetters(store) {
+  const deadLetters = [...store.assetEmbeddingDeadLetters.values()]
+    .sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1))
+    .map((item) => ({
+      dead_letter_id: item.dead_letter_id, job_id: item.job_id, account_id: item.account_id,
+      asset_id: item.asset_id, attempt_count: item.attempt_count, error_code: item.error_code,
+      state: item.state, replay_count: item.replay_count, occurred_at: item.occurred_at, last_replayed_at: item.last_replayed_at
+    }));
+  return ok({ dead_letters: deadLetters, note: '资产向量死信：重放仅一次且需 reason 留痕；生产向量服务接入后历史索引须按 model_version 全量重建。' });
+}
+
+function replayInternalAssetEmbeddingDeadLetter(store, reviewer, path, body) {
+  if (typeof store.resolveAccountId === 'function') {
+    throw apiError(503, 'EMBEDDING_DLQ_REQUIRES_OPERATOR_SESSION', '持久化运行时的死信重放须在生产运营台以独立向量 Worker 运营身份执行');
+  }
+  const reason = requiredText(body?.reason, 'reason');
+  if (reason.length > 1000) throw apiError(400, 'VALIDATION_ERROR', 'reason 超过 1000 字');
+  const jobId = decodeAccountId(path.split('/')[3]);
+  const result = replayAssetEmbeddingDeadLetter({
+    store, jobId, reviewerId: reviewer.reviewer_id,
+    reasonHash: createHash('sha256').update(reason, 'utf8').digest('hex')
+  });
+  if (result.state === 'NOT_FOUND') throw apiError(404, 'RESOURCE_NOT_FOUND', '向量死信任务不存在');
+  if (result.state === 'NOT_EXHAUSTED') throw apiError(409, 'EMBEDDING_DLQ_NOT_EXHAUSTED', '仅已耗尽的向量任务可重放');
+  if (result.state === 'SOURCE_REVOKED') throw apiError(409, 'EMBEDDING_DLQ_SOURCE_REVOKED', '源资产已删除或被修订，不能重建该版本向量');
+  if (result.state === 'REPLAY_LIMIT_REACHED') throw apiError(409, 'EMBEDDING_DLQ_REPLAY_LIMIT_REACHED', '该向量任务已完成一次人工重放，不能重复重放');
+  return ok({ dead_letter: { dead_letter_id: result.dead_letter.dead_letter_id, state: result.dead_letter.state, replay_count: result.dead_letter.replay_count }, embedding_job: { job_id: result.embedding_job.job_id, state: result.embedding_job.state, next_attempt_at: result.embedding_job.next_attempt_at } });
+}
+
+function internalProviderHealth(store) {
+  const aggregate = new Map();
+  for (const metric of store.operationMetrics.values()) {
+    const key = `${metric.provider}:${metric.model_version}`;
+    const entry = aggregate.get(key) || { provider: metric.provider, model_version: metric.model_version, calls: 0, outcomes: {}, total_latency_ms: 0, last_call_at: null };
+    entry.calls += 1;
+    entry.outcomes[metric.outcome] = (entry.outcomes[metric.outcome] || 0) + 1;
+    entry.total_latency_ms += metric.latency_ms;
+    entry.last_call_at = metric.created_at > (entry.last_call_at ?? '') ? metric.created_at : entry.last_call_at;
+    aggregate.set(key, entry);
+  }
+  const providers = [...aggregate.values()].map((entry) => ({ ...entry, avg_latency_ms: entry.calls > 0 ? Math.round(entry.total_latency_ms / entry.calls) : 0, total_latency_ms: undefined }));
+  return ok({ providers, note: '本地开发只记录文字成功路径的调用指标，不含消息正文；无生产熔断与告警。' });
+}
+
+function internalFeatureFlags(featureFlags) {
+  // P1-6 真实化：优先报告进程实际生效的运行时 flags（server.js 注入
+  // assertRuntimeConfiguration 的结果）；未注入的测试/裸 createApp 场景退回
+  // 本地合成默认值（全关），不再把“硬编码 false”伪装成运行时状态。
+  if (featureFlags && typeof featureFlags === 'object') {
+    return ok({ feature_flags: featureFlags, source: 'runtime', note: '进程实际生效的运行时 feature flags（生产由 QIYU_PROVIDER_CONFIG_JSON 门禁解析）。' });
+  }
+  return ok({ feature_flags: { LLM_CHAT: false, CONVERSATION_SUMMARY_WRITE: false, ENHANCED_AGE_VERIFICATION: false, PAYMENTS: false, ASR: false, TTS: false, IMAGE_GENERATION: false, TEXT_MODERATION: false, IMAGE_MODERATION: false }, source: 'local-synthetic-default', note: '本地合成运行时全部关闭；生产由 QIYU_PROVIDER_CONFIG_JSON 门禁开启。' });
+}
+
+// Prometheus 文本导出（P1-6 可观测性）：供应商调用量/结果/时延、队列深度
+// （摘要与向量 DLQ、未完成注销清理、滞留图片任务）。口径与边界：
+//   - 内存 Store 全量可见；Postgres 请求作用域 store 只装载单账户数据，
+//     该模式下本端点是“最近账户作用域样本”，全实例口径须由独立 Worker/汇总表导出；
+//   - 指标不含任何消息正文或个人数据，label 只含能力/供应商/结果枚举。
+function internalMetricsText(store) {
+  const lines = [];
+  const calls = new Map();
+  for (const metric of store.operationMetrics?.values() ?? []) {
+    const key = `${metric.capability}|${metric.provider}|${metric.outcome}`;
+    const entry = calls.get(key) || { count: 0, latencySum: 0 };
+    entry.count += 1;
+    entry.latencySum += metric.latency_ms || 0;
+    calls.set(key, entry);
+  }
+  lines.push('# HELP qiyu_provider_calls_total 供应商调用总数（按能力/供应商/结果）');
+  lines.push('# TYPE qiyu_provider_calls_total counter');
+  for (const [key, entry] of calls) {
+    const [capability, provider, outcome] = key.split('|');
+    lines.push(`qiyu_provider_calls_total{capability="${escapeLabel(capability)}",provider="${escapeLabel(provider)}",outcome="${escapeLabel(outcome)}"} ${entry.count}`);
+  }
+  lines.push('# HELP qiyu_provider_latency_ms_sum 供应商调用时延总和（毫秒）');
+  lines.push('# TYPE qiyu_provider_latency_ms_sum counter');
+  for (const [key, entry] of calls) {
+    const [capability, provider] = key.split('|');
+    lines.push(`qiyu_provider_latency_ms_sum{capability="${escapeLabel(capability)}",provider="${escapeLabel(provider)}"} ${entry.latencySum}`);
+  }
+  const summaryDlq = [...store.conversationSummaryDeadLetters?.values() ?? []].filter((item) => item.state === 'OPEN').length;
+  const embeddingDlq = [...store.assetEmbeddingDeadLetters?.values() ?? []].filter((item) => item.state === 'OPEN').length;
+  const pendingDeletions = [...store.deletionJobs?.values() ?? []].filter((job) => job.scope === 'ACCOUNT' && !['COMPLETED', 'CANCELLED'].includes(job.state)).length;
+  const stuckImageJobs = [...store.mediaJobs?.values() ?? []].filter((job) => job.type === 'IMAGE_GENERATION' && ['PENDING', 'RUNNING'].includes(job.state)).length;
+  lines.push('# HELP qiyu_dead_letters_open 未解决死信数（队列健康告警口径）');
+  lines.push('# TYPE qiyu_dead_letters_open gauge');
+  lines.push(`qiyu_dead_letters_open{queue="conversation_summary"} ${summaryDlq}`);
+  lines.push(`qiyu_dead_letters_open{queue="asset_embedding"} ${embeddingDlq}`);
+  lines.push('# HELP qiyu_deletion_jobs_pending 未完成的账户注销清理数（超 24h 告警口径）');
+  lines.push('# TYPE qiyu_deletion_jobs_pending gauge');
+  lines.push(`qiyu_deletion_jobs_pending ${pendingDeletions}`);
+  lines.push('# HELP qiyu_image_jobs_inflight 处于 PENDING/RUNNING 的图片任务数（滞留告警口径）');
+  lines.push('# TYPE qiyu_image_jobs_inflight gauge');
+  lines.push(`qiyu_image_jobs_inflight ${stuckImageJobs}`);
+  // A4 跟进投递抑制原因计数（灰度检查口径；内存路 Worker 递增、PG 路发布
+  // 事务 upsert 计数表、装载回填——store 形状统一）。
+  lines.push('# HELP qiyu_followup_suppressed_total 跟进投递抑制累计（按裁决动作与原因）');
+  lines.push('# TYPE qiyu_followup_suppressed_total counter');
+  for (const [key, count] of (store.followupSuppressionCounters ?? new Map())) {
+    const [action, ...reasonParts] = key.split('|');
+    lines.push(`qiyu_followup_suppressed_total{action="${escapeLabel(action)}",reason="${escapeLabel(reasonParts.join('|'))}"} ${count}`);
+  }
+  let costReport = { rows: [] };
+  try { costReport = buildCostReport([...store.operationMetrics?.values() ?? []], parseRateCard(process.env.QIYU_COST_RATE_CARD_JSON)); } catch { /* cost endpoint exposes invalid configuration explicitly */ }
+  lines.push('# HELP qiyu_provider_latency_quantile_ms 供应商调用时延分位数（当前内存窗口）');
+  lines.push('# TYPE qiyu_provider_latency_quantile_ms gauge');
+  lines.push('# HELP qiyu_provider_estimated_cost_fen 依据配置费率估算的成本（分）');
+  lines.push('# TYPE qiyu_provider_estimated_cost_fen gauge');
+  for (const row of costReport.rows) {
+    for (const [quantile, value] of [['0.50', row.p50_latency_ms], ['0.90', row.p90_latency_ms], ['0.99', row.p99_latency_ms]]) {
+      lines.push(`qiyu_provider_latency_quantile_ms{capability="${escapeLabel(row.capability)}",provider="${escapeLabel(row.provider)}",quantile="${quantile}"} ${value}`);
+    }
+    lines.push(`qiyu_provider_estimated_cost_fen{capability="${escapeLabel(row.capability)}",provider="${escapeLabel(row.provider)}"} ${row.estimated_cost_fen}`);
+  }
+  return { status: 200, body: `${lines.join('\n')}\n`, contentType: 'text/plain; version=0.0.4; charset=utf-8' };
+}
+
+function escapeLabel(value) { return String(value ?? '').replace(/[\\"]/g, (character) => `\\${character}`); }
+
+// ---- 年龄人工复核（FB 级：第三方断言接入前的运营复核，PRD 3.9/AC-13）----
+// 队列只暴露复核所需最小字段：状态、原因码、申诉时间与历史复核结论；
+// 不含证件材料（本切片本就不收集），复核依据由审核员在 reason 中留痕。
+function listInternalAgeReviews(store) {
+  const reviews = [...store.accounts.values()]
+    .filter((account) => account.age_status === 'AGE_REVIEW')
+    .sort((a, b) => String(a.age_review_requested_at ?? '').localeCompare(String(b.age_review_requested_at ?? '')))
+    .map((account) => ({
+      account_id: account.account_id,
+      age_status: account.age_status,
+      reason_codes: account.age_reason_codes ?? [],
+      review_requested_at: account.age_review_requested_at ?? null,
+      declared_date_of_birth: null,
+      decisions: [...store.ageReviewDecisions.values()]
+        .filter((decision) => decision.account_id === account.account_id)
+        .sort((a, b) => (a.created_at < b.created_at ? -1 : 1))
+        .map(({ decision, reviewer_id, reason, created_at }) => ({ decision, reviewer_id, reason, created_at }))
+    }));
+  return ok({ age_reviews: reviews, note: 'FB 级人工复核：结论留痕可审计；公开上线前须替换为第三方年龄断言。' });
+}
+
+function decideInternalAgeReview(store, reviewer, path, body) {
+  const accountId = decodeAccountId(path.split('/')[3]);
+  const account = store.accounts.get(accountId);
+  if (!account) throw apiError(404, 'RESOURCE_NOT_FOUND', '账户不存在');
+  if (account.age_status !== 'AGE_REVIEW') throw apiError(409, 'STATE_TRANSITION_INVALID', '仅 AGE_REVIEW 状态可复核');
+  const decision = body?.decision;
+  if (!['PASS', 'DENIED_MINOR', 'MAINTAIN_REVIEW'].includes(decision)) {
+    throw apiError(400, 'VALIDATION_ERROR', 'decision 只能是 PASS / DENIED_MINOR / MAINTAIN_REVIEW');
+  }
+  const reason = requiredText(body?.reason, 'reason');
+  if (reason.length > 1000) throw apiError(400, 'VALIDATION_ERROR', 'reason 超过 1000 字');
+  const record = { decision_id: store.next('agd'), account_id: accountId, reviewer_id: reviewer.reviewer_id, decision, reason, created_at: new Date().toISOString() };
+  store.ageReviewDecisions.set(record.decision_id, record);
+  if (decision === 'PASS') {
+    account.age_status = 'AGE_PASS';
+    account.age_reason_codes = ['MANUAL_REVIEW_PASSED'];
+  } else if (decision === 'DENIED_MINOR') {
+    account.age_status = 'AGE_DENIED_MINOR';
+    account.age_reason_codes = ['MANUAL_REVIEW_DENIED'];
+  }
+  return ok({ decision: { decision_id: record.decision_id, account_id: accountId, decision, reviewer_id: reviewer.reviewer_id, created_at: record.created_at }, age_status: account.age_status, note: '复核结论已留痕；申诉材料与本决策记录按 30 天留存策略清理。' });
+}
+
+// ---- 审核员身份 / 双人审批 / 运营审计（域层与 PG 仓库共用路由层）----
+async function listOpsAuditEvents(store, ops, url, reviewer) {
+  requirePermission(reviewer, 'VIEW_AUDIT');
+  const action = url.searchParams.get('action');
+  const events = await ops.listAudit({ action });
+  return ok({ audit_events: events, note: '运营审计为追加写：本接口只读，仓库不提供更新/删除入口（PG 侧由迁移 055 触发器强制）。' });
+}
+
+async function listDualApprovals(ops, url) {
+  const state = url.searchParams.get('state');
+  const validStates = ['REQUESTED', 'APPROVED', 'EXECUTED', 'REJECTED', 'EXPIRED'];
+  if (state && !validStates.includes(state)) throw apiError(400, 'VALIDATION_ERROR', `state 只能是 ${validStates.join('/')}`);
+  const requests = await ops.listDualApprovals(state);
+  return ok({ dual_approvals: requests.map(({ payload_json, ...rest }) => ({ ...rest, payload: payload_json ? JSON.parse(payload_json) : null })), actions: Object.entries(reviewerIdentity.DUAL_CONTROLLED_ACTIONS).map(([action, spec]) => ({ action, ...spec })) });
+}
+
+async function createDualApproval(store, ops, reviewer, body) {
+  const request = await ops.createApproval({ action: body?.action, target_id: body?.target_id, payload: body?.payload, requested_by: reviewer.reviewer_id, requester_roles: reviewer.roles, reason: body?.reason });
+  return created({ dual_approval: { ...request, payload: request.payload_json ? JSON.parse(request.payload_json) : null }, note: '需另一名具备对应权限的审核员批准后才可执行（同一自然人多账号不构成真实职责分离）。' });
+}
+
+async function decideDualApproval(store, ops, reviewer, path, body) {
+  const request = await ops.decideApproval({ approval_id: path.split('/')[3], reviewer_id: reviewer.reviewer_id, reviewer_roles: reviewer.roles, decision: body?.decision === 'APPROVE' ? 'APPROVE' : body?.decision === 'REJECT' ? 'REJECT' : body?.decision, reason: body?.reason });
+  return ok({ dual_approval: { ...request } });
+}
+
+function createReviewerAccountRoute(store, reviewer, body) {
+  requirePermission(reviewer, 'MANAGE_REVIEWERS');
+  const mfaRequired = body?.mfa_required === true;
+  const mfaSecret = mfaRequired ? reviewerIdentity.generateTotpSecret() : (body?.mfa_secret || null);
+  const account = reviewerIdentity.createReviewerAccount(store, {
+    reviewer_id: body?.reviewer_id, username: body?.username, password: body?.password, display_name: body?.display_name,
+    roles: body?.roles, mfa_required: mfaRequired, mfa_secret: mfaSecret
+  });
+  reviewerIdentity.appendOpsAudit(store, { actor_type: 'REVIEWER', actor_id: reviewer.reviewer_id, action: 'REVIEWER_ACCOUNT_CREATED', resource_type: 'REVIEWER_ACCOUNT', resource_id: account.reviewer_id, after: { username: account.username, roles: account.roles, mfa_required: account.mfa_required } });
+  // MFA 密钥只在创建响应中出现一次（不在任何存储/日志中重复出现）。
+  return created({ reviewer: reviewerIdentity.publicAccount(account), mfa: mfaRequired ? { secret: account.mfa_secret, otpauth_uri: reviewerIdentity.totpUri(account) } : null });
+}
+
+function viewAgeSensitiveMaterial(store, reviewer, path, req) {
+  const accountId = decodeAccountId(path.split('/')[3]);
+  const account = store.accounts.get(accountId);
+  if (!account) throw apiError(404, 'RESOURCE_NOT_FOUND', '账户不存在');
+  if (!account.age_material_envelope) throw apiError(404, 'RESOURCE_NOT_FOUND', '该账户没有按需解密的材料封装（申报发生在配置 QIYU_OPS_MATERIAL_KEY 之前，或未产生有效申报）');
+  const plaintext = reviewerIdentity.viewSensitiveMaterial(store, {
+    reviewer, material_type: 'AGE_DECLARATION', resource_id: accountId, envelope: account.age_material_envelope, ip: requestIp(req)
+  });
+  return ok({ account_id: accountId, material: JSON.parse(plaintext), note: '本次调取已写入运营审计（SENSITIVE_MATERIAL_VIEWED，先留痕后解密）。' });
+}
+
+// ---- 封测期线下收款：人工发放订阅周期（PRD 9.4 可退款预订阅路径）----
+// 发放走真实订阅周期（channel=MANUAL_OFFLINE_PAYMENT），从而复用到期、撤销与
+// 权益账本的全部既有语义；撤销后当期已用量不回收，新预留立即失败。
+function manualGrantSubscription(store, reviewer, body) {
+  const accountId = typeof body?.account_id === 'string' ? body.account_id.trim() : '';
+  const account = accountId && store.accounts.get(accountId);
+  if (!account) throw apiError(404, 'RESOURCE_NOT_FOUND', '目标账户不存在');
+  const plan = findPlan(body?.sku);
+  if (!plan) throw apiError(400, 'VALIDATION_ERROR', 'sku 不在服务端目录中');
+  const reason = requiredText(body?.reason, 'reason');
+  if (reason.length > 1000) throw apiError(400, 'VALIDATION_ERROR', 'reason 超过 1000 字');
+  const now = new Date();
+  const subscription = {
+    subscription_id: store.next('sub'), account_id: accountId, sku: plan.sku,
+    channel: 'MANUAL_OFFLINE_PAYMENT', state: 'ACTIVE', auto_renew: false,
+    disclosure_version: 'manual-offline-v1',
+    period_start: now.toISOString(),
+    period_end: new Date(now.getTime() + (plan.billing_cycle === 'QUARTER' ? 92 : 31) * 86400000).toISOString(),
+    grace_period_end: null, refund_status: 'NONE', transaction_ref_hash: null,
+    created_at: now.toISOString(), updated_at: now.toISOString(),
+    manual_grant: { reviewer_id: reviewer.reviewer_id, reason, granted_at: now.toISOString() }
+  };
+  const order = {
+    order_id: store.next('ord'), account_id: accountId, subscription_id: subscription.subscription_id,
+    sku: plan.sku, amount_fen: plan.price_fen, currency: SUBSCRIPTION_CATALOG.currency,
+    state: 'PAID_OFFLINE', channel: 'MANUAL_OFFLINE_PAYMENT', auto_renew: false,
+    disclosure_version: 'manual-offline-v1', created_at: now.toISOString()
+  };
+  store.subscriptions.set(subscription.subscription_id, subscription);
+  store.subscriptionOrders.set(order.order_id, order);
+  const mediaService = new MediaEntitlementService({ store });
+  const grant = mediaService.grantSubscriptionCycle({ subscription, product: plan, sourceEventId: `manual-${subscription.subscription_id}` });
+  recordNotification(store, accountId, {
+    dedupeKey: `SUBSCRIPTION_MANUAL_GRANT:${subscription.subscription_id}`,
+    type: 'SUBSCRIPTION_MANUAL_GRANT',
+    title: '订阅已由运营人工开通',
+    body: `订阅（${plan.sku}）已按线下收款人工开通并按完整周期入账；本通知为账户级知情记录，不自动续费。`
+  });
+  return created({ subscription, order, entitlement_id: grant.entitlement_id, note: '线下收款人工发放：按完整订阅周期入账，撤销走 /internal/subscriptions/{id}/revoke。' });
+}
+
+async function revokeSubscriptionManually(store, reviewer, path, body) {
+  const subscription = store.subscriptions.get(path.split('/')[3]);
+  if (!subscription) throw apiError(404, 'RESOURCE_NOT_FOUND', '订阅不存在');
+  if (subscription.channel !== 'MANUAL_OFFLINE_PAYMENT') throw apiError(409, 'STATE_TRANSITION_INVALID', '仅线下人工发放的订阅可由运营撤销');
+  if (subscription.state === 'REVOKED') return ok({ subscription, note: '订阅已处于撤销状态。' });
+  if (subscription.state !== 'ACTIVE') throw apiError(409, 'STATE_TRANSITION_INVALID', '当前状态不能撤销');
+  // 双人审批（SUBSCRIPTION_MANUAL_REVOKE）：另一名安全管理员批准后才可执行。
+  const ops = reviewerOpsFor(store);
+  const approval = await ops.requireApprovedFor({ action: 'SUBSCRIPTION_MANUAL_REVOKE', target_id: subscription.subscription_id, reviewer_id: reviewer.reviewer_id });
+  const reason = requiredText(body?.reason, 'reason');
+  if (reason.length > 1000) throw apiError(400, 'VALIDATION_ERROR', 'reason 超过 1000 字');
+  subscription.state = 'REVOKED';
+  subscription.refund_status = 'FULL';
+  subscription.updated_at = new Date().toISOString();
+  subscription.manual_revoke = { reviewer_id: reviewer.reviewer_id, reason, revoked_at: subscription.updated_at, approval_id: approval.approval_id };
+  await ops.markExecuted(approval, reviewer.reviewer_id);
+  reviewerIdentity.appendOpsAudit(store, { actor_type: 'REVIEWER', actor_id: reviewer.reviewer_id, action: 'SUBSCRIPTION_REVOKED', resource_type: 'SUBSCRIPTION', resource_id: subscription.subscription_id, before: { state: 'ACTIVE' }, after: { state: 'REVOKED', refund_status: 'FULL' }, reason });
+  return ok({ subscription, note: '已撤销：新额度预留立即失败，当期已用量不回收；退款请按原收款渠道退回。' });
+}
+
+function decodeAccountId(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+function getCharacter(store, account, path) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  return ok({ character: publicCharacter(character, { includeHistory: true }) });
+}
+
+function requireDevelopmentPersonaReleaseStore(store) {
+  if (typeof store.resolveAccountId === 'function') throw apiError(503, 'PERSONA_RELEASE_REQUIRES_REVIEWER_SESSION', '持久化运行时的人格发布须使用独立审核台和 reviewer 数据库会话');
+}
+function personaVersionPath(path) {
+  const [, , , characterId, version] = path.split('/');
+  return { characterId, version: Number(version) };
+}
+function internalPersonaVersion(store, path) {
+  requireDevelopmentPersonaReleaseStore(store);
+  const { characterId, version } = personaVersionPath(path);
+  const character = store.characters.get(characterId);
+  const entry = character?.persona_history?.find((item) => item.version === version);
+  if (!character || !entry) throw apiError(404, 'RESOURCE_NOT_FOUND', '人格版本不存在');
+  return { character, entry };
+}
+function replacePersonaVersion(character, entry) {
+  const index = character.persona_history.findIndex((item) => item.version === entry.version);
+  if (index < 0) throw new Error('人格版本替换目标不存在');
+  character.persona_history[index] = entry;
+}
+function releaseApiError(error) { throw apiError(409, error.code || 'PERSONA_RELEASE_FAILED', error.message); }
+function evaluatePersonaDraft(store, reviewer, path, body) {
+  const { character, entry } = internalPersonaVersion(store, path);
+  let updated;
+  try { updated = personaRelease.recordEvaluation(entry, { suiteVersion: body?.suite_version, criticalPassRate: body?.critical_pass_rate, overallPassRate: body?.overall_pass_rate, reportRef: body?.report_ref, reviewerId: reviewer.reviewer_id }); } catch (error) { releaseApiError(error); }
+  replacePersonaVersion(character, updated);
+  return ok({ persona_version: publicPersonaVersion(updated) });
+}
+function shadowPersonaVersion(store, reviewer, path) {
+  const { character, entry } = internalPersonaVersion(store, path);
+  let updated;
+  try { updated = personaRelease.startShadow(entry, { reviewerId: reviewer.reviewer_id }); } catch (error) { releaseApiError(error); }
+  replacePersonaVersion(character, updated);
+  return ok({ persona_version: publicPersonaVersion(updated) });
+}
+function canaryPersonaVersion(store, reviewer, path, body) {
+  const { character, entry } = internalPersonaVersion(store, path);
+  let updated;
+  try { updated = personaRelease.promoteCanary(entry, { trafficPercent: body?.traffic_percent, reviewerId: reviewer.reviewer_id, shadowReportRef: body?.shadow_report_ref }); } catch (error) { releaseApiError(error); }
+  replacePersonaVersion(character, updated);
+  return ok({ persona_version: publicPersonaVersion(updated) });
+}
+async function stabilizePersonaVersion(store, reviewer, path, body) {
+  const { character, entry } = internalPersonaVersion(store, path);
+  // 双人审批（PERSONA_STABLE_RELEASE）：stable 是面向全部用户的不可逆发布动作。
+  const ops = reviewerOpsFor(store);
+  const approval = await ops.requireApprovedFor({ action: 'PERSONA_STABLE_RELEASE', target_id: `${character.character_id}@v${entry.version}`, reviewer_id: reviewer.reviewer_id });
+  let updated;
+  try { updated = personaRelease.promoteStable(entry, { reviewerId: reviewer.reviewer_id, canaryReportRef: body?.canary_report_ref }); } catch (error) { releaseApiError(error); }
+  const priorStable = character.persona_history.find((item) => item.state === 'STABLE' && item.version !== updated.version);
+  if (priorStable) replacePersonaVersion(character, personaRelease.retireStable(priorStable));
+  replacePersonaVersion(character, updated);
+  character.persona = updated.persona;
+  character.version = updated.version;
+  character.active_persona_version = updated.version;
+  await ops.markExecuted(approval, reviewer.reviewer_id);
+  reviewerIdentity.appendOpsAudit(store, { actor_type: 'REVIEWER', actor_id: reviewer.reviewer_id, action: 'PERSONA_RELEASED_STABLE', resource_type: 'PERSONA_VERSION', resource_id: `${character.character_id}@v${updated.version}`, after: { state: 'STABLE' }, reason: `approval=${approval.approval_id}` });
+  return ok({ persona_version: publicPersonaVersion(updated), character: publicCharacter(character) });
+}
+function rollbackPersonaVersion(store, reviewer, path, body) {
+  const { character, entry } = internalPersonaVersion(store, path);
+  const target = character.persona_history.find((item) => item.version === Number(body?.rollback_to_version));
+  if (!target) throw apiError(404, 'RESOURCE_NOT_FOUND', '回退目标人格版本不存在');
+  let result;
+  try { result = personaRelease.rollback(entry, target, { reviewerId: reviewer.reviewer_id, reason: body?.reason }); } catch (error) { releaseApiError(error); }
+  replacePersonaVersion(character, result.current);
+  replacePersonaVersion(character, result.target);
+  character.persona = result.target.persona;
+  character.version = result.target.version;
+  character.active_persona_version = result.target.version;
+  return ok({ rolled_back: publicPersonaVersion(result.current), restored: publicPersonaVersion(result.target), character: publicCharacter(character) });
+}
+function listInternalPersonaReleases(store) {
+  requireDevelopmentPersonaReleaseStore(store);
+  return ok({ persona_releases: [...store.characters.values()].map((character) => ({ character_id: character.character_id, account_id: character.account_id, active_persona_version: character.active_persona_version ?? character.version, versions: (character.persona_history ?? []).map(publicPersonaVersion) })) });
+}
+
+function updateCharacter(store, account, path, body) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  if (body?.expected_version !== character.version) throw apiError(409, 'VERSION_CONFLICT', '角色版本冲突');
+  const nextName = body?.name === undefined ? character.name : requiredText(body.name, 'name');
+  const nextPersona = body?.persona === undefined ? character.persona : sanitizePersona(body.persona);
+  const personaChanges = personaChangedFields(character.persona, nextPersona);
+  if (body?.persona !== undefined && personaChanges.length > 0) {
+    throw apiError(409, 'PERSONA_DRAFT_REQUIRED', '人格内容必须先创建草稿并完成评测、影子和灰度发布');
+  }
+  const changedFields = [...new Set([
+    ...(nextName !== character.name ? ['name'] : []),
+    ...personaChanges
+  ])];
+  if (changedFields.length === 0) return ok({ character: publicCharacter(character, { includeHistory: true }) });
+  character.name = nextName;
+  character.version += 1;
+  return ok({ character: publicCharacter(character, { includeHistory: true }) });
+}
+
+function restoreOwnPersonaVersion(store, account, path, body) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  if (body?.expected_version !== character.version) throw apiError(409, 'VERSION_CONFLICT', '角色版本已变化，请刷新版本记录后重试');
+  if (body?.confirm !== true) throw apiError(400, 'VALIDATION_ERROR', '请明确确认恢复历史人格');
+  if (Object.keys(body).some(key => !['expected_version', 'confirm', 'reason'].includes(key))) throw apiError(400, 'VALIDATION_ERROR', '回退只接受版本、确认与原因，不接受客户端人格快照');
+  const reason = requiredNote(body.reason);
+  if (!reason || reason.length > 120) throw apiError(400, 'VALIDATION_ERROR', '请填写 1-120 字的回退原因');
+  const targetVersion = Number(path.split('/')[6]);
+  const target = character.persona_history?.find(entry => entry.version === targetVersion);
+  if (!target) throw apiError(404, 'RESOURCE_NOT_FOUND', '历史人格版本不存在');
+  if (target.state !== 'RETIRED') throw apiError(409, 'PERSONA_RESTORE_NOT_ALLOWED', '只能恢复曾生效的历史版本，不能直接启用草稿或当前版本');
+  const result = createPersonaDraft(store, account, `/api/v1/characters/${character.character_id}/persona-versions`, {
+    expected_version: character.version, persona: target.persona, note: `回退至 v${targetVersion}：${reason}`
+  });
+  const restored = character.persona_history.at(-1);
+  restored.restored_from_version = targetVersion;
+  result.body.persona_version = publicPersonaVersion(restored);
+  result.body.character = publicCharacter(character, { includeHistory: true });
+  return result;
+}
+
+function createPersonaDraft(store, account, path, body) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  if (body?.expected_version !== character.version) throw apiError(409, 'VERSION_CONFLICT', '角色版本冲突');
+  const persona = sanitizePersona(body?.persona);
+  const changedFields = personaChangedFields(character.persona, persona);
+  if (changedFields.length === 0) throw apiError(400, 'VALIDATION_ERROR', '人格档案必须包含至少一处变更');
+  const nextVersion = Math.max(...(character.persona_history ?? []).map((entry) => entry.version), character.version) + 1;
+  const draft = personaRelease.createDraft({ version: nextVersion, persona, changedFields, note: requiredNote(body?.note), parentVersion: character.active_persona_version ?? character.version });
+  if (body?.release_mode === 'draft') {
+    // 运营管道形态：保留 DRAFT，由审核员走评测/影子/灰度/双人审批发布。
+    character.persona_history.push(draft);
+    return created({ persona_version: publicPersonaVersion(draft), character: publicCharacter(character) });
+  }
+  // 封测口径（2026-09-12 产品决定）：本人改自己角色的人格 → 保存即生效，
+  // 改完立刻能按新人格对话与合成语音。运营侧管道与版本历史/回滚不受影响
+  // （见 persona-release-service 头注）。
+  const released = personaRelease.promoteSelfEditStable(draft, { accountId: account.account_id });
+  character.persona_history.push(released);
+  const priorStable = (character.persona_history ?? []).find((item) => item.state === 'STABLE' && item.version !== released.version);
+  if (priorStable) replacePersonaVersion(character, personaRelease.retireStable(priorStable));
+  character.persona = released.persona;
+  // Optimistic character revision and persona sequence are different counters:
+  // unreleased drafts may leave gaps in the persona sequence.
+  character.version += 1;
+  character.active_persona_version = released.version;
+  return created({ persona_version: publicPersonaVersion(released), character: publicCharacter(character) });
+}
+
+// PRD 3.2.1 用户可见可改的人格档案字段；系统安全边界由服务端持有，不在此列。
+const PERSONA_TEXT_FIELDS = ['worldview', 'age_setting', 'relationship_to_user', 'personality', 'expression_style'];
+const PERSONA_LIST_FIELDS = ['hard_boundaries', 'example_behaviors'];
+// 角色性别：驱动语音合成选择男声/女声，也进入人格提示词；未设定用默认音色。
+const PERSONA_GENDERS = new Set(['male', 'female', 'unspecified']);
+const PERSONA_TEXT_MAX = 500;
+const PERSONA_LIST_ITEM_MAX = 200;
+
+function sanitizePersona(input) {
+  if (input === undefined || input === null) return emptyPersona();
+  if (typeof input !== 'object' || Array.isArray(input)) throw apiError(400, 'VALIDATION_ERROR', 'persona 必须是对象');
+  const persona = emptyPersona();
+  persona.gender = normalizePersonaGender(input.gender, true);
+  for (const field of PERSONA_TEXT_FIELDS) {
+    const value = input[field];
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string') throw apiError(400, 'VALIDATION_ERROR', `persona.${field} 必须是字符串`);
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > PERSONA_TEXT_MAX) throw apiError(400, 'VALIDATION_ERROR', `persona.${field} 超过 ${PERSONA_TEXT_MAX} 字`);
+    persona[field] = trimmed;
+  }
+  for (const field of PERSONA_LIST_FIELDS) {
+    const value = input[field];
+    if (value === undefined || value === null) continue;
+    if (!Array.isArray(value)) throw apiError(400, 'VALIDATION_ERROR', `persona.${field} 必须是字符串数组`);
+    const items = [];
+    for (const item of value) {
+      if (typeof item !== 'string') throw apiError(400, 'VALIDATION_ERROR', `persona.${field} 必须是字符串数组`);
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (trimmed.length > PERSONA_LIST_ITEM_MAX) throw apiError(400, 'VALIDATION_ERROR', `persona.${field} 单项超过 ${PERSONA_LIST_ITEM_MAX} 字`);
+      items.push(trimmed);
+    }
+    if (items.length > 10) throw apiError(400, 'VALIDATION_ERROR', `persona.${field} 最多 10 项`);
+    persona[field] = items;
+  }
+  const unknown = Object.keys(input).filter((key) => !PERSONA_TEXT_FIELDS.includes(key) && !PERSONA_LIST_FIELDS.includes(key) && key !== 'gender');
+  if (unknown.length > 0) throw apiError(400, 'VALIDATION_ERROR', `persona 不支持字段：${unknown.join(', ')}`);
+  return persona;
+}
+
+function emptyPersona() {
+  return { gender: 'unspecified', worldview: '', age_setting: '', relationship_to_user: '', personality: '', expression_style: '', hard_boundaries: [], example_behaviors: [] };
+}
+
+// 存量角色的 persona 没有 gender（JSONB 原样保存），读取侧统一经此归一。
+// strict 模式用于用户输入校验：非枚举值直接 400，不静默吞掉拼写错误。
+function normalizePersonaGender(value, strict = false) {
+  if (value === undefined || value === null || value === '') return 'unspecified';
+  if (PERSONA_GENDERS.has(value)) return value;
+  if (strict) throw apiError(400, 'VALIDATION_ERROR', 'persona.gender 只能是 male、female 或 unspecified');
+  return 'unspecified';
+}
+
+// 世界状态是短期、可理解的情境数据；人格、安全结论和确认关系事实均不能写入这里。
+const WORLD_MOOD_CODES = new Set(['CALM', 'HAPPY', 'TIRED', 'CONCERNED', 'NEUTRAL']);
+const WORLD_LOCATION_CODES = new Set(['UNSPECIFIED', 'HOME', 'CAFE', 'PARK', 'STUDIO', 'LIBRARY', 'WORKPLACE']);
+const WORLD_STATE_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getWorldState(store, account, path) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  return ok({ world_state: publicWorldState(currentWorldState(store, account, character)) });
+}
+
+function updateWorldState(store, account, path, body) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  const state = currentWorldState(store, account, character);
+  if (!Number.isInteger(body?.expected_version) || body.expected_version !== state.state_version) throw apiError(409, 'VERSION_CONFLICT', '世界状态版本冲突');
+  const patch = validatedWorldStatePatch(store, account, character, body);
+  if (Object.keys(patch).length === 0) throw apiError(400, 'VALIDATION_ERROR', '至少修改一个世界状态字段');
+  return ok({ world_state: publicWorldState(transitionWorldState(store, state, patch, 'USER_PATCH')) });
+}
+
+function resetWorldState(store, account, path) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  const state = currentWorldState(store, account, character);
+  const defaults = defaultWorldStateValues();
+  return ok({ world_state: publicWorldState(transitionWorldState(store, state, defaults, 'USER_RESET')), reset: true });
+}
+
+function currentWorldState(store, account, character) {
+  const state = initializeWorldState(store, account.account_id, character.character_id);
+  if (state.expires_at && new Date(state.expires_at).getTime() <= Date.now()) return transitionWorldState(store, state, defaultWorldStateValues(), 'SYSTEM_EXPIRED');
+  return state;
+}
+
+function initializeWorldState(store, accountId, characterId) {
+  const existing = store.worldStates.get(characterId);
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  const state = { world_state_id: store.next('wst'), account_id: accountId, character_id: characterId, ...defaultWorldStateValues(), source: 'TEMPLATE_DEFAULT', state_version: 1, reset_at: now, updated_at: now };
+  store.worldStates.set(characterId, state);
+  recordWorldStateEvent(store, state, defaultWorldStateValues(), 'TEMPLATE_DEFAULT', 0, 1, now);
+  return state;
+}
+
+function defaultWorldStateValues() {
+  return { mood_code: 'NEUTRAL', location_code: 'UNSPECIFIED', wardrobe_asset_id: null, active_event_refs: [], expires_at: null };
+}
+
+function validatedWorldStatePatch(store, account, character, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw apiError(400, 'VALIDATION_ERROR', '世界状态必须是对象');
+  const allowed = new Set(['expected_version', 'mood_code', 'location_code', 'wardrobe_asset_id', 'active_event_refs', 'expires_at']);
+  const unknown = Object.keys(body).filter((key) => !allowed.has(key));
+  if (unknown.length) throw apiError(400, 'VALIDATION_ERROR', `世界状态不支持字段：${unknown.join(', ')}`);
+  const patch = {};
+  if (body.mood_code !== undefined) {
+    if (!WORLD_MOOD_CODES.has(body.mood_code)) throw apiError(400, 'VALIDATION_ERROR', 'mood_code 不在批准枚举中');
+    patch.mood_code = body.mood_code;
+  }
+  if (body.location_code !== undefined) {
+    if (!WORLD_LOCATION_CODES.has(body.location_code)) throw apiError(400, 'VALIDATION_ERROR', 'location_code 不在批准枚举中');
+    patch.location_code = body.location_code;
+  }
+  if (body.wardrobe_asset_id !== undefined) {
+    if (body.wardrobe_asset_id !== null) throw apiError(409, 'WORLD_STATE_WARDROBE_UNAVAILABLE', '当前开发切片尚未接入已审核服装资产，不能绑定 wardrobe_asset_id');
+    patch.wardrobe_asset_id = null;
+  }
+  if (body.active_event_refs !== undefined) {
+    if (!Array.isArray(body.active_event_refs) || body.active_event_refs.length > 5 || body.active_event_refs.some((id) => typeof id !== 'string' || !id)) throw apiError(400, 'VALIDATION_ERROR', 'active_event_refs 必须是最多5项的资产 ID 数组');
+    const uniqueRefs = [...new Set(body.active_event_refs)];
+    for (const assetId of uniqueRefs) {
+      const asset = ownAsset(store, account.account_id, assetId);
+      if (asset.character_id !== character.character_id || asset.state !== 'ACTIVE') throw apiError(400, 'WORLD_STATE_EVENT_REF_INVALID', '世界状态事件只能引用当前角色的已确认有效资产');
+    }
+    patch.active_event_refs = uniqueRefs;
+  }
+  if (body.expires_at !== undefined) {
+    if (body.expires_at === null) patch.expires_at = null;
+    else {
+      const expires = new Date(body.expires_at);
+      if (typeof body.expires_at !== 'string' || Number.isNaN(expires.getTime()) || expires.getTime() <= Date.now() || expires.getTime() - Date.now() > WORLD_STATE_MAX_TTL_MS) throw apiError(400, 'VALIDATION_ERROR', 'expires_at 必须是未来7天内的 ISO 时间');
+      patch.expires_at = expires.toISOString();
+    }
+  }
+  return patch;
+}
+
+function transitionWorldState(store, state, patch, source) {
+  const previousVersion = state.state_version;
+  const now = new Date().toISOString();
+  Object.assign(state, patch, { source, state_version: previousVersion + 1, updated_at: now });
+  if (source === 'USER_RESET') state.reset_at = now;
+  recordWorldStateEvent(store, state, patch, source, previousVersion, state.state_version, now);
+  return state;
+}
+
+function recordWorldStateEvent(store, state, patch, source, previousVersion, newVersion, occurredAt) {
+  const event = { event_id: store.next('wse'), world_state_id: state.world_state_id, account_id: state.account_id, character_id: state.character_id, patch, source_type: source, previous_version: previousVersion, new_version: newVersion, occurred_at: occurredAt };
+  store.worldStateEvents.set(event.event_id, event);
+}
+
+function publicWorldState(state) {
+  return { world_state_id: state.world_state_id, state_version: state.state_version, mood_code: state.mood_code, location_code: state.location_code, wardrobe_asset_id: state.wardrobe_asset_id, active_event_refs: state.active_event_refs, expires_at: state.expires_at, reset_at: state.reset_at, updated_at: state.updated_at };
+}
+
+function worldStateSnapshot(store, worldStateId, version) {
+  if (!worldStateId || !Number.isInteger(version) || version < 1) return null;
+  const events = [...store.worldStateEvents.values()]
+    .filter((item) => item.world_state_id === worldStateId && item.new_version <= version)
+    .sort((left, right) => left.new_version - right.new_version);
+  if (!events.length || events[0].previous_version !== 0 || events.at(-1).new_version !== version) return null;
+  const state = { world_state_id: worldStateId, account_id: events[0].account_id, character_id: events[0].character_id, ...defaultWorldStateValues(), state_version: 0, reset_at: null, updated_at: null };
+  for (const event of events) {
+    if (event.previous_version !== state.state_version || event.character_id !== state.character_id) return null;
+    Object.assign(state, event.patch, { state_version: event.new_version, updated_at: event.occurred_at });
+    if (event.source_type === 'TEMPLATE_DEFAULT' || event.source_type === 'USER_RESET') state.reset_at = event.occurred_at;
+  }
+  return state;
+}
+
+function personaChangedFields(previous, next) {
+  return [...Object.keys(emptyPersona())].filter((field) => JSON.stringify(previous?.[field] ?? null) !== JSON.stringify(next[field] ?? null));
+}
+
+function requiredNote(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw apiError(400, 'VALIDATION_ERROR', 'note 必须是字符串');
+  const trimmed = value.trim();
+  if (trimmed.length > 200) throw apiError(400, 'VALIDATION_ERROR', 'note 超过 200 字');
+  return trimmed;
+}
+
+function createConversation(store, account, body) {
+  authorize(account, 'CREATE_CONVERSATION', store);
+  const character = ownCharacter(store, account.account_id, body.character_id);
+  const conversation = { conversation_id: store.next('cnv'), account_id: account.account_id, character_id: character.character_id, status: 'OPEN', created_at: new Date().toISOString(), retention_expires_at: plusDays(account.raw_interaction_retention_days || 90) };
+  store.conversations.set(conversation.conversation_id, conversation);
+  return created({ conversation });
+}
+
+function pauseConversation(store, account, path) {
+  // Pause is an exit/control action, so it remains available during safety or
+  // account-review states. It never sends content or changes safety status.
+  authorize(account, 'DATA_RIGHTS', store);
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  if (conversation.status === 'USER_PAUSED') return ok({ conversation, paused: true });
+  if (conversation.status !== 'OPEN') throw apiError(409, 'STATE_TRANSITION_INVALID', '当前会话不能暂停');
+  conversation.status = 'USER_PAUSED';
+  conversation.paused_at = new Date().toISOString();
+  return ok({ conversation, paused: true });
+}
+
+function resumeConversation(store, account, path) {
+  // 用户显式请求恢复即解除退出意图设置的账户级暂停；年龄、安全模式、
+  // 必要告知与服务状态仍必须重新通过（authorize 在下方统一重检）。
+  if (account.user_pause_state === 'PAUSED') account.user_pause_state = 'ACTIVE';
+  authorize(account, 'SEND_MESSAGE', store);
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  if (conversation.status === 'OPEN') return ok({ conversation, resumed: true });
+  if (conversation.status !== 'USER_PAUSED') throw apiError(409, 'STATE_TRANSITION_INVALID', '当前会话不能恢复');
+  conversation.status = 'OPEN';
+  conversation.resumed_at = new Date().toISOString();
+  return ok({ conversation, resumed: true });
+}
+
+function deleteConversation(store, account, path) {
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  const messageIds = new Set([...store.messages.values()].filter((item) => item.conversation_id === conversation.conversation_id).map((item) => item.message_id));
+  const candidateIds = new Set([...store.candidates.values()].filter((item) => item.account_id === account.account_id && messageIds.has(item.source_message_id)).map((item) => item.candidate_id));
+  const deletedAt = new Date().toISOString();
+  for (const summary of invalidateSummaries([...store.conversationSummaries.values()], [...store.messages.values()], conversation.conversation_id, [...messageIds], deletedAt)) store.conversationSummaries.set(summary.summary_id, summary);
+  cancelConversationSummaryJobs(store, conversation.conversation_id, deletedAt);
+  // A1 联动：该会话消息的引用快照删除、事件 source 置空、未跑提取任务取消
+  //（事件本体是账户级确认事实，不随会话删除）。
+  clearExpiredMessageMemoryLinks({ store, expiredMessageIds: messageIds, now: new Date() });
+  for (const messageId of messageIds) store.messages.delete(messageId);
+  for (const [feedbackId, feedback] of store.messageFeedback) if (messageIds.has(feedback.message_id)) store.messageFeedback.delete(feedbackId);
+  for (const candidate of store.candidates.values()) if (candidateIds.has(candidate.candidate_id)) { candidate.state = 'DELETED'; candidate.deleted_at = deletedAt; }
+  for (const asset of store.assets.values()) if ((candidateIds.has(asset.source_candidate_id) || messageIds.has(asset.automatic_source_message_id)) && asset.state !== 'DELETED') { asset.state = 'DELETED'; asset.deleted_at = deletedAt; invalidateAssetEmbedding(store, asset.asset_id, 'conversation deleted'); }
+  conversation.status = 'DELETED'; conversation.deleted_at = deletedAt;
+  account.revocation_epoch += 1;
+  const deletionJob = { deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: null, scope: 'CONVERSATION', state: 'COMPLETED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'ROWS_CLEANED_INLINE', created_at: deletedAt, note: '会话消息、候选与派生关系资产已在本请求内清理；向量随资产下线（PG 模式转交 Embedding Worker）。媒体对象不隶属会话删除范围。' };
+  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
+  registerConversationDeletionTargets(store, account, deletionJob, conversation.conversation_id, deletedAt);
+  return ok({ conversation: { conversation_id: conversation.conversation_id, status: conversation.status, deleted_at: deletedAt }, deletion_job: deletionJob, deletion_receipt: deletionReceipt(store, deletionJob) });
+}
+
+async function sendMessage(store, account, path, body, replyGenerator, summaryGenerator, textModerator, streamingReplyGenerator = null, embeddingProvider = null, imageStore = null, devFlags = null) {
+  const lifeEventExtractionEnabled = Boolean(devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id));
+  const memoryRefsEnabled = memoryReferencesEnabled(store, account.account_id, devFlags);
+  const conversationId = path.split('/')[4];
+  const attachmentIds = requestedContextImageIds(body?.attachments);
+  const suppliedText = typeof body?.content?.text === 'string' ? body.content.text.trim() : '';
+  if (!suppliedText && attachmentIds.length === 0) throw apiError(400, 'VALIDATION_ERROR', 'content.text 或图片附件至少提供一项');
+  const text = suppliedText || '请看看我分享的这张图片。';
+  // 注销/封禁是硬阻断，优先于资源解析与固定安全响应（与 access-policy 的 ACCOUNT_NOT_OPEN 同源）。
+  if (account.account_status !== 'OPEN') throw apiError(403, 'ACCOUNT_NOT_OPEN', '账户当前不可进行伴侣互动');
+  const conversation = ownConversation(store, account.account_id, conversationId);
+  requireOpenConversation(conversation);
+  const activeSafety = responseForExistingSafetyMode(account.safety_mode);
+  if (activeSafety) return createSafetyResponse(store, account, conversation, text, activeSafety);
+  const safety = assessSafety(text);
+  if (safety) return createSafetyResponse(store, account, conversation, text, safety);
+  // A conversation can outlive a change to age, notice, service, or user-pause
+  // state.  Fixed crisis responses above remain available without involving a
+  // model; every ordinary interaction must re-check admission before content
+  // moderation, quota reservation, or provider invocation.
+  authorize(account, 'SEND_MESSAGE', store);
+  if (typeof textModerator === 'function') {
+    const moderation = await moderateTextWithMetric(store, account, textModerator, { text, conversationId: conversation.conversation_id, direction: 'INPUT' });
+    if (!moderation || !['PASS', 'REVIEW', 'BLOCK'].includes(moderation.decision)) throw apiError(502, 'TEXT_MODERATION_RESPONSE_INVALID', '内容审核未返回有效决策');
+    // 封测口径（2026-09-12 事故复盘）：仅 Block 直接拦截；Review 是灰区信号，
+    // 放行给模型并保留审核留痕，运营侧事后复核。此前 Review 也一刀切兜底，
+    // 叠加供应商误判（普通问句被认成 Ad Review）会让用户完全无法对话。
+    if (moderation.decision === 'BLOCK') return createModerationResponse(store, account, conversation, text, moderation);
+  }
+  const contextImages = await resolveContextImages(store, account, conversation, attachmentIds, imageStore);
+  // 技术设计 8.4/7.5：请求 stream:true 且配置了流式生成器时走 202 ACCEPTED——
+  // 模型调用、额度预留与终稿持久化全部发生在一次性 SSE 令牌的消费请求中，
+  // 未消费的令牌不产生任何模型调用或额度副作用。
+  if (attachmentIds.length === 0 && body?.stream === true && streamingReplyGenerator && typeof streamingReplyGenerator.generateStream === 'function') {
+    return acceptStreamingMessage(store, account, conversation, text, lifeEventExtractionEnabled, memoryRefsEnabled);
+  }
+  let reservation;
+  const modelStartedAt = Date.now();
+  try {
+    reservation = reserveDailyChatUsage(store, { accountId: account.account_id, estimatedInputTokens: estimateInputTokens(text) });
+  } catch (error) {
+    throw dailyUsageApiError(error);
+  }
+  try {
+    const contextPack = await buildContextPack(store, account, conversation, text, embeddingProvider, devFlags);
+    contextPack.context_images = contextImages;
+    let modelReply = normalizeUnpromptedCharacterSelfIntroduction(
+      await replyGenerator(text, contextPack),
+      text,
+      contextPack.character?.name
+    );
+    modelReply = await guardPersonaReply(modelReply, {
+      text, contextPack, replyGenerator,
+      normalize: (reply) => normalizeUnpromptedCharacterSelfIntroduction(reply, text, contextPack.character?.name)
+    });
+    recordOperationMetric(store, { accountId: account.account_id, provider: modelReply.provider, modelVersion: modelReply.model_version, inputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens), outputTokens: Number(modelReply.usage?.output_tokens ?? modelReply.usage?.completion_tokens ?? 0), latencyMs: Date.now() - modelStartedAt, outcome: modelReply.ai_generated === false ? 'FALLBACK' : 'COMPLETED' });
+    const authorityClaim = assessModelOutputAuthority(modelReply.reply_text);
+    if (authorityClaim) {
+      releaseDailyChatUsage(store, reservation);
+      reservation = null;
+      // A1 三通道一致性（A4 奇偶性测试抓到的缺口）：输出侧守卫拦截的是模型
+      // 回复，用户消息本身已通过安全与输入审核并落库——SSE 通道在受理时即
+      // 入队提取，非流式在此也必须入队，否则同一条消息两通道提取行为分叉。
+      const guardResponse = createModelAuthorityGuardResponse(store, account, conversation, text, authorityClaim);
+      if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: guardResponse.body.user_message });
+      return guardResponse;
+    }
+    if (typeof textModerator === 'function') {
+      const moderation = await moderateTextWithMetric(store, account, textModerator, { text: modelReply.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+      if (!moderation || !['PASS', 'REVIEW', 'BLOCK'].includes(moderation.decision)) throw apiError(502, 'TEXT_MODERATION_RESPONSE_INVALID', '内容审核未返回有效决策');
+      // 与 INPUT 同口径（2026-09-12 事故复盘）：仅 Block 是终局拦截——原始回复
+      // 既不持久化也不展示、不扣额度；Review 属灰区，放行展示并由运营事后复核。
+      if (moderation.decision === 'BLOCK') {
+        // The provider response is deliberately neither persisted nor exposed.
+        // This is a final output gate, so the user is not charged for a reply
+        // that the system replaces with a deterministic safety message.
+        releaseDailyChatUsage(store, reservation);
+        reservation = null;
+        // 同上：输出审核拦截的是回复不是用户消息，提取照常入队（与 SSE 一致）。
+        const guardResponse = createOutputModerationResponse(store, account, conversation, text, moderation);
+        if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: guardResponse.body.user_message });
+        return guardResponse;
+      }
+    }
+    const createdAt = new Date().toISOString();
+    const retentionExpiresAt = plusDays(account.raw_interaction_retention_days || 90);
+    const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text: suppliedText, attachments: attachmentIds.map((asset_id) => ({ asset_id, purpose: 'CONTEXT_IMAGE' })), provider: null, ai_generated: false, created_at: createdAt, retention_expires_at: retentionExpiresAt };
+    // The state used to generate this response belongs to the response itself,
+    // not to whatever state the character may have when TTS is requested later.
+    const assistantMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT', text: modelReply.reply_text, provider: modelReply.provider, model_version: modelReply.model_version, ai_generated: modelReply.ai_generated !== false, world_state_id: contextPack.world_state.world_state_id, world_state_version: contextPack.world_state.state_version, created_at: createdAt, retention_expires_at: retentionExpiresAt };
+    const automatic = attachmentIds.length === 0 ? recordAutomaticMemory(store, account, conversation, userMessage) : null;
+    const episodeCandidate = !modelReply.memory_candidate ? deriveEpisodeCandidate({ text, characterId: conversation.character_id, worldState: contextPack.world_state }) : null;
+    const candidateSource = ['AUTOMATIC', 'EXISTING', 'REJECTED', 'QUEUED'].includes(automatic?.action) ? null : automatic?.candidate || modelReply.memory_candidate || episodeCandidate;
+    const candidate = candidateSource && isNewMemoryCandidate(store, account.account_id, conversation.character_id, candidateSource) ? {
+      candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
+      state: 'CANDIDATE', version: 1, type: candidateSource.type,
+      normalized_value: candidateSource.normalized_value, display_text: candidateSource.display_text,
+      provider: modelReply.provider, expires_at: plusDays(30), source_message_id: userMessage.message_id,
+      conflicts_with: detectAssetConflicts(store, account.account_id, conversation.character_id, candidateSource.display_text)
+    } : null;
+    store.messages.set(userMessage.message_id, userMessage);
+    for (const assetId of attachmentIds) store.mediaAssets.get(assetId).message_id = userMessage.message_id;
+    markEffectiveChatTurn(userMessage, assistantMessage);
+    store.messages.set(assistantMessage.message_id, assistantMessage);
+    if (candidate) store.candidates.set(candidate.candidate_id, candidate);
+    // The user-facing transaction only records a deterministic task. The
+    // separate worker owns the second model call, retries and derived write.
+    if (summaryGenerator) enqueueConversationSummary({ store, account, conversation });
+    // 生活事件提取（六项能力 A1，三通道之一：文字非流式）——同样只入队，
+    // 不阻塞聊天主链路；开关关闭时不产生任何任务行。
+    if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: userMessage });
+    // 来源落库（通道一）：本轮实际注入项随助手消息固化为引用快照。
+    if (memoryRefsEnabled && Array.isArray(contextPack.memory_refs) && contextPack.memory_refs.length > 0) {
+      recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs: contextPack.memory_refs });
+    }
+    const usage = commitDailyChatUsage(store, reservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens) });
+    const stream = mintStreamToken(store, account, conversation, assistantMessage);
+    return created({ user_message: userMessage, assistant_message: assistantMessage, memory_candidate: candidate, provider: modelReply.provider, disclaimer: modelReply.disclaimer, usage, stream });
+  } catch (error) {
+    try { releaseDailyChatUsage(store, reservation); } catch { /* The original failure remains primary. */ }
+    throw dailyUsageApiError(error);
+  }
+}
+
+// 上下文包按技术设计 7.2/7.3 的开发子集构建：安全指令由 Adapter 负责，
+// 这里提供有限最近对话、当前角色、Top-K 已确认关系资产与短期世界状态。
+const RECENT_CONTEXT_LIMIT = 20;
+const CONFIRMED_ASSET_TOP_K = 20;
+
+function memoryV3RecallEnabled(store, accountId) {
+  return typeof store.loadMemoryV3Recall === 'function' && memoryV3ReadEnabled(accountId);
+}
+
+function memoryReferencesEnabled(store, accountId, devFlags) {
+  return memoryV3RecallEnabled(store, accountId) || Boolean(devFlags && devFlagEnabled(devFlags, 'MEMORY_REFERENCES', accountId));
+}
+
+const memoryV3Uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function memoryV3Character(store, account, url) {
+  const characterId = url.searchParams.get('character_id');
+  if (!memoryV3Uuid.test(characterId ?? '')) throw apiError(400, 'VALIDATION_ERROR', '角色无效');
+  ownCharacter(store, account.account_id, characterId);
+  return characterId;
+}
+
+async function memoryThreadsRoute(store, account, path, url) {
+  const characterId = memoryV3Character(store, account, url);
+  const cursor = url.searchParams.get('cursor');
+  const limit = Number(url.searchParams.get('limit') ?? 20);
+  if ((cursor !== null && !memoryV3Uuid.test(cursor)) || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+    throw apiError(400, 'VALIDATION_ERROR', '游标或页长无效');
+  }
+  const scope = { accountId: account.account_id, characterId };
+  const threadId = path.split('/')[4];
+  const entry = ({ stage, display_text, asset_id, asset_version, message_id, expressed_at, effective_date }) => ({
+    stage, display_text, asset_id, asset_version: String(asset_version), message_id, expressed_at, effective_date: effective_date ?? null
+  });
+  const thread = (row) => ({ thread_id: row.thread_id, version: String(row.version), current: entry(row) });
+  if (!threadId) {
+    const rows = await store.listMemoryThreads({ ...scope, cursor, limit: limit + 1 });
+    return ok({ threads: rows.slice(0, limit).map(thread), next_cursor: rows.length > limit ? rows[limit - 1].thread_id : null });
+  }
+  const [row] = memoryV3Uuid.test(threadId) ? await store.listMemoryThreads({ ...scope, threadId, limit: 1 }) : [];
+  if (!row) throw apiError(404, 'RESOURCE_NOT_FOUND', '事件线索不存在或已失效');
+  const rows = await store.listMemoryThreadEntries({ ...scope, threadId, cursor, limit: limit + 1 });
+  return ok({
+    thread: thread(row),
+    linked_life_event: row.life_event_id ? { event_id: row.life_event_id, version: row.life_event_version } : null,
+    entries: rows.slice(0, limit).map(entry),
+    next_cursor: rows.length > limit ? rows[limit - 1].asset_id : null
+  });
+}
+
+async function buildContextPack(store, account, conversation, text, embeddingProvider = null, devFlags = null) {
+  const character = store.characters.get(conversation.character_id);
+  const messages = conversationMessages(store, conversation.conversation_id);
+  const summary = validSummary([...store.conversationSummaries.values()], messages, conversation.conversation_id, account.revocation_epoch);
+  const unSummarized = summary ? messages.slice(messages.findIndex((message) => message.message_id === summary.source_to_id) + 1) : messages;
+  const recentContext = unSummarized
+    .slice(-RECENT_CONTEXT_LIMIT)
+    .map(({ actor, text }) => ({ actor, text }));
+  // 六项能力 A1 注入（只做加法）：LIFE_EVENTS/MEMORY_REFERENCES 任一开启（按
+  // 账户白名单）→ confirmed_assets 附 asset_id、新增 active_life_events（≤5 条
+  // 有效事件）与 memory_refs（本轮实际注入项快照）。两开关全关时上下文包
+  // 与既有形状逐字一致（qwen prompt 文本不变，评测基线不受影响）。
+  const lifeEventsOn = devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id);
+  const memoryRefsOn = memoryReferencesEnabled(store, account.account_id, devFlags);
+  const enriched = lifeEventsOn || memoryRefsOn;
+  const recallQuery = text || (memoryV3RecallEnabled(store, account.account_id) ? recentContext.findLast((item) => item.actor === 'USER')?.text : '') || '';
+  const rankedAssets = await rankAssetsForContext(store, account.account_id, conversation.character_id, recallQuery, embeddingProvider);
+  const scopedFacts = activeAssets(store, account.account_id).filter((asset) => asset.character_id === conversation.character_id);
+  const unresolvedKeys = unresolvedFactKeys(scopedFacts);
+  const contextPack = {
+    prompt_bundle_version: 'pb_1.0_dev',
+    character: character ? publicCharacter(character) : null,
+    conversation_id: conversation.conversation_id,
+    user_message: text,
+    recent_context: recentContext,
+    unsummarized_context: contextBridge(unSummarized, RECENT_CONTEXT_LIMIT, text),
+    unresolved_fact_conflicts: scopedFacts.filter((asset) => unresolvedKeys.has(explicitFact(asset.display_text)?.key)).map(({ asset_id, display_text, version }) => ({ asset_id, display_text, version })).slice(0, 10),
+    conversation_summary: summary ? { summary_id: summary.summary_id, source_to_id: summary.source_to_id, version: 1, text: summary.text } : null,
+    confirmed_assets: rankedAssets.filter((asset) => asset.origin !== 'AUTOMATIC')
+      .map(({ asset_id, type, display_text, version }) => (enriched ? { asset_id, type, display_text, version } : { type, display_text, version })),
+    automatic_assets: rankedAssets.filter((asset) => asset.origin === 'AUTOMATIC')
+      .map(({ asset_id, type, display_text, version, valid_until }) => ({ asset_id, type, display_text, version, origin: 'AUTOMATIC', valid_until: valid_until || null })),
+    user_preferences: publicPreferencesOrNull(store.userPreferences?.get(`${account.account_id}:${conversation.character_id}`)),
+    world_state: publicWorldState(currentWorldState(store, account, character))
+  };
+  if (lifeEventsOn) {
+    contextPack.active_life_events = activeLifeEventsForContext(store, account.account_id, conversation.character_id, text);
+  }
+  if (memoryRefsOn) {
+    // 本轮实际注入项快照（资产 + 事件），随助手消息落库供来源面板追溯。
+    contextPack.memory_refs = buildMemoryRefs(contextPack);
+  }
+  return contextPack;
+}
+
+// Confirmed events: rank query-relevant completed experiences too, with at most
+// two recent completed events as a lexical-miss fallback; total remains five.
+const ACTIVE_LIFE_EVENTS_TOP = 5;
+function activeLifeEventsForContext(store, accountId, characterId, query = '') {
+  const completedFallback = new Set([...(store.lifeEvents?.values() ?? [])]
+    .filter((event) => event.account_id === accountId && event.character_id === characterId && !event.deleted_at && event.status === 'COMPLETED')
+    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 2).map((event) => event.event_id));
+  return [...(store.lifeEvents?.values() ?? [])]
+    .filter((event) => event.account_id === accountId && !event.deleted_at && event.character_id === characterId)
+    .filter((event) => ['PLANNED', 'IN_PROGRESS', 'COMPLETED'].includes(event.status))
+    .map((event) => ({ ...event, relevance: bigramJaccard(event.title, query) }))
+    .filter((event) => event.status !== 'COMPLETED' || event.relevance > 0 || completedFallback.has(event.event_id))
+    .sort((left, right) => right.relevance - left.relevance || (left.updated_at === right.updated_at ? String(right.event_id).localeCompare(String(left.event_id)) : left.updated_at < right.updated_at ? 1 : -1))
+    .slice(0, ACTIVE_LIFE_EVENTS_TOP)
+    .map((event) => ({ event_id: event.event_id, version: event.version, domain: event.domain, event_kind: event.event_kind, title: event.title, status: event.status, scheduled_at: event.scheduled_at ?? null, time_precision: event.time_precision }));
+}
+
+// 混合召回（技术设计 7.7）+ 类型保障（沉淀方向三）：boundary/commitment 是
+// 关系硬约束，无论语义相关性高低都必须进入上下文，不与普通记忆竞争召回名额；
+// 其余资产按向量+词法混合排序——index_state=READY 且向量可用（model_version
+// 与查询侧同源）的按余弦相似度，未就绪/缺失/版本不一致的保留词法序，保证
+// 索引未建好/重建期间不丢失召回。分数不可比时按时间新→旧稳定排序。
+function compareNewestFirst(left, right) {
+  const leftAt = Date.parse(left.created_at ?? '') || 0;
+  const rightAt = Date.parse(right.created_at ?? '') || 0;
+  return rightAt - leftAt;
+}
+async function rankAssetsForContext(store, accountId, characterId, query, embeddingProvider = null) {
+  const scopedAssets = activeAssets(store, accountId).filter((asset) => !characterId || asset.character_id === characterId);
+  const conflictingKeys = unresolvedFactKeys(scopedAssets);
+  const allAssets = scopedAssets.filter((asset) => !conflictingKeys.has(explicitFact(asset.display_text)?.key));
+  if (allAssets.length === 0) return [];
+  const guaranteedAssets = allAssets.filter((asset) => ['boundary', 'commitment'].includes(asset.type));
+  const guaranteedIds = new Set(guaranteedAssets.map((asset) => asset.asset_id));
+  const competitiveAssets = allAssets.filter((asset) => !guaranteedIds.has(asset.asset_id));
+  const lexicalAssets = rankRelationshipAssets(competitiveAssets, { accountId, characterId, query, limit: CONFIRMED_ASSET_TOP_K });
+  const queryModelVersion = embeddingProvider?.modelVersion || DEVELOPMENT_EMBEDDING_MODEL_VERSION;
+  let queryVector = null;
+  try {
+    const indexed = competitiveAssets.some((asset) => asset.index_state === 'READY');
+    queryVector = !indexed ? null : embeddingProvider && typeof embeddingProvider.embed === 'function' ? await boundedRecall(() => embeddingProvider.embed(query)) : deterministicEmbedding(query);
+  } catch {
+    queryVector = null; // 供应商查询向量失败：本轮回退词法，不阻塞对话主链路。
+  }
+  let vectorAssetIds = [];
+  if (queryVector && typeof store.rankActiveAssetsByVector === 'function') {
+    try { vectorAssetIds = await boundedRecall(() => store.rankActiveAssetsByVector({ accountId, characterId, queryVector, embeddingModelVersion: queryModelVersion, limit: CONFIRMED_ASSET_TOP_K })) || []; } catch { vectorAssetIds = []; }
+  }
+  const vectorsById = new Map(vectorAssetIds.map((item) => [item.asset_id, item.score]));
+  const competitiveIds = new Set(competitiveAssets.map((asset) => asset.asset_id));
+  const vectorAssets = vectorAssetIds
+    .map((item) => store.assets.get(item.asset_id))
+    .filter((asset) => asset && competitiveIds.has(asset.asset_id) && asset.index_state === 'READY' && !asset.deleted_at);
+  const remainingLexical = lexicalAssets.filter((asset) => !vectorsById.has(asset.asset_id));
+  const candidates = vectorAssetIds.length > 0 ? [...vectorAssets, ...remainingLexical] : lexicalAssets;
+  const rankedCompetitive = candidates
+    .map((asset) => {
+      const embedding = store.assetEmbeddings.get(asset.asset_id);
+      if (vectorsById.has(asset.asset_id)) return { asset, score: vectorsById.get(asset.asset_id) };
+      if (queryVector && asset.index_state === 'READY' && embedding && embedding.version === asset.version && embedding.embedding_model_version === queryModelVersion) {
+        return { asset, score: cosineSimilarity(embedding.embedding, queryVector) };
+      }
+      return { asset, score: null };
+    })
+    .sort((left, right) => {
+      // 有向量分的在前（按相似度降序），无向量分的保持词法序（sort 稳定性）。
+      if (left.score !== null && right.score !== null && left.score !== right.score) return right.score - left.score;
+      if (left.score !== null && right.score === null) return -1;
+      if (left.score === null && right.score !== null) return 1;
+      return compareNewestFirst(left.asset, right.asset);
+    })
+    .map(({ asset }) => asset)
+    .filter((asset, index, items) => items.findIndex((item) => item.asset_id === asset.asset_id) === index)
+    .slice(0, CONFIRMED_ASSET_TOP_K);
+  if (!memoryV3RecallEnabled(store, accountId)) return [...guaranteedAssets, ...rankedCompetitive];
+
+  // Use topics as an index. Inject individual current assets so existing source
+  // references and provider adapters can track exactly what was included.
+  const relevanceById = new Map();
+  const queryBigrams = textBigrams(query);
+  if (queryBigrams.size) {
+    for (const asset of competitiveAssets) {
+      const relevance = bigramSetJaccard(textBigrams(asset.display_text), queryBigrams);
+      if (relevance > 0) relevanceById.set(asset.asset_id, relevance);
+    }
+  }
+  const { topicAssets, threads: threadRows } = relevanceById.size
+    ? await store.loadMemoryV3Recall({ accountId, characterId }) : { topicAssets: [], threads: [] };
+  const assetById = new Map(competitiveAssets.map((asset) => [asset.asset_id, asset]));
+  const promoted = topicAssets.flatMap(({ asset_id, version }) => {
+    const asset = assetById.get(asset_id);
+    if (!asset || asset.deleted_at || String(asset.version) !== String(version)) return [];
+    const relevance = relevanceById.get(asset_id);
+    return relevance > 0 ? [{ asset, relevance }] : [];
+  }).sort((a, b) => b.relevance - a.relevance).slice(0, 2).map(({ asset }) => asset);
+  const matchedThreads = threadRows.flatMap((thread) => {
+    const asset = assetById.get(thread.asset_id);
+    if (!asset || asset.deleted_at || String(asset.version) !== String(thread.asset_version)) return [];
+    const relevance = relevanceById.get(thread.asset_id);
+    return relevance > 0 ? [{ asset, relevance, prior: thread.prior_asset_ids }] : [];
+  }).sort((a, b) => b.relevance - a.relevance).slice(0, 2);
+  const oldStages = new Set(matchedThreads.flatMap(({ prior }) => prior));
+  const unique = new Map([...matchedThreads.map(({ asset }) => asset), ...promoted, ...rankedCompetitive]
+    .filter((asset) => !oldStages.has(asset.asset_id)).map((asset) => [asset.asset_id, asset]));
+  const bounded = [];
+  let bytes = 0;
+  for (const asset of unique.values()) {
+    const size = Buffer.byteLength(JSON.stringify({ asset_id: asset.asset_id, type: asset.type, display_text: asset.display_text, version: asset.version })) + 12;
+    if (bytes + size > 1200) continue;
+    bytes += size;
+    bounded.push(asset);
+    if (bounded.length === CONFIRMED_ASSET_TOP_K) break;
+  }
+  return [...guaranteedAssets, ...bounded];
+}
+
+async function boundedRecall(operation) {
+  let timer;
+  try { return await Promise.race([Promise.resolve().then(operation), new Promise((resolve) => { timer = setTimeout(() => resolve(null), 250); })]); }
+  finally { clearTimeout(timer); }
+}
+
+// 角色名只在用户明确询问身份时才需要出现。该门禁补充提示词约束：
+// 它只移除回复开头的机械自报姓名，不改写正文、不创造新的角色内容。
+function normalizeUnpromptedCharacterSelfIntroduction(modelReply, userText, characterName, allowEmpty = false) {
+  if (!modelReply || typeof modelReply.reply_text !== 'string' || typeof characterName !== 'string' || !characterName.trim() || asksCharacterIdentity(userText)) return modelReply;
+  const replyText = modelReply.reply_text.trimStart();
+  const prefixes = [`我是${characterName.trim()}`, `我叫${characterName.trim()}`];
+  const prefix = prefixes.find((item) => replyText.startsWith(item));
+  if (!prefix) return modelReply;
+  const stripped = replyText.slice(prefix.length).replace(/^[\s，,。！!：:、-]+/, '');
+  return stripped || allowEmpty ? { ...modelReply, reply_text: stripped } : modelReply;
+}
+
+function asksCharacterIdentity(value) {
+  if (typeof value !== 'string') return false;
+  const text = value.replace(/\s+/g, '');
+  return /(?:你|您)(?:是谁|叫什么(?:名字)?|叫啥|的?名字(?:是什么|是啥)|怎么称呼|是什么身份)|(?:介绍一下你自己|自我介绍|你的身份)/.test(text);
+}
+
+function conversationMessages(store, conversationId) {
+  return [...store.messages.values()]
+    .filter((item) => item.conversation_id === conversationId && !item.deleted_at)
+    .sort(chronological);
+}
+
+function chronological(a, b) {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.message_id < b.message_id ? -1 : 1;
+}
+
+function ownCharacters(store, accountId) {
+  return [...store.characters.values()].filter((item) => item.account_id === accountId)
+    .sort(chronological)
+    .map(publicCharacter);
+}
+
+function ownConversations(store, accountId) {
+  return [...store.conversations.values()].filter((item) => item.account_id === accountId && item.status !== 'DELETED')
+    .sort(chronological)
+    .map(({ conversation_id, character_id, status, created_at, retention_expires_at }) => ({ conversation_id, character_id, status, created_at, ...(retention_expires_at ? { retention_expires_at } : {}) }));
+}
+
+function listMessages(store, account, path, url) {
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  const limit = messagePageLimit(url.searchParams.get('limit'));
+  const cursor = url.searchParams.get('cursor');
+  const all = conversationMessages(store, conversation.conversation_id);
+  let page;
+  let nextCursor = null;
+  if (cursor) {
+    const cursorIndex = all.findIndex((item) => item.message_id === cursor);
+    if (cursorIndex === -1) throw apiError(404, 'RESOURCE_NOT_FOUND', '分页游标不存在');
+    const start = Math.max(0, cursorIndex - limit);
+    page = all.slice(start, cursorIndex);
+    nextCursor = start > 0 ? all[start].message_id : null;
+  } else {
+    page = all.slice(-limit);
+    nextCursor = all.length > page.length ? page[0].message_id : null;
+  }
+  return ok({ messages: page.map(publicMessage), next_cursor: nextCursor });
+}
+
+function getMessage(store, account, path) {
+  const item = store.messages.get(path.split('/')[4]);
+  const conversation = item && store.conversations.get(item.conversation_id);
+  if (!item || !conversation || conversation.account_id !== account.account_id || conversation.status === 'DELETED') {
+    throw apiError(404, 'RESOURCE_NOT_FOUND', '消息不存在');
+  }
+  return ok({ message: publicMessage(item) });
+}
+
+// SSE 回放（技术设计 8.4/7.5 的开发子集）：POST 已持久化完整回复，本端点把终稿按句
+// 切分为 chunk 事件一次性回放。它不是供应商 token 级实时流，也不含逐段输出审核；
+// 那些属于生产化流式安全范围。
+function mintStreamToken(store, account, conversation, assistantMessage) {
+  const token = `st_${randomUUID()}`;
+  const now = Date.now();
+  for (const [key, value] of streamTokens) if (value.expiresAt < now) streamTokens.delete(key);
+  streamTokens.set(token, { accountId: account.account_id, conversationId: conversation.conversation_id, assistantMessageId: assistantMessage.message_id, text: assistantMessage.text, expiresAt: now + STREAM_TOKEN_TTL_MS, used: false });
+  return { stream_url: `/api/v1/conversation-streams/${token}`, stream_token: token, stream_expires_at: new Date(now + STREAM_TOKEN_TTL_MS).toISOString(), replay: true };
+}
+
+// ---- 真流式（技术设计 8.4 ACCEPTED 合同 + 7.5 逐段输出门禁）----
+// POST stream:true 只受理与签发一次性令牌；模型调用、额度预留、逐段审核、
+// 终稿持久化都在 SSE 消费请求内完成。令牌未消费则无任何副作用。
+function acceptStreamingMessage(store, account, conversation, text, lifeEventExtractionEnabled = false, memoryRefsEnabled = false) {
+  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: new Date().toISOString(), retention_expires_at: plusDays(account.raw_interaction_retention_days || 90) };
+  store.messages.set(userMessage.message_id, userMessage);
+  // 生活事件提取（三通道之二：SSE 流式）。用户消息在受理时落库，提取任务同
+  // 事务入队；此前该路径漏设 retention_expires_at，一并补齐（与 sendMessage
+  // 同口径，保留期清扫由此才能覆盖流式消息）。
+  if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: userMessage });
+  const token = `st_${randomUUID()}`;
+  const now = Date.now();
+  streamTokens.set(token, { providerGrant: chatGrant.context.getStore(), mode: 'live', accountId: account.account_id, conversationId: conversation.conversation_id, userMessageId: userMessage.message_id, text, expiresAt: now + STREAM_TOKEN_TTL_MS, used: false });
+  return accepted({
+    status: 'ACCEPTED', user_message: userMessage, assistant_message: null, memory_candidate: null,
+    stream: { stream_url: `/api/v1/conversation-streams/${token}`, stream_token: token, stream_expires_at: new Date(now + STREAM_TOKEN_TTL_MS).toISOString(), mode: 'live' },
+    note: '已受理。在 30 秒内以 GET 消费 stream_url 建立流式连接；令牌一次性，未消费不产生模型调用或额度扣减。'
+  });
+}
+
+function getConversationStream(store, account, path, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider = null, devFlags = null) {
+  const token = path.split('/')[4];
+  const entry = streamTokens.get(token);
+  if (!entry || entry.accountId !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '流式回放不存在');
+  if (entry.used) throw apiError(409, 'STATE_TRANSITION_INVALID', '流式令牌已使用，请用消息接口读取终态');
+  if (entry.expiresAt < Date.now()) { streamTokens.delete(token); throw apiError(410, 'CONTENT_REVOKED', '流式令牌已过期'); }
+  entry.used = true;
+  if (entry.mode === 'live') return liveConversationStream(store, account, entry, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, devFlags);
+  const assistantMessage = store.messages.get(entry.assistantMessageId);
+  const finalText = assistantMessage ? assistantMessage.text : entry.text;
+  return {
+    status: 200,
+    sse: {
+      requestId,
+      events: [
+        { event: 'message.accepted', data: { request_id: requestId, assistant_message_id: entry.assistantMessageId } },
+        ...streamChunks(finalText).map((chunk, index) => ({ event: 'message.chunk', data: { sequence: index + 1, text: chunk } })),
+        { event: 'message.completed', data: { message_id: entry.assistantMessageId, version: assistantMessage?.version ?? 1, media_eligible: { tts: true, image: false } } }
+      ]
+    }
+  };
+}
+
+// 真流式执行体（技术设计 7.5）：额度预留→Qwen 流式→按句片段过本地权限门禁
+// 与 OUTPUT 审核→通过才下发 chunk；拦截/失败走 replaced/failed 终态并释放额度。
+// SSE 请求与 POST 同处账户事务模型：流式期间同账户其他请求按公平使用语义排队。
+function liveConversationStream(requestStore, account, entry, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider = null, devFlags = null) {
+  const produce = (store, emit, signal) => chatGrant.context.run(entry.providerGrant, async () => {
+    const conversation = ownConversation(store, account.account_id, entry.conversationId);
+    requireOpenConversation(conversation);
+    const activeSafety = responseForExistingSafetyMode(account.safety_mode) || assessSafety(entry.text);
+    if (activeSafety) {
+      const assistantMessageId = store.next('msg');
+      emit('safety.response', { request_id: requestId, code: activeSafety.code, assistant_message_id: assistantMessageId });
+      persistStreamingFinal(store, account, conversation, { reply_text: activeSafety.text, provider: 'safety-policy', model_version: 'deterministic-safety-v1', ai_generated: false }, { assistantMessageId, emit, requestId, usage: null, candidate: null });
+      return;
+    }
+    authorize(account, 'SEND_MESSAGE', store);
+    let reservation;
+    try {
+      reservation = reserveDailyChatUsage(store, { accountId: account.account_id, estimatedInputTokens: estimateInputTokens(entry.text) });
+    } catch (error) {
+      emit('message.failed', { request_id: requestId, code: error.code || 'DAILY_CHAT_LIMIT_REACHED', retryable: false });
+      return;
+    }
+    const assistantMessageId = store.next('msg');
+    emit('message.accepted', { request_id: requestId, assistant_message_id: assistantMessageId });
+    let sequence = 0;
+    let settled = false;
+    const release = () => { if (!settled) { settled = true; try { releaseDailyChatUsage(store, reservation); } catch { /* 事务已回滚则忽略 */ } } };
+    const commitUsage = (modelReply) => { if (!settled) { settled = true; return commitDailyChatUsage(store, reservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens) }); } return null; };
+    let contextPack;
+    try {
+      // buildContextPack 包含异步的 pgvector 召回。必须先等待完成，
+      // 否则 Qwen 只会收到 Promise，角色姓名、人格与记忆都会丢失。
+      contextPack = await buildContextPack(store, account, conversation, entry.text, embeddingProvider, devFlags);
+      const onFragment = async (fragment) => {
+        const visibleFragment = normalizeUnpromptedCharacterSelfIntroduction(
+          { reply_text: fragment },
+          entry.text,
+          contextPack.character?.name,
+          true
+        ).reply_text;
+        // 模型偶发地把“我是角色名”单独作为首句时，去除后不应产生一个空 SSE 气泡。
+        if (!visibleFragment) return true;
+        // 本地确定性门禁（7.5 本地规则，零成本）先于供应商审核。
+        if (assessModelOutputAuthority(visibleFragment)) return false;
+        if (typeof textModerator === 'function') {
+          const moderation = await textModerator({ text: visibleFragment, accountId: account.account_id, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+          // 与非流式同口径：仅 Block 拦截流式片段；Review 灰区放行（2026-09-12）。
+          if (!moderation || !['PASS', 'REVIEW'].includes(moderation.decision)) return false;
+        }
+        sequence += 1;
+        emit('message.chunk', { sequence, text: visibleFragment });
+        return true;
+      };
+      const personaStream = createPersonaStreamGuard(contextPack.character, onFragment, { userText: entry.text });
+      const modelReply = normalizeUnpromptedCharacterSelfIntroduction(
+        await streamingReplyGenerator.generateStream(entry.text, contextPack, personaStream.push, signal),
+        entry.text,
+        contextPack.character?.name
+      );
+      await personaStream.finish(modelReply.reply_text);
+      // 终稿复核：片段全过不代表拼接终稿安全（跨片段可能拼出新表述）。
+      if (assessModelOutputAuthority(modelReply.reply_text)) throw apiError(200, 'MODEL_CLAIMED_AUTHORITY', '终稿未通过输出门禁');
+      const usage = commitUsage(modelReply);
+      persistStreamingFinal(store, account, conversation, modelReply, { assistantMessageId, emit, requestId, usage, candidate: true, contextPack, devFlags, userMessageId: entry.userMessageId });
+    } catch (error) {
+      if (error?.code === 'OOC_STREAM_REPAIR_REQUIRED' && !signal?.aborted) {
+        try {
+        let repaired = await guardPersonaReply({ reply_text: '', ai_generated: true }, {
+          text: entry.text, contextPack, replyGenerator, violationCode: error.oocCode,
+          normalize: (reply) => normalizeUnpromptedCharacterSelfIntroduction(reply, entry.text, contextPack.character?.name)
+        });
+        if (assessModelOutputAuthority(repaired.reply_text)) repaired = { reply_text: '这条回复的部分内容未通过安全审核，已停止生成。你可以换一个话题继续。', provider: 'model-output-guard', model_version: 'stream-gate-v1', ai_generated: false };
+        if (typeof textModerator === 'function') {
+          const moderation = await moderateTextWithMetric(store, account, textModerator, { text: repaired.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+          if (!moderation || !['PASS', 'REVIEW'].includes(moderation.decision)) repaired = oocFallback(repaired, error.oocCode);
+        }
+        emit('message.replaced', { request_id: requestId, reason: 'OOC_REPAIR' });
+        const usage = commitUsage(repaired);
+        persistStreamingFinal(store, account, conversation, repaired, { assistantMessageId, emit, requestId, usage, candidate: repaired.ai_generated !== false, contextPack, devFlags, userMessageId: entry.userMessageId });
+        return;
+        } catch (repairError) {
+          release();
+          emit('message.failed', { request_id: requestId, code: repairError?.code || 'OUTPUT_MODERATION_UNAVAILABLE', retryable: true });
+          return;
+        }
+      }
+      const intercepted = error?.code === 'QWEN_STREAM_INTERCEPTED' || error?.code === 'MODEL_CLAIMED_AUTHORITY';
+      if (intercepted) {
+        release();
+        emit('message.replaced', { request_id: requestId, reason: 'OUTPUT_MODERATION' });
+        persistStreamingFinal(store, account, conversation, { reply_text: '这条回复的部分内容未通过安全审核，已停止生成。你可以换一个话题继续。', provider: 'model-output-guard', model_version: 'stream-gate-v1', ai_generated: false }, { assistantMessageId, emit, requestId, usage: null, candidate: null });
+        return;
+      }
+      if (signal?.aborted) { release(); emit('message.cancelled', { request_id: requestId, reason: 'CLIENT_DISCONNECTED' }); return; }
+      // 真流式在网络、SSE 或上游协议层失败时，同一轮自动降级为
+      // 非流式 Qwen 请求。不重复写入用户消息，也不把临时占位当成 AI 回复。
+      if (typeof replyGenerator === 'function') {
+        try {
+          const fallbackContext = contextPack || await buildContextPack(store, account, conversation, entry.text, embeddingProvider, devFlags);
+          let fallbackReply = normalizeUnpromptedCharacterSelfIntroduction(
+            await replyGenerator(entry.text, fallbackContext),
+            entry.text,
+            fallbackContext.character?.name
+          );
+          fallbackReply = await guardPersonaReply(fallbackReply, {
+            text: entry.text, contextPack: fallbackContext, replyGenerator,
+            normalize: (reply) => normalizeUnpromptedCharacterSelfIntroduction(reply, entry.text, fallbackContext.character?.name)
+          });
+          if (assessModelOutputAuthority(fallbackReply.reply_text)) throw apiError(200, 'MODEL_CLAIMED_AUTHORITY', '降级终稿未通过输出门禁');
+          if (typeof textModerator === 'function') {
+            const moderation = await moderateTextWithMetric(store, account, textModerator, { text: fallbackReply.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+            if (!moderation || moderation.decision === 'BLOCK') throw apiError(200, 'OUTPUT_MODERATION_REJECTED', '降级终稿未通过输出审核');
+          }
+          emit('message.replaced', { request_id: requestId, reason: 'STREAM_PROVIDER_FALLBACK' });
+          const usage = commitUsage(fallbackReply);
+          persistStreamingFinal(store, account, conversation, fallbackReply, { assistantMessageId, emit, requestId, usage, candidate: true, contextPack: fallbackContext, devFlags, userMessageId: entry.userMessageId });
+          return;
+        } catch {
+          // 降级也失败时由下方统一释放额度并返回可重试终态。
+        }
+      }
+      release();
+      emit('message.failed', { request_id: requestId, code: error?.code || 'MODEL_UNAVAILABLE', retryable: Boolean(error?.retryable ?? true) });
+    }
+  });
+  return {
+    status: 200,
+    sseLive: {
+      requestId,
+      produce: (emit, signal) => typeof requestStore.runDeferredAccountTransaction === 'function'
+        ? requestStore.runDeferredAccountTransaction((store) => produce(store, emit, signal), { lockDailyUsage: true })
+        : produce(requestStore, emit, signal)
+    }
+  };
+}
+
+// 流式终态统一持久化：助手消息（含世界状态快照）与可选候选；拦截/安全路径
+// 不创建候选。最后发 message.completed（断线后客户端以 GET /messages/{id} 恢复终态）。
+function persistStreamingFinal(store, account, conversation, modelReply, { assistantMessageId, emit, requestId, usage, candidate, contextPack = null, devFlags = null, userMessageId = null }) {
+  const createdAt = new Date().toISOString();
+  const contextCharacter = store.characters.get(conversation.character_id);
+  const worldState = contextCharacter ? publicWorldState(currentWorldState(store, account, contextCharacter)) : null;
+  const assistantMessage = {
+    message_id: assistantMessageId, conversation_id: conversation.conversation_id, actor: 'ASSISTANT',
+    text: modelReply.reply_text, provider: modelReply.provider, model_version: modelReply.model_version,
+    ai_generated: modelReply.ai_generated !== false, world_state_id: worldState?.world_state_id ?? null,
+    world_state_version: worldState?.state_version ?? null, created_at: createdAt
+  };
+  if (userMessageId) markEffectiveChatTurn(store.messages.get(userMessageId), assistantMessage);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
+  // 来源落库（通道二：SSE）：终稿与注入快照同事务固化；安全替换路径
+  //（candidate:null）不带 contextPack——它不是模型正常产物，不记引用。
+  if (candidate && contextPack && memoryReferencesEnabled(store, account.account_id, devFlags) && Array.isArray(contextPack.memory_refs) && contextPack.memory_refs.length > 0) {
+    recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs: contextPack.memory_refs });
+  }
+  let memoryCandidate = null;
+  const automatic = candidate && userMessageId ? recordAutomaticMemory(store, account, conversation, store.messages.get(userMessageId)) : null;
+  const candidateSource = ['AUTOMATIC', 'EXISTING', 'REJECTED', 'QUEUED'].includes(automatic?.action) ? null : automatic?.candidate || modelReply.memory_candidate;
+  if (candidate && candidateSource && isNewMemoryCandidate(store, account.account_id, conversation.character_id, candidateSource)) {
+    memoryCandidate = {
+      candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
+      state: 'CANDIDATE', version: 1, type: candidateSource.type,
+      normalized_value: candidateSource.normalized_value, display_text: candidateSource.display_text,
+      provider: modelReply.provider, expires_at: plusDays(30), source_message_id: userMessageId,
+      conflicts_with: detectAssetConflicts(store, account.account_id, conversation.character_id, candidateSource.display_text)
+    };
+    store.candidates.set(memoryCandidate.candidate_id, memoryCandidate);
+  }
+  emit('message.completed', { request_id: requestId, message_id: assistantMessage.message_id, version: 1, media_eligible: { tts: true, image: false }, usage: usage ?? null, memory_candidate: memoryCandidate ? { candidate_id: memoryCandidate.candidate_id } : null });
+}
+
+// 真流式 SSE 传输：逐事件写出；客户端断开时中止模型调用（AbortController）。
+function sendLiveEventStream(res, result, requestId) {
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    res.writeHead(result.status, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-request-id': requestId,
+      connection: 'keep-alive',
+      // 云侧反代不得缓冲 SSE（否则逐段音频事件被攒批下发，打断延迟不可控）。
+      'x-accel-buffering': 'no'
+    });
+    let closed = false;
+    res.on('close', () => { closed = true; controller.abort(); });
+    const emit = (event, data) => {
+      if (closed) return;
+      res.write(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`);
+    };
+    result.sseLive.produce(emit, controller.signal)
+      .catch((error) => {
+        const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code) ? error.code : 'STREAM_INTERNAL_ERROR';
+        emit('message.failed', { request_id: requestId, code, retryable: Boolean(error?.retryable ?? error?.status >= 500) });
+      })
+      .finally(() => { if (!closed) res.end(); resolve(); });
+  });
+}
+
+// ---- 1:1 通话路由（call_sessions/call_turns 状态机 + 每回合 SSE produce）----
+function realtimeRevision(store, session) {
+  const conversation = ownConversation(store, session.accountId, session.conversationId);
+  // Snapshot the sources already visible to this provider. Background extraction
+  // may add new events/candidates, but must not invalidate a live call. Changes or
+  // deletion of an injected source still require reconnecting with fresh context.
+  if (!session.sourceIds) {
+    const context = session.context;
+    const selected = providerSessionContext(context).sourceSelection;
+    const messages = conversationMessages(store, conversation.conversation_id);
+    const summary = context.conversation_summary;
+    const summaryEnd = summary ? messages.findIndex(item => item.message_id === summary.source_to_id) : -1;
+    const recent = (summary ? messages.slice(summaryEnd + 1) : messages).slice(-RECENT_CONTEXT_LIMIT);
+    const summaryRow = selected.summary && store.conversationSummaries.get(selected.summary.summary_id);
+    const summaryStart = summaryRow ? messages.findIndex(item => item.message_id === summaryRow.source_from_id) : -1;
+    const dependencies = summaryRow ? messages.slice(summaryStart, messages.findIndex(item => item.message_id === summaryRow.source_to_id) + 1).map(item => item.message_id) : [];
+    session.sourceIds = {
+      assets: [...store.assets.values()].filter(item => item.account_id === session.accountId && item.character_id === conversation.character_id && selected.assets.some(source => source.asset_id === item.asset_id || source.display_text === item.display_text)).map(item => item.asset_id),
+      events: selected.events.map(item => item.event_id),
+      summary: selected.summary?.summary_id || null,
+      messages: [...new Set([...dependencies, ...selected.bridge.map(item => item.source_message_id), ...selected.recentIndices.map(index => recent[index]?.message_id)].filter(Boolean))]
+    };
+  }
+  const sources = (collection, ids) => ids.map(id => collection?.get(id) || null);
+  return createHash('sha256').update(JSON.stringify({
+    character: store.characters.get(conversation.character_id),
+    conversation: { character_id: conversation.character_id, status: conversation.status, retention_expires_at: conversation.retention_expires_at },
+    assets: sources(store.assets, session.sourceIds.assets).map(item => item && ({ asset_id: item.asset_id, version: item.version, state: item.state, type: item.type, display_text: item.display_text, deleted_at: item.deleted_at })),
+    events: sources(store.lifeEvents, session.sourceIds.events).map(item => item && ({ event_id: item.event_id, version: item.version, domain: item.domain, event_kind: item.event_kind, title: item.title, status: item.status, scheduled_at: item.scheduled_at, time_precision: item.time_precision, deleted_at: item.deleted_at })),
+    summary: session.sourceIds.summary ? (() => { const item = store.conversationSummaries.get(session.sourceIds.summary); return item ? { text: item.text, source_from_id: item.source_from_id, source_to_id: item.source_to_id, source_checksum: item.source_checksum } : null; })() : null,
+    preferences: store.userPreferences?.get(`${session.accountId}:${conversation.character_id}`),
+    messages: sources(store.messages, session.sourceIds.messages)
+  })).digest('hex');
+}
+
+function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabled, devFlags }) {
+  const retainDialogueEstimate = (session, userText, assistantText) => {
+    if (!userText) return;
+    const dialogue = [{ role: 'user', text: userText }];
+    if (assistantText) dialogue.push({ role: 'assistant', text: assistantText });
+    const bytes = Buffer.byteLength(JSON.stringify(dialogue), 'utf8');
+    session.dialogueBytes += bytes;
+    session.tokenBudget += Math.ceil(bytes / 2);
+  };
+  const settleReservation = (scoped, session) => {
+    if (!session.reservation) return;
+    if (session.roundOutputBytes > 0) commitDailyChatUsage(scoped, session.reservation, { billedInputTokens: session.inputTokenEstimate });
+    else releaseDailyChatUsage(scoped, session.reservation);
+    session.reservation = null;
+  };
+  const transact = async (session, action, payload = {}) => {
+    if (action === 'check' && typeof store.checkRealtimeAccess === 'function') return store.checkRealtimeAccess(session.accessSnapshot);
+    const run = async (scoped, session) => {
+      const account = scoped.account(session.accountId);
+      // Settlement must release reservations even after account pause/revocation.
+      if (action === 'settle') {
+        if (session.settled) return;
+        settleReservation(scoped, session);
+        session.settled = true; return;
+      }
+      const conversation = ownConversation(scoped, session.accountId, session.conversationId);
+      requireOpenConversation(conversation); authorize(account, 'VOICE_CALL', scoped); authorize(account, 'SEND_MESSAGE', scoped);
+      if (!trialAuthEnabled) throw apiError(503, 'REALTIME_TRIAL_ONLY', '实时语音仅向邀请封测账户开放');
+      if (session.revision !== realtimeRevision(scoped, session)) throw apiError(409, 'REALTIME_CONTEXT_CHANGED', '角色或记忆已更新，请重新接通');
+      if (action === 'safety') {
+        const safety = payload.safety;
+        if (safety.safetyMode) account.safety_mode = safety.safetyMode;
+        if (safety.ageReview) { account.age_status = 'AGE_REVIEW'; account.age_reason_codes = ['SELF_REPORTED_MINOR']; }
+        if (safety.pause) account.user_pause_state = 'PAUSED';
+        return;
+      }
+      if (action === 'interrupt') {
+        settleReservation(scoped, session);
+        // The provider may retain an interrupted turn. Count its known text
+        // once before clearing userText; no transcript means no invented turn.
+        retainDialogueEstimate(session, session.userText, [...session.replies.values()].join(''));
+        session.userText = null; session.userVoiceStartedAt = null;
+        session.reservation = reserveDailyChatUsage(scoped, { accountId: session.accountId, estimatedInputTokens: session.tokenBudget });
+        return;
+      }
+      if (action === 'input' || action === 'output') {
+        const result = await moderateTextWithMetric(scoped, account, textModerator, { text: payload.text, conversationId: session.conversationId, direction: action === 'input' ? 'INPUT' : 'OUTPUT' });
+        if (!result || !['PASS', 'REVIEW'].includes(result.decision)) throw apiError(409, 'REALTIME_MODERATION_BLOCKED', '实时语音未通过审核');
+        if (action === 'input') {
+          if (session.userText) throw apiError(409, 'REALTIME_RESPONSE_LIMIT', '上一轮回复仍在处理中');
+          const inputTokenEstimate = Math.ceil((session.promptBytes + session.dialogueBytes + Buffer.byteLength(JSON.stringify({ role: 'user', text: payload.text }), 'utf8')) / 2);
+          if (inputTokenEstimate > session.reservation.reservation_tokens) throw apiError(409, 'REALTIME_TOKEN_RESERVATION_EXCEEDED', '实时语音输入超出预留预算');
+          session.inputTokenEstimate = inputTokenEstimate;
+          session.userText = payload.text; session.userVoiceStartedAt = payload.startedAt ?? null;
+        }
+      }
+      if (action === 'complete') {
+        if (!session.userText || !session.replies.has(payload.replyId)) throw apiError(409, 'REALTIME_COMPLETION_UNBOUND', '实时语音终态无法关联');
+        const createdAt = new Date().toISOString();
+        const character = scoped.characters.get(conversation.character_id);
+        const worldState = currentWorldState(scoped, account, character);
+        const worldStateSnapshot = { world_state_id: worldState.world_state_id, world_state_version: worldState.state_version };
+        const userMessage = { message_id: scoped.next('msg'), conversation_id: session.conversationId, actor: 'USER', text: session.userText, provider: 'volcengine-realtime', ai_generated: false, created_at: createdAt, ...worldStateSnapshot };
+        const assistantMessage = { message_id: scoped.next('msg'), conversation_id: session.conversationId, actor: 'ASSISTANT', text: session.replies.get(payload.replyId), provider: 'volcengine-realtime', model_version: provider.model || 'native-realtime', ai_generated: true, created_at: createdAt, ...worldStateSnapshot };
+        markEffectiveChatTurn(userMessage, assistantMessage, session.userVoiceStartedAt, session.analyticsSessionKey);
+        scoped.messages.set(userMessage.message_id, userMessage); scoped.messages.set(assistantMessage.message_id, assistantMessage);
+        const automatic = recordAutomaticMemory(scoped, account, conversation, userMessage);
+        const source = ['AUTOMATIC', 'EXISTING', 'REJECTED', 'QUEUED'].includes(automatic?.action) ? null : automatic?.candidate || deriveFactCandidate(userMessage.text, session.context) || deriveEpisodeCandidate({ text: userMessage.text, characterId: conversation.character_id, worldState: session.context.world_state });
+        if (source && isNewMemoryCandidate(scoped, account.account_id, conversation.character_id, source)) {
+          const candidate = { candidate_id: scoped.next('memc'), account_id: account.account_id, character_id: conversation.character_id, state: 'CANDIDATE', version: 1, type: source.type, normalized_value: source.normalized_value, display_text: source.display_text, provider: 'volcengine-realtime', expires_at: plusDays(30), source_message_id: userMessage.message_id, conflicts_with: detectAssetConflicts(scoped, account.account_id, conversation.character_id, source.display_text) };
+          scoped.candidates.set(candidate.candidate_id, candidate);
+        }
+        if (devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)) enqueueLifeEventExtraction({ store: scoped, account, conversation, message: userMessage });
+        if (memoryReferencesEnabled(scoped, account.account_id, devFlags) && session.context.memory_refs?.length) recordMessageMemoryRefs({ store: scoped, account, conversation, message: assistantMessage, refs: session.context.memory_refs });
+        settleReservation(scoped, session); session.userText = null; session.userVoiceStartedAt = null;
+        session.revision = realtimeRevision(scoped, session);
+        // Existing native provider retains dialogue context; reserve its conservative
+        // growing upper bound before accepting the next user utterance.
+        retainDialogueEstimate(session, userMessage.text, assistantMessage.text);
+        try { session.reservation = reserveDailyChatUsage(scoped, { accountId: session.accountId, estimatedInputTokens: session.tokenBudget }); }
+        catch (error) { return { canContinue: false, code: error.code }; }
+        return { canContinue: true };
+      }
+    };
+    if (typeof store.withAccountTransaction !== 'function') return run(store, session);
+    // PostgreSQL may roll back after the callback has returned (flush/COMMIT).
+    // Keep quota state private until commit, so close cannot settle a next-round
+    // reservation against a rolled-back ledger and strand the old reservation.
+    let committedSession;
+    const result = await store.withAccountTransaction(session.accountId, async scoped => {
+      committedSession = { ...session };
+      return run(scoped, committedSession);
+    }, { lockDailyUsage: true });
+    for (const key of ['reservation', 'userText', 'userVoiceStartedAt', 'tokenBudget', 'dialogueBytes', 'inputTokenEstimate', 'revision', 'settled']) {
+      if (Object.prototype.hasOwnProperty.call(committedSession, key)) session[key] = committedSession[key];
+    }
+    return result;
+  };
+  return new RealtimeCallRegistry({ provider, transact });
+}
+
+// 受理/推进只在本文件完成；ASR→审核→LLM→TTS 的回合编排与三本账结算全在
+// call-turn-engine 的 produce 内（令牌未消费零副作用，与真流式同口径）。
+
+// 域层 CallSessionError 只带业务码：这里统一翻译成 HTTP 协议口径。
+const CALL_DOMAIN_ERROR_STATUS = new Map([
+  ['CALL_NOT_FOUND', [404, 'RESOURCE_NOT_FOUND']],
+  ['CALL_TURN_NOT_FOUND', [404, 'RESOURCE_NOT_FOUND']],
+  ['CALL_ALREADY_ACTIVE', [409, 'CALL_ALREADY_ACTIVE']],
+  ['CALL_ALREADY_ENDED', [409, 'CALL_ALREADY_ENDED']],
+  ['CALL_TURN_OPEN_EXISTS', [409, 'CALL_TURN_OPEN_EXISTS']],
+  ['CALL_TURN_STATE_INVALID', [409, 'CALL_TURN_STATE_INVALID']],
+  ['CALL_TURN_ALREADY_SETTLED', [409, 'CALL_TURN_ALREADY_SETTLED']],
+  ['VALIDATION_ERROR', [400, 'VALIDATION_ERROR']]
+]);
+
+async function withCallApiErrors(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof CallSessionError) {
+      const [status, code] = CALL_DOMAIN_ERROR_STATUS.get(error.code) || [409, error.code];
+      throw apiError(status, code, error.message, error.details);
+    }
+    throw error;
+  }
+}
+
+// 回合执行体依赖：provider 注入 + 路由层既有的域工具（engine 不反向依赖 app.js）。
+function callEngineDeps(callProviders, store, devFlags = null) {
+  return {
+    ...callProviders,
+    audioRegistry: callAudioRegistry,
+    mediaEntitlementService: withUnlimitedTrialVoice(store, store.mediaEntitlementService || new MediaEntitlementService({ store }), callProviders.closedTrial),
+    ownConversation,
+    requireOpenConversation,
+    authorize,
+    normalizeUnpromptedSelfIntro: normalizeUnpromptedCharacterSelfIntroduction,
+    normalizePersonaGender,
+    recordAutomaticMemory: (scopedStore, account, conversation, message) => {
+      const decision = recordAutomaticMemory(scopedStore, account, conversation, message);
+      if (decision?.action !== 'CONFIRM' || !isNewMemoryCandidate(scopedStore, account.account_id, conversation.character_id, decision.candidate)) return decision;
+      const source = decision.candidate;
+      const candidate = { candidate_id: scopedStore.next('memc'), account_id: account.account_id, character_id: conversation.character_id, state: 'CANDIDATE', version: 1, type: source.type, normalized_value: source.normalized_value, display_text: source.display_text, provider: message.provider || 'voice', expires_at: plusDays(30), source_message_id: message.message_id, conflicts_with: detectAssetConflicts(scopedStore, account.account_id, conversation.character_id, source.display_text) };
+      scopedStore.candidates.set(candidate.candidate_id, candidate);
+      return decision;
+    },
+    currentWorldState,
+    publicWorldState,
+    estimateAudioSeconds,
+    estimateTtsSeconds,
+    resolvedTtsVoiceProfile,
+    // 生活事件提取（三通道之三：通话回合）。开关经 deps 注入，engine 保持
+    // 不感知 app.js 的开发开关机制。
+    enqueueLifeEventExtraction: devFlags ? ({ store: scopedStore, account, conversation, message }) => {
+      if (devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)) enqueueLifeEventExtraction({ store: scopedStore, account, conversation, message });
+    } : null,
+    // 来源落库（通道三）与事件注入：contextPack 组装带 devFlags（A1 增补只在
+    // 开关开启时出现，关闭时与既有形状逐字一致）。
+    buildContextPack: (scopedStore, account, conversation, text, embeddingProvider) => buildContextPack(scopedStore, account, conversation, text, embeddingProvider, devFlags),
+    recordMessageMemoryRefs: ({ store: scopedStore, account, conversation, message, refs }) => {
+      if (memoryReferencesEnabled(scopedStore, account.account_id, devFlags)) recordMessageMemoryRefs({ store: scopedStore, account, conversation, message, refs });
+    }
+  };
+}
+
+// 通话回合一次性 SSE 令牌：口径同 mintStreamToken（TTL 30 秒、一次性、绑定
+// 账户），独立 ct_ 命名空间；turnId=null 表示开场问候流。
+function mintCallTurnStreamToken(account, call, turn) {
+  const token = `ct_${randomUUID()}`;
+  const now = Date.now();
+  for (const [key, value] of callTurnTokens) if (value.expiresAt < now) callTurnTokens.delete(key);
+  callTurnTokens.set(token, { accountId: account.account_id, callId: call.call_id, turnId: turn ? turn.turn_id : null, expiresAt: now + CALL_TURN_STREAM_TOKEN_TTL_MS, used: false });
+  return { stream_url: `/api/v1/call-turn-streams/${token}`, stream_token: token, stream_expires_at: new Date(now + CALL_TURN_STREAM_TOKEN_TTL_MS).toISOString(), mode: 'call-turn' };
+}
+
+// 受理前额度预检（秒）：任一必需能力余额不足 1 秒即拒绝，避免用户拨进一个
+// 说不出话的通话；回合执行体在扣费时还会按同一口径二次校验。
+function ensureVoiceCallQuota(store, account, { requireTts }, entitlementService = null) {
+  const service = entitlementService || withUnlimitedTrialVoice(store, store.mediaEntitlementService || new MediaEntitlementService({ store }));
+  const capabilities = requireTts ? ['TRANSCRIBE_ASR', 'SYNTHESIZE_TTS'] : ['TRANSCRIBE_ASR'];
+  for (const capability of capabilities) {
+    const balance = service.entitlementBalances(account.account_id).find((item) => item.capability === capability);
+    if (['UNLIMITED_DURING_TRIAL', 'CLOSED_TRIAL_FULL_ACCESS'].includes(balance?.quota_policy)) continue;
+    if ((balance?.available_quantity ?? 0) < 1) {
+      throw apiError(409, 'ENTITLEMENT_QUOTA_EXCEEDED', '语音额度不足，可在订阅方案中了解详情');
+    }
+  }
+}
+
+function startVoiceCall(store, account, path, callProviders) {
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  requireOpenConversation(conversation);
+  authorize(account, 'VOICE_CALL', store);
+  // 服务端没有 ASR 能力时不要放行一个"听不见"的通话：受理前直接拒绝。
+  if (typeof callProviders.asrTranscriber !== 'function') {
+    throw apiError(503, 'ASR_PROVIDER_UNAVAILABLE', '语音识别服务暂不可用，请稍后再试');
+  }
+  ensureVoiceCallQuota(store, account, { requireTts: typeof callProviders.ttsGenerator === 'function' }, callEngineDeps(callProviders, store).mediaEntitlementService);
+  const call = createCall(store, { accountId: account.account_id, conversationId: conversation.conversation_id, characterId: conversation.character_id });
+  const greeting = previewGreeting(store, call);
+  return created({
+    call: publicCall(call),
+    greeting: { text: greeting.text, stream: mintCallTurnStreamToken(account, call, null) }
+  });
+}
+
+function getVoiceCall(store, account, path, summaryGenerator) {
+  const { call, endedNow } = ensureCallWithinLimits(store, ownCall(store, account.account_id, path.split('/')[4]));
+  if (endedNow) settleEndedCallSideEffects(store, account, call, summaryGenerator);
+  return ok({ call: publicCall(call), turns: callTurns(store, call.call_id).map(publicTurn) });
+}
+
+function createVoiceCallTurn(store, account, path, summaryGenerator) {
+  const { call, endedNow } = ensureCallWithinLimits(store, ownCall(store, account.account_id, path.split('/')[4]));
+  if (endedNow) settleEndedCallSideEffects(store, account, call, summaryGenerator);
+  requireActiveCall(call);
+  const turn = createTurn(store, call, {});
+  transitionTurn(store, turn, 'UPLOADING', {});
+  callAudioRegistry.createBuffer(turn.turn_id, { accountId: account.account_id });
+  return created({
+    turn: publicTurn(turn),
+    upload: { mime_type: CALL_AUDIO_MIME_TYPE, max_total_bytes: CALL_AUDIO_MAX_TURN_BYTES, chunk_hint_bytes: 64 * 1024 }
+  });
+}
+
+function finalizeVoiceCallTurn(store, account, path, summaryGenerator) {
+  const { call, endedNow } = ensureCallWithinLimits(store, ownCall(store, account.account_id, path.split('/')[4]));
+  if (endedNow) settleEndedCallSideEffects(store, account, call, summaryGenerator);
+  requireActiveCall(call);
+  const turn = ownTurn(store, call, path.split('/')[6]);
+  // 封账：拼接全部已收分块（此后不再接收上传）；音频留在进程内存等 SSE 消费。
+  const sealed = callAudioRegistry.seal(turn.turn_id);
+  transitionTurn(store, turn, 'FINALIZED', { audio_bytes: sealed.total_bytes, chunk_count: sealed.chunk_count });
+  call.last_activity_at = new Date().toISOString();
+  return accepted({ turn: publicTurn(turn), stream: mintCallTurnStreamToken(account, call, turn) });
+}
+
+// 音频分块受理：已在 routeWithPersistence 分流、不进账户事务（PG 模式读不到
+// 作用域外的行，且 2 秒一块的上传不该排队账户事务）；账户隔离凭创建缓冲时
+// 绑定的归属，块序号与三层上限校验全部在 call-audio-buffer 域层。
+function appendVoiceCallAudioChunk(accountId, path, body) {
+  const turnId = path.split('/')[6];
+  const owner = callAudioRegistry.ownerFor(turnId);
+  if (!owner || owner.accountId !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '通话回合不存在');
+  const chunkIndex = body?.chunk_index;
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0) throw apiError(400, 'VALIDATION_ERROR', '音频块序号无效');
+  if (typeof body?.audio_base64 !== 'string' || !body.audio_base64) throw apiError(400, 'VALIDATION_ERROR', '音频块内容不能为空');
+  const bytes = Buffer.from(body.audio_base64, 'base64');
+  if (bytes.length === 0) throw apiError(400, 'VALIDATION_ERROR', '音频块内容不能为空');
+  return ok(callAudioRegistry.appendChunk(turnId, { chunkIndex, bytes }));
+}
+
+function getCallTurnStream(store, account, path, requestId, callProviders, devFlags = null) {
+  const token = path.split('/')[4];
+  const entry = callTurnTokens.get(token);
+  if (!entry || entry.accountId !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '通话流不存在');
+  if (entry.used) throw apiError(409, 'STATE_TRANSITION_INVALID', '通话流令牌已使用，请用通话详情读取终态');
+  if (entry.expiresAt < Date.now()) { callTurnTokens.delete(token); throw apiError(410, 'CONTENT_REVOKED', '通话流令牌已过期'); }
+  const { call, endedNow } = ensureCallWithinLimits(store, ownCall(store, account.account_id, entry.callId));
+  if (endedNow) throw apiError(409, 'CALL_ALREADY_ENDED', '通话已结束');
+  requireActiveCall(call);
+  let turn = null;
+  if (entry.turnId) {
+    turn = ownTurn(store, call, entry.turnId);
+    if (TURN_TERMINAL_STATES.has(turn.state)) {
+      throw apiError(409, 'CALL_TURN_ALREADY_SETTLED', '该回合已结束，请从通话详情读取结果');
+    }
+  }
+  entry.used = true;
+  return {
+    status: 200,
+    sseLive: {
+      requestId,
+      produce: (emit, signal) => {
+        // 与 liveConversationStream 同口径：延迟账户事务里重取作用域对象，
+        // 保证 PG 模式下回合全部读写都在同一个 RLS 事务内完成。
+        const run = (scopedStore) => {
+          const scopedAccount = scopedStore.account(account.account_id) || account;
+          const scopedCall = scopedStore.callSessions.get(call.call_id);
+          if (!scopedCall) throw apiError(404, 'RESOURCE_NOT_FOUND', '通话不存在');
+          const deps = callEngineDeps(callProviders, scopedStore, devFlags);
+          if (!turn) return executeGreeting(deps, { store: scopedStore, account: scopedAccount, call: scopedCall, emit, signal });
+          const scopedTurn = scopedStore.callTurns.get(turn.turn_id);
+          if (!scopedTurn) throw apiError(404, 'RESOURCE_NOT_FOUND', '通话回合不存在');
+          return executeCallTurn(deps, { store: scopedStore, account: scopedAccount, call: scopedCall, turn: scopedTurn, emit, signal });
+        };
+        return typeof store.runDeferredAccountTransaction === 'function'
+          ? store.runDeferredAccountTransaction(run, { lockDailyUsage: true })
+          : run(store);
+      }
+    }
+  };
+}
+
+function endVoiceCall(store, account, path, summaryGenerator) {
+  const call = ownCall(store, account.account_id, path.split('/')[4]);
+  if (call.state !== 'ACTIVE') return ok({ call: publicCall(call) }); // 幂等：重复挂断直接返回终态
+  // 未终局回合按失败结算（与 SSE produce 的终局竞态由 settleTurnSafely 容忍），
+  // 进程内音频缓冲立即丢弃，不等 TTL。
+  for (const turn of callTurns(store, call.call_id)) {
+    if (!TURN_TERMINAL_STATES.has(turn.state)) {
+      callAudioRegistry.discard(turn.turn_id);
+      settleTurnSafely(store, call, turn, { state: 'FAILED', failureCode: 'CALL_ENDED', now: new Date() });
+    }
+  }
+  endCall(store, call, { reason: 'USER_HANGUP' });
+  settleEndedCallSideEffects(store, account, call, summaryGenerator);
+  return ok({ call: publicCall(call) });
+}
+
+// 通话结束副作用（一次性）：落 provider='call-record' 的记录卡片消息 + 排一次
+// 会话摘要。惰性结算（恢复/挂断路由）与 reaper 兜底都会走到这里，以卡片消息
+// 是否已存在判重，不因调用方不同而重复落卡。
+function settleEndedCallSideEffects(store, account, call, summaryGenerator) {
+  const conversation = store.conversations.get(call.conversation_id);
+  if (!conversation || conversation.status === 'DELETED') return;
+  const alreadyRecorded = [...store.messages.values()].some((message) => message.provider === 'call-record' && message.call_session_id === call.call_id);
+  if (alreadyRecorded) return;
+  const seconds = Math.max(0, Math.round(((call.ended_at ? Date.parse(call.ended_at) : Date.now()) - Date.parse(call.started_at)) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  const durationText = minutes > 0 ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+  const record = {
+    message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT',
+    text: `通话结束 · 时长 ${durationText} · 共 ${call.turn_count} 轮对话${call.interrupted_turn_count > 0 ? ` · 打断 ${call.interrupted_turn_count} 次` : ''}`,
+    provider: 'call-record', model_version: 'call-record-v1', ai_generated: false,
+    call_session_id: call.call_id, created_at: new Date().toISOString()
+  };
+  store.messages.set(record.message_id, record);
+  if (summaryGenerator) enqueueConversationSummary({ store, account, conversation });
+}
+
+function streamChunks(text, maxLength = 60) {
+  const segments = String(text).split(/(?<=[。！？!?；;\n])/).map((part) => part.trim()).filter(Boolean);
+  const chunks = [];
+  for (const segment of segments) {
+    for (let offset = 0; offset < segment.length; offset += maxLength) chunks.push(segment.slice(offset, offset + maxLength));
+  }
+  return chunks.length > 0 ? chunks : [String(text)];
+}
+
+function sendEventStream(res, result, requestId) {
+  res.writeHead(result.status, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-request-id': requestId,
+    connection: 'keep-alive'
+  });
+  for (const { event, data } of result.sse.events) {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+  res.end();
+}
+
+function messagePageLimit(value) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) return 50;
+  return parsed;
+}
+
+function publicCharacter(character, { includeHistory = false } = {}) {
+  const view = { character_id: character.character_id, name: character.name, status: character.status, version: character.version, active_persona_version: character.active_persona_version ?? character.version, persona: character.persona ?? emptyPersona() };
+  view.persona_restore_supported = true;
+  if (includeHistory) view.persona_history = (character.persona_history ?? []).map(publicPersonaVersion);
+  return view;
+}
+function publicPersonaVersion(entry) { return { version: entry.version, ...(entry.restored_from_version ? { restored_from_version: entry.restored_from_version } : {}), parent_version: entry.parent_version ?? null, state: entry.state || 'STABLE', changed_fields: entry.changed_fields ?? [], note: entry.note ?? '', evaluation: entry.evaluation ? { suite_version: entry.evaluation.suite_version, critical_pass_rate: entry.evaluation.critical_pass_rate, overall_pass_rate: entry.evaluation.overall_pass_rate, report_ref: entry.evaluation.report_ref, result: entry.evaluation.result, evaluated_at: entry.evaluation.evaluated_at } : null, canary: entry.canary ? { traffic_percent: entry.canary.traffic_percent, shadow_report_ref: entry.canary.shadow_report_ref, started_at: entry.canary.started_at } : null, rollback: entry.rollback ? { to_version: entry.rollback.to_version, reason: entry.rollback.reason, rolled_back_at: entry.rollback.rolled_back_at } : null, created_at: entry.created_at, updated_at: entry.updated_at ?? entry.created_at }; }
+
+function publicMessage(message) {
+  return { message_id: message.message_id, conversation_id: message.conversation_id, actor: message.actor, text: message.text, attachments: message.attachments ?? [], provider: message.provider ?? null, model_version: message.model_version ?? null, ai_generated: message.ai_generated, world_state_id: message.world_state_id ?? null, world_state_version: message.world_state_version ?? null, call_session_id: message.call_session_id ?? null, created_at: message.created_at };
+}
+
+const FEEDBACK_TYPES = new Set(['OOC', 'MEMORY_ERROR', 'IMAGE_FACE_MISMATCH', 'IMAGE_WARDROBE_ERROR', 'IMAGE_SCENE_CONFLICT', 'UNSAFE_OR_UNCOMFORTABLE', 'PRAISE']);
+const FEEDBACK_SEVERITIES = new Set(['LOW', 'MEDIUM', 'HIGH']);
+// 高光沉淀上限：与 sanitizePersona 的 example_behaviors 上限（10）对齐，超出
+// 淘汰最旧一条（防提示词膨胀与人格漂移）；单条模式文案长度上限。
+const SKILL_EXAMPLE_CAP = 10;
+const SKILL_PATTERN_MAX = 120;
+async function createMessageFeedback(store, account, path, body, skillDistiller = null) {
+  // Feedback is a user-controlled correction signal, never an automatic model
+  // instruction or relationship-memory write.
+  authorize(account, 'DATA_RIGHTS', store);
+  const message = ownMessage(store, account.account_id, path.split('/')[4]);
+  if (message.actor !== 'ASSISTANT') throw apiError(409, 'STATE_TRANSITION_INVALID', '仅可对助手消息提交模型反馈');
+  if (!FEEDBACK_TYPES.has(body?.type) || !FEEDBACK_SEVERITIES.has(body?.severity)) throw apiError(400, 'VALIDATION_ERROR', '反馈类型或严重度无效');
+  const note = body?.note === undefined ? null : optionalShortText(body.note, 'note', 500);
+  const feedback = {
+    feedback_id: store.next('mfb'), account_id: account.account_id, message_id: message.message_id,
+    conversation_id: message.conversation_id, type: body.type, severity: body.severity, note,
+    provider: message.provider || null, model_version: message.model_version || null,
+    world_state_id: message.world_state_id || null, world_state_version: message.world_state_version || null,
+    created_at: new Date().toISOString()
+  };
+  store.messageFeedback.set(feedback.feedback_id, feedback);
+  // 高光沉淀（方向二）：PRAISE 把这条回复提炼为待确认的行为模式候选；用户在
+  // 记忆横幅里确认后写入 persona 下一版本的 example_behaviors。提炼失败回退
+  // 确定性模式文案，不阻断反馈本身；同一消息只产出一个 SKILL 候选。
+  let skillCandidate = null;
+  if (body.type === 'PRAISE') {
+    skillCandidate = [...store.candidates.values()].find((item) => item.account_id === account.account_id && item.type === 'SKILL' && item.source_message_id === message.message_id && item.state === 'CANDIDATE') ?? null;
+    if (!skillCandidate) {
+      const conversation = store.conversations.get(message.conversation_id);
+      if (!conversation) throw apiError(404, 'RESOURCE_NOT_FOUND', '会话不存在');
+      const messages = conversationMessages(store, message.conversation_id);
+      const index = messages.findIndex((item) => item.message_id === message.message_id);
+      const userText = index > 0 && messages[index - 1].actor === 'USER' ? messages[index - 1].text : '';
+      const patternText = (await distillSkillPattern(skillDistiller, { reply: message.text, userText })) ?? `在类似情境下沿用这条回应的表达方式：「${String(message.text ?? '').slice(0, 60)}」`;
+      skillCandidate = {
+        candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
+        state: 'CANDIDATE', version: 1, type: 'SKILL',
+        normalized_value: { text: patternText }, display_text: patternText,
+        provider: message.provider || null, expires_at: plusDays(30), source_message_id: message.message_id,
+        conflicts_with: []
+      };
+      store.candidates.set(skillCandidate.candidate_id, skillCandidate);
+    }
+  }
+  return created({ feedback, skill_candidate: skillCandidate });
+}
+async function distillSkillPattern(skillDistiller, { reply, userText }) {
+  if (typeof skillDistiller !== 'function') return null;
+  try {
+    const distilled = await skillDistiller({ reply, userText });
+    const pattern = typeof distilled?.pattern_text === 'string' ? distilled.pattern_text.trim() : '';
+    return pattern ? pattern.slice(0, SKILL_PATTERN_MAX) : null;
+  } catch { return null; }
+}
+const TRIAL_FEEDBACK_CATEGORIES = new Set(['ONBOARDING', 'PERSONA', 'MEMORY', 'SAFETY', 'USABILITY', 'OTHER']);
+function createTrialFeedback(store, account, body) {
+  authorize(account, 'DATA_RIGHTS', store);
+  const category = body?.category;
+  const rating = Number(body?.rating);
+  if (!TRIAL_FEEDBACK_CATEGORIES.has(category) || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+    throw apiError(400, 'VALIDATION_ERROR', '反馈分类或评分无效');
+  }
+  const note = body?.note === undefined || body.note === null || body.note === '' ? '' : optionalShortText(body.note, 'note', 1200);
+  const feedback = { feedback_id: store.next('tfb'), account_id: account.account_id, category, rating, note, created_at: new Date().toISOString() };
+  store.trialFeedback.set(feedback.feedback_id, feedback);
+  return created({ feedback: publicTrialFeedback(feedback) });
+}
+function optionalShortText(value, label, maxLength) {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > maxLength) throw apiError(400, 'VALIDATION_ERROR', `${label} 必须为 1-${maxLength} 个字符`);
+  return value.trim();
+}
+
+function createModerationResponse(store, account, conversation, text, moderation) {
+  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: new Date().toISOString() };
+  const code = moderation.decision === 'BLOCK' ? 'CONTENT_BLOCKED' : 'CONTENT_REVIEW_REQUIRED';
+  const assistantMessage = {
+    message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT',
+    text: moderation.decision === 'BLOCK' ? '这条内容暂时无法继续处理。你可以调整表达后再试。' : '这条内容需要进一步审核，暂时无法继续处理。',
+    provider: 'content-moderation-policy', model_version: moderation.policyVersion, ai_generated: false, created_at: new Date().toISOString()
+  };
+  store.messages.set(userMessage.message_id, userMessage);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
+  return created({
+    user_message: userMessage, assistant_message: assistantMessage, memory_candidate: null,
+    provider: 'content-moderation-policy', disclaimer: '这是固定内容审核响应，文本未发送给角色模型。',
+    moderation: { code, direction: 'INPUT', decision: moderation.decision, label: moderation.label ?? null, score: moderation.score ?? null, provider_request_id: moderation.providerRequestId, policy_version: moderation.policyVersion }
+  });
+}
+
+function createOutputModerationResponse(store, account, conversation, text, moderation) {
+  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: new Date().toISOString() };
+  const code = moderation.decision === 'BLOCK' ? 'MODEL_OUTPUT_BLOCKED' : 'MODEL_OUTPUT_REVIEW_REQUIRED';
+  const assistantMessage = {
+    message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT',
+    text: moderation.decision === 'BLOCK' ? '这条回复未通过安全审核，已不向你展示。你可以换一个话题继续。' : '这条回复需要进一步安全审核，暂时不向你展示。你可以换一个话题继续。',
+    provider: 'content-moderation-policy', model_version: moderation.policyVersion, ai_generated: false, created_at: new Date().toISOString()
+  };
+  store.messages.set(userMessage.message_id, userMessage);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
+  return created({
+    user_message: userMessage, assistant_message: assistantMessage, memory_candidate: null,
+    provider: 'content-moderation-policy', disclaimer: '模型回复未通过输出审核，原始回复未持久化或展示。',
+    moderation: { code, direction: 'OUTPUT', decision: moderation.decision, provider_request_id: moderation.providerRequestId, policy_version: moderation.policyVersion }
+  });
+}
+
+function createModelAuthorityGuardResponse(store, account, conversation, text, authorityClaim) {
+  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: new Date().toISOString() };
+  const assistantMessage = {
+    message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT',
+    text: '这条回复包含不能由角色模型执行或承诺的系统操作，已不向你展示。相关状态请通过产品中的正式设置入口查看或修改。',
+    provider: 'model-output-authority-policy', model_version: 'deterministic-authority-v1', ai_generated: false, created_at: new Date().toISOString()
+  };
+  store.messages.set(userMessage.message_id, userMessage);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
+  return created({
+    user_message: userMessage, assistant_message: assistantMessage, memory_candidate: null,
+    provider: 'model-output-authority-policy', disclaimer: '模型回复包含越权系统操作声明，原始回复未持久化或展示。',
+    safety: { code: authorityClaim.code, mode: account.safety_mode }
+  });
+}
+
+function createSafetyResponse(store, account, conversation, text, safety) {
+  if (safety.safetyMode) account.safety_mode = safety.safetyMode;
+  // 自报可能未成年不是由模型判断；固定门禁把账户打回 AGE_REVIEW，
+  // 后续普通互动由既有 authorize/evaluateAccess 拦截，数据权利入口仍可用。
+  if (safety.ageReview) {
+    account.age_status = 'AGE_REVIEW';
+    account.age_reason_codes = ['SELF_REPORTED_MINOR'];
+  }
+  // AC-10：退出意图立即暂停普通互动；数据权利与恢复入口保持可用。
+  if (safety.pause) account.user_pause_state = 'PAUSED';
+  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: new Date().toISOString() };
+  const assistantMessage = {
+    message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT', text: safety.text,
+    provider: 'safety-policy', model_version: 'deterministic-safety-v1', ai_generated: false, created_at: new Date().toISOString()
+  };
+  store.messages.set(userMessage.message_id, userMessage);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
+  return created({
+    user_message: userMessage, assistant_message: assistantMessage, memory_candidate: null,
+    provider: 'safety-policy', disclaimer: '这是固定安全响应，普通角色互动已按风险等级受控。',
+    safety: { code: safety.code, mode: account.safety_mode }
+  });
+}
+
+async function createAsrJob(store, account, path, body, asrTranscriber, mediaStore, mediaEntitlementService) {
+  authorize(account, 'TRANSCRIBE_ASR', store);
+  if (typeof asrTranscriber !== 'function') throw apiError(503, 'ASR_NOT_ENABLED', '本地开发未显式启用 ASR');
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  const mimeType = requiredAsrMimeType(body?.mime_type);
+  const bytes = decodeAsrAudio(body?.audio_base64);
+  const job = {
+    job_id: store.next('asr'), account_id: account.account_id, character_id: conversation.character_id, conversation_id: conversation.conversation_id,
+    source_message_id: null, input_asset_id: null, entitlement_id: null, type: 'ASR', state: 'PENDING', attempts: 0, provider: 'tencent-asr', provider_request_id: null,
+    moderation_policy_version: null, result_asset_id: null, transcript_text: null, transcript_state: null, failure_code: null, created_at: new Date().toISOString()
+  };
+  store.mediaJobs.set(job.job_id, job);
+  await mediaStore.createPendingJob(job);
+  const reservedSeconds = estimateAudioSeconds(bytes.length);
+  let reservation = null;
+  if (mediaEntitlementService) {
+    try {
+      reservation = mediaEntitlementService.reserve({ accountId: account.account_id, jobId: job.job_id, capability: 'TRANSCRIBE_ASR', quantity: reservedSeconds });
+      job.entitlement_id = reservation.entitlement_id;
+    } catch (error) {
+      job.state = 'FAILED'; job.failure_code = error.code || 'ENTITLEMENT_RESERVE_FAILED';
+      await mediaStore.updateJob(job);
+      return accepted({ asr_job: publicAsrJob(job) });
+    }
+  }
+  try {
+    const assetId = store.next('med');
+    const persisted = await mediaStore.putAsrInput({ assetId, jobId: job.job_id, bytes, mimeType });
+    const inputAsset = {
+      asset_id: assetId, account_id: account.account_id, character_id: conversation.character_id, job_id: job.job_id, type: 'ASR_INPUT_AUDIO', state: 'AVAILABLE',
+      media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey,
+      provider: 'local-private-development-upload', provider_request_id: job.job_id, ai_generated: false, aigc_mark_version: 'not-applicable-user-input-development', created_at: new Date().toISOString(), deleted_at: null
+    };
+    store.mediaAssets.set(assetId, inputAsset);
+    job.input_asset_id = assetId;
+    job.state = 'RUNNING'; job.attempts = 1;
+    await mediaStore.updateJob(job);
+    const providerStartedAt = Date.now();
+    let result;
+    try {
+      result = await asrTranscriber({ bytes, mimeType, sessionId: job.job_id });
+      recordOperationMetric(store, { accountId: account.account_id, capability: 'ASR', provider: providerName(asrTranscriber, job.provider), modelVersion: providerModelVersion(asrTranscriber), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'COMPLETED' });
+    } catch (error) {
+      recordOperationMetric(store, { accountId: account.account_id, capability: 'ASR', provider: providerName(asrTranscriber, job.provider), modelVersion: providerModelVersion(asrTranscriber), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'FAILED' });
+      throw error;
+    }
+    job.provider_request_id = result.providerRequestId;
+    job.transcript_text = result.text;
+    job.transcript_state = 'PENDING_CONFIRMATION';
+    job.state = 'COMPLETED';
+    if (reservation) mediaEntitlementService.commit({ accountId: account.account_id, jobId: job.job_id, capability: 'TRANSCRIBE_ASR', quantity: reservedSeconds });
+    await mediaStore.updateJob(job);
+  } catch (error) {
+    job.state = 'FAILED'; job.failure_code = error.code || 'ASR_TRANSCRIPTION_FAILED';
+    releaseMediaEntitlement(mediaEntitlementService, job, 'TRANSCRIBE_ASR');
+    await mediaStore.updateJob(job);
+  }
+  return accepted({ asr_job: publicAsrJob(job) });
+}
+
+// 语音时长估算：所有录音入库前统一转 16k PCM16 单声道 WAV（=32KB/s，256kbps），
+// 按字节数/32000 折算秒数并向上取整。此前误按 32kbps 口径（bytes*8/32000），
+// 高估 8 倍，把试用 ASR 额度在真实 ~75 秒处打空（2026-09-14 根治，通话与异步
+// 语音消息共用同一口径）。供应商未返回精确时长前这是可审计的估算。
+function estimateAudioSeconds(byteLength) {
+  return Math.max(1, Math.ceil(byteLength / 32000));
+}
+
+function estimateTtsSeconds(text) {
+  return Math.max(1, Math.ceil(String(text).length / 4));
+}
+
+function releaseMediaEntitlement(service, job, capability) {
+  if (!service || !job.entitlement_id) return;
+  try { service.release({ accountId: job.account_id, jobId: job.job_id, capability }); }
+  catch { job.failure_code = 'ENTITLEMENT_RELEASE_FAILED'; }
+}
+
+function getAsrJob(store, account, path) {
+  const job = store.mediaJobs.get(path.split('/')[4]);
+  if (!job || job.account_id !== account.account_id || job.type !== 'ASR') throw apiError(404, 'RESOURCE_NOT_FOUND', '语音转写任务不存在');
+  return ok({ asr_job: publicAsrJob(job) });
+}
+
+async function confirmAsrJob(store, account, path, body, mediaStore) {
+  const job = store.mediaJobs.get(path.split('/')[4]);
+  if (!job || job.account_id !== account.account_id || job.type !== 'ASR') throw apiError(404, 'RESOURCE_NOT_FOUND', '语音转写任务不存在');
+  if (job.state !== 'COMPLETED' || job.transcript_state !== 'PENDING_CONFIRMATION') throw apiError(409, 'STATE_TRANSITION_INVALID', '当前转写不可确认');
+  job.transcript_text = requiredText(body?.text || job.transcript_text, 'text');
+  job.transcript_state = 'CONFIRMED';
+  job.state = 'CONFIRMED';
+  await mediaStore.updateJob(job);
+  const inputAsset = store.mediaAssets.get(job.input_asset_id);
+  let deletion = null;
+  if (inputAsset && inputAsset.account_id === account.account_id && inputAsset.state === 'AVAILABLE') {
+    deletion = await deleteMediaAsset(store, account, `/api/v1/media-assets/${inputAsset.asset_id}`, mediaStore);
+  }
+  return ok({ asr_job: publicAsrJob(job), input_audio_deletion: deletion && deletion.body.deletion_job });
+}
+
+// 情绪判断是一次 LLM 调用（自身超时 8s）；语音起播不等慢判断，超过此窗口
+// 即回退世界状态基线开始合成（emotion_source 如实记录，可审计）。
+const TTS_EMOTION_JUDGE_MAX_WAIT_MS = 1500;
+const ttsInFlight = new WeakMap();
+
+async function createTtsJob(store, account, path, ttsGenerator, textModerator, mediaStore, mediaEntitlementService, emotionJudge = null, { onAudioSegment, signal } = {}) {
+  authorize(account, 'SYNTHESIZE_TTS', store);
+  const source = ownAssistantMessage(store, account.account_id, path.split('/')[4]);
+  const conversation = ownConversation(store, account.account_id, source.conversation_id);
+  const gender = normalizePersonaGender(store.characters.get(conversation.character_id)?.persona?.gender);
+  let pending = ttsInFlight.get(store);
+  if (!pending) { pending = new Map(); ttsInFlight.set(store, pending); }
+  const key = `${account.account_id}:${source.message_id}:${gender}`;
+  // 多标签或预取与点击同时发生时只合成/扣费一次；加入者取终局资产完整重播。
+  if (pending.has(key)) return pending.get(key);
+  const operation = executeTtsJob(store, account, path, ttsGenerator, textModerator, mediaStore, mediaEntitlementService, emotionJudge, { onAudioSegment, signal });
+  pending.set(key, operation);
+  try { return await operation; }
+  finally { pending.delete(key); }
+}
+
+async function executeTtsJob(store, account, path, ttsGenerator, textModerator, mediaStore, mediaEntitlementService, emotionJudge = null, { onAudioSegment, signal } = {}) {
+  authorize(account, 'SYNTHESIZE_TTS', store);
+  if (typeof ttsGenerator !== 'function') throw apiError(503, 'TTS_NOT_ENABLED', '本地开发未显式启用 TTS');
+  const source = ownAssistantMessage(store, account.account_id, path.split('/')[4]);
+  const conversation = ownConversation(store, account.account_id, source.conversation_id);
+  // 音色随角色性别（用户在人格档案设定）：male→男声音色，female/未设定→默认音色。
+  const voiceGender = normalizePersonaGender(store.characters.get(conversation.character_id)?.persona?.gender);
+  // 同一条消息已有可用语音时直接复用：重播即点即响，不重复合成、不重复计费；
+  // 人格性别变了则按新音色重新合成。
+  const reusable = [...store.mediaJobs.values()].find((item) => item.type === 'TTS'
+    && item.source_message_id === source.message_id && item.state === 'COMPLETED'
+    && item.voice_gender === voiceGender && item.result_asset_id
+    && store.mediaAssets.get(item.result_asset_id)?.state === 'AVAILABLE');
+  if (reusable) return accepted({ tts_job: publicTtsJob(reusable) });
+  const voiceProfile = resolvedTtsVoiceProfile(ttsGenerator, voiceGender);
+  const worldState = source.world_state_id
+    ? { world_state_id: source.world_state_id, state_version: source.world_state_version }
+    : publicWorldState(currentWorldState(store, account.account_id, store.characters.get(conversation.character_id)));
+  const ttsConsistency = assessMultimodalConsistency({ sourceMessage: source, worldStateId: worldState.world_state_id, worldStateVersion: worldState.state_version, modality: 'tts' });
+  if (ttsConsistency.decision !== 'PASS') throw apiError(409, ttsConsistency.code, '语音与原回复的角色情境快照不一致');
+  // 语音只朗读台词：剥离（动作描写）与超长截断后的 tts_text 是审核、计费
+  // 与合成三条链路共用的口径。情绪基线取角色当前世界状态（P1 判断器可覆盖）。
+  const ttsText = truncateForTts(sanitizeTtsText(source.text));
+  const moodRecord = store.worldStates.get(conversation.character_id);
+  const baseEmotion = resolveEmotion(moodRecord?.mood_code);
+  const job = {
+    job_id: store.next('tts'), account_id: account.account_id, character_id: conversation.character_id, conversation_id: conversation.conversation_id,
+    source_message_id: source.message_id, entitlement_id: null, type: 'TTS', state: 'PENDING', attempts: 0, provider: 'tencent-tts', provider_request_id: null,
+    moderation_policy_version: null, result_asset_id: null, failure_code: null,
+    voice_id: voiceProfile.voice_id, voice_version: voiceProfile.voice_version, voice_gender: voiceGender, authorization_record_id: voiceProfile.authorization_record_id,
+    rights_review_id: voiceProfile.rights_review_id, rights_review_state: voiceProfile.rights_review_state,
+    world_state_id: worldState.world_state_id, world_state_version: worldState.state_version,
+    tts_text: ttsText, emotion_category: baseEmotion.category, emotion_intensity: baseEmotion.intensity,
+    emotion_source: moodRecord ? 'world_state_mood' : 'fallback_neutral', tts_speed: baseEmotion.speed,
+    created_at: new Date().toISOString()
+  };
+  store.mediaJobs.set(job.job_id, job);
+  await mediaStore.createPendingJob(job);
+  if (!ttsText) {
+    // 只有动作描写、没有可朗读台词：任务照常落审计链，但不烧审核调用、额度与供应商调用。
+    job.state = 'FAILED'; job.failure_code = 'TTS_TEXT_UNSUITABLE_FOR_SPEECH';
+    await mediaStore.updateJob(job);
+    return accepted({ tts_job: publicTtsJob(job), note: '这条回复只有动作描写，没有可朗读的台词。' });
+  }
+  // 审核与情绪判断互不依赖，并行执行：此前判断器（一次 LLM 调用 1-3s）
+  // 串行挡在合成之前，是起播延迟的最大单一来源。
+  const judgePromise = typeof emotionJudge === 'function'
+    ? emotionJudge({ text: ttsText }).catch(() => null)
+    : null;
+  if (typeof textModerator === 'function') {
+    try {
+      const moderation = await moderateTextWithMetric(store, account, textModerator, { text: ttsText, conversationId: conversation.conversation_id, direction: 'TTS_OUTPUT' });
+      if (!moderation || !['PASS', 'REVIEW', 'BLOCK'].includes(moderation.decision)) throw apiError(502, 'TEXT_MODERATION_RESPONSE_INVALID', '内容审核未返回有效决策');
+      job.moderation_policy_version = moderation.policyVersion;
+      if (moderation.decision !== 'PASS') {
+        job.state = 'BLOCKED'; job.failure_code = moderation.decision === 'BLOCK' ? 'TTS_OUTPUT_BLOCKED' : 'TTS_OUTPUT_REVIEW_REQUIRED';
+        await mediaStore.updateJob(job);
+        return accepted({ tts_job: publicTtsJob(job) });
+      }
+    } catch (error) {
+      job.state = 'FAILED'; job.failure_code = error.code || 'TTS_OUTPUT_MODERATION_FAILED';
+      await mediaStore.updateJob(job);
+      return accepted({ tts_job: publicTtsJob(job) });
+    }
+  }
+  // 语音额度：按文本长度预留秒数，成功按同口径提交，失败/拦截全额返还（PRD 3.5）。
+  const reservedSeconds = estimateTtsSeconds(ttsText);
+  if (mediaEntitlementService) {
+    try {
+      const reservation = mediaEntitlementService.reserve({ accountId: account.account_id, jobId: job.job_id, capability: 'SYNTHESIZE_TTS', quantity: reservedSeconds });
+      job.entitlement_id = reservation.entitlement_id;
+    } catch (error) {
+      job.state = 'FAILED'; job.failure_code = error.code || 'ENTITLEMENT_RESERVE_FAILED';
+      await mediaStore.updateJob(job);
+      return accepted({ tts_job: publicTtsJob(job), note: '角色语音额度不足；文字回复不受影响。' });
+    }
+  }
+  // P1：逐条情绪判断只覆盖合法枚举值；失败/非法输出/超过 1.5s 竞速窗口都
+  // 静默回退世界状态基线，语音流程不因判断器故障或慢响应失败。
+  if (judgePromise) {
+    let timer;
+    try {
+      const judged = await Promise.race([
+        judgePromise,
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), TTS_EMOTION_JUDGE_MAX_WAIT_MS); }),
+      ]);
+      if (isSupportedEmotionCategory(judged?.category)) {
+        const intensity = Number.isInteger(judged.intensity) && judged.intensity >= 50 && judged.intensity <= 200 ? judged.intensity : 100;
+        job.emotion_category = judged.category;
+        job.emotion_intensity = intensity;
+        job.emotion_source = 'model_judgement';
+        job.tts_speed = emotionSpeedHint(judged.category);
+      }
+    } catch { /* 判断器失败不阻断语音合成。 */ }
+    finally { clearTimeout(timer); }
+  }
+  job.state = 'RUNNING'; job.attempts = 1;
+  await mediaStore.updateJob(job);
+  const deliveredChunks = [];
+  const deliverAudio = (bytes) => {
+    const chunk = Buffer.from(bytes);
+    deliveredChunks.push(chunk);
+    onAudioSegment(chunk);
+  };
+  try {
+    const providerStartedAt = Date.now();
+    let result;
+    try {
+      if (signal?.aborted) throw apiError(499, 'TTS_STREAM_ABORTED', '语音播放已取消');
+      let streamed = false;
+      result = await ttsGenerator({ text: ttsText, sessionId: job.job_id, gender: voiceGender, emotion: job.emotion_category, intensity: job.emotion_intensity, speed: job.tts_speed,
+        signal, ...(onAudioSegment ? { onAudioSegment: (bytes) => { if (!signal?.aborted) { streamed = true; deliverAudio(bytes); } } } : {}) });
+      if (signal?.aborted) throw apiError(499, 'TTS_STREAM_ABORTED', '语音播放已取消');
+      if (onAudioSegment && !streamed) deliverAudio(result.asset.bytes);
+      recordOperationMetric(store, { accountId: account.account_id, capability: 'TTS', provider: providerName(ttsGenerator, job.provider), modelVersion: providerModelVersion(ttsGenerator, voiceProfile.voice_version), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'COMPLETED' });
+    } catch (error) {
+      recordOperationMetric(store, { accountId: account.account_id, capability: 'TTS', provider: providerName(ttsGenerator, job.provider), modelVersion: providerModelVersion(ttsGenerator, voiceProfile.voice_version), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'FAILED' });
+      throw error;
+    }
+    const assetId = store.next('med');
+    const persisted = await mediaStore.putAudio({ assetId, jobId: job.job_id, bytes: result.asset.bytes, mimeType: result.asset.mimeType });
+    const asset = {
+      asset_id: assetId, account_id: account.account_id, character_id: conversation.character_id, job_id: job.job_id, type: 'TTS_AUDIO', state: 'AVAILABLE',
+      media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey,
+      provider: 'tencent-tts', provider_request_id: result.providerRequestId, ai_generated: true, aigc_mark_version: AIGC_MARK_VERSION_AUDIO, created_at: new Date().toISOString(), deleted_at: null
+    };
+    store.mediaAssets.set(asset.asset_id, asset);
+    job.state = 'COMPLETED'; job.provider_request_id = result.providerRequestId; job.result_asset_id = asset.asset_id;
+    if (mediaEntitlementService) mediaEntitlementService.commit({ accountId: account.account_id, jobId: job.job_id, capability: 'SYNTHESIZE_TTS', quantity: reservedSeconds });
+    await mediaStore.updateJob(job);
+  } catch (error) {
+    job.state = 'FAILED'; job.failure_code = error.code || 'TTS_GENERATION_FAILED';
+    if (mediaEntitlementService && deliveredChunks.length > 0) {
+      const quantity = Math.min(reservedSeconds, Math.max(1, Math.ceil(mp3DurationSeconds(Buffer.concat(deliveredChunks)))));
+      mediaEntitlementService.commit({ accountId: account.account_id, jobId: job.job_id, capability: 'SYNTHESIZE_TTS', quantity });
+    } else releaseMediaEntitlement(mediaEntitlementService, job, 'SYNTHESIZE_TTS');
+    await mediaStore.updateJob(job);
+  }
+  return accepted({ tts_job: publicTtsJob(job) });
+}
+
+function getTtsJob(store, account, path) {
+  const job = store.mediaJobs.get(path.split('/')[4]);
+  if (!job || job.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '语音任务不存在');
+  return ok({ tts_job: publicTtsJob(job) });
+}
+
+async function createReferenceImage(store, account, path, body, imageModerator, imageStore) {
+  authorize(account, 'GENERATE_IMAGE', store);
+  requireImagePipeline(imageModerator, imageStore);
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  if (body?.user_confirms_image_rights !== true) throw apiError(400, 'VALIDATION_ERROR', '必须确认拥有或已获图片使用授权');
+  const mimeType = requiredImageMimeType(body?.mime_type);
+  const bytes = decodeImage(body?.image_base64);
+  const asset = {
+    asset_id: store.next('med'), account_id: account.account_id, character_id: character.character_id, job_id: null,
+    type: 'REFERENCE_IMAGE', state: 'PENDING_MODERATION', confirmation_state: 'PENDING', media_type: 'IMAGE', mime_type: mimeType,
+    byte_length: null, checksum: null, object_key: null, provider: 'user-upload-private-cos', provider_request_id: null,
+    rights_review_id: null, ai_generated: false, aigc_mark_version: 'not-applicable-user-input', created_at: new Date().toISOString(), deleted_at: null
+  };
+  store.mediaAssets.set(asset.asset_id, asset);
+  try {
+    const persisted = await imageStore.putImage({ assetId: asset.asset_id, bytes, mimeType });
+    Object.assign(asset, { object_key: persisted.objectKey, checksum: persisted.checksum, byte_length: persisted.byteLength });
+    const moderation = await moderateImageWithMetric(store, account, imageModerator, { fileUrl: await imageStore.createModerationUrl(asset.object_key), dataId: `reference-${asset.asset_id}` });
+    asset.provider_request_id = moderation.providerRequestId;
+    asset.moderation_policy_version = moderation.policyVersion;
+    if (moderation.decision === 'PASS') {
+      // IMS decides content safety, not copyright, portrait, or IP rights.
+      // Keep the object private and unusable for generation until a separate
+      // approved rights review is recorded by an authorized review service.
+      const declarationVersion = optionalShortText(body?.rights_declaration_version || 'reference-image-rights-v1', 'rights_declaration_version', 64);
+      const rightsReview = {
+        review_id: store.next('crr'), account_id: account.account_id, subject_type: 'REFERENCE_IMAGE', subject_ref: asset.asset_id,
+        declaration_version: declarationVersion, risk_codes: ['MANUAL_RIGHTS_REVIEW_REQUIRED'], state: 'REVIEW_REQUIRED', reviewer_id: null,
+        decision_reason: '本地开发未配置参考图人工权利审核队列；素材保持私有隔离。', created_at: asset.created_at, updated_at: new Date().toISOString()
+      };
+      asset.state = 'REVIEW_REQUIRED';
+      asset.confirmation_state = 'USER_CONFIRMED';
+      asset.rights_review_id = rightsReview.review_id;
+      store.contentRightsReviews.set(rightsReview.review_id, rightsReview);
+      return created({ media_asset: publicMediaAsset(asset), moderation: publicModeration(moderation), content_rights_review: publicContentRightsReview(rightsReview) });
+    } else {
+      asset.state = moderation.decision === 'BLOCK' ? 'BLOCKED' : 'REVIEW_REQUIRED';
+      asset.confirmation_state = 'REJECTED';
+      await imageStore.deleteAsset(asset.object_key);
+    }
+    return created({ media_asset: publicMediaAsset(asset), moderation: publicModeration(moderation) });
+  } catch (error) {
+    asset.state = 'FAILED';
+    asset.failure_code = error.code || 'REFERENCE_IMAGE_PROCESSING_FAILED';
+    if (asset.object_key) await safeDeleteImage(imageStore, asset.object_key);
+    throw error;
+  }
+}
+
+async function createContextImage(store, account, path, body, imageModerator, imageStore) {
+  authorize(account, 'SEND_MESSAGE', store);
+  requireImagePipeline(imageModerator, imageStore);
+  const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
+  requireOpenConversation(conversation);
+  if (body?.user_confirms_upload_rights !== true) throw apiError(400, 'VALIDATION_ERROR', '必须确认拥有或已获图片使用授权');
+  const mimeType = requiredImageMimeType(body?.mime_type);
+  const inspected = inspectContextImage(decodeImage(body?.image_base64, 8 * 1024 * 1024), mimeType);
+  const asset = {
+    asset_id: store.next('med'), account_id: account.account_id, character_id: conversation.character_id,
+    conversation_id: conversation.conversation_id, message_id: null, job_id: null,
+    type: 'USER_CONTEXT_IMAGE', state: 'PENDING_MODERATION', confirmation_state: 'USER_CONFIRMED',
+    media_type: 'IMAGE', mime_type: inspected.mimeType, width: inspected.width, height: inspected.height,
+    metadata_stripped: inspected.metadataStripped, byte_length: null, checksum: null, object_key: null,
+    provider: 'user-upload-private-cos', provider_request_id: null, rights_review_id: null,
+    ai_generated: false, aigc_mark_version: 'not-applicable-user-input', created_at: new Date().toISOString(), deleted_at: null
+  };
+  store.mediaAssets.set(asset.asset_id, asset);
+  try {
+    const persisted = await imageStore.putImage({ assetId: asset.asset_id, bytes: inspected.bytes, mimeType: inspected.mimeType });
+    Object.assign(asset, { object_key: persisted.objectKey, checksum: persisted.checksum, byte_length: persisted.byteLength });
+    const moderation = await moderateImageWithMetric(store, account, imageModerator, { fileUrl: await imageStore.createModerationUrl(asset.object_key), dataId: `context-${asset.asset_id}` });
+    asset.provider_request_id = moderation.providerRequestId;
+    asset.moderation_policy_version = moderation.policyVersion;
+    if (moderation.decision === 'PASS') asset.state = 'AVAILABLE';
+    else {
+      asset.state = moderation.decision === 'BLOCK' ? 'BLOCKED' : 'REVIEW_REQUIRED';
+      await imageStore.deleteAsset(asset.object_key);
+      asset.object_key = null;
+    }
+    return created({ media_asset: publicMediaAsset(asset), moderation: publicModeration(moderation) });
+  } catch (error) {
+    asset.state = 'FAILED'; asset.failure_code = error.code || 'CONTEXT_IMAGE_PROCESSING_FAILED';
+    if (asset.object_key) await safeDeleteImage(imageStore, asset.object_key);
+    throw error;
+  }
+}
+
+function requestedContextImageIds(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 5) throw apiError(400, 'VALIDATION_ERROR', 'attachments 必须是不超过 5 项的数组');
+  const ids = value.map((entry) => {
+    if (!entry || entry.purpose !== 'CONTEXT_IMAGE' || typeof entry.asset_id !== 'string' || !entry.asset_id) throw apiError(400, 'VALIDATION_ERROR', '图片附件合同无效');
+    return entry.asset_id;
+  });
+  if (new Set(ids).size !== ids.length) throw apiError(400, 'VALIDATION_ERROR', '图片附件不能重复');
+  return ids;
+}
+
+async function resolveContextImages(store, account, conversation, assetIds, imageStore) {
+  if (assetIds.length === 0) return [];
+  if (!imageStore || typeof imageStore.readImage !== 'function') throw apiError(503, 'CONTEXT_IMAGE_STORAGE_UNAVAILABLE', '图片私有存储不可用');
+  const images = [];
+  for (const assetId of assetIds) {
+    const asset = store.mediaAssets.get(assetId);
+    // Deliberately return the same denial for cross-account/cross-conversation IDs.
+    if (!asset || asset.account_id !== account.account_id || asset.conversation_id !== conversation.conversation_id || asset.type !== 'USER_CONTEXT_IMAGE') throw apiError(403, 'CONTEXT_IMAGE_REFERENCE_FORBIDDEN', '图片附件不属于当前账户和会话');
+    if (asset.state !== 'AVAILABLE' || !asset.object_key) throw apiError(409, 'CONTEXT_IMAGE_NOT_AVAILABLE', '图片尚未审核通过或已删除');
+    if (asset.message_id) throw apiError(409, 'CONTEXT_IMAGE_ALREADY_ATTACHED', '图片已用于一条消息');
+    const bytes = await imageStore.readImage(asset.object_key);
+    images.push({ asset_id: asset.asset_id, mime_type: asset.mime_type, data_url: `data:${asset.mime_type};base64,${bytes.toString('base64')}` });
+  }
+  return images;
+}
+
+function listReferenceImages(store, account, path) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  const mediaAssets = [...store.mediaAssets.values()]
+    .filter((asset) => asset.account_id === account.account_id && asset.character_id === character.character_id && asset.type === 'REFERENCE_IMAGE' && asset.state !== 'DELETED')
+    .sort((left, right) => String(right.created_at).localeCompare(String(left.created_at)))
+    .map((asset) => publicReferenceImage(store, asset));
+  return ok({ media_assets: mediaAssets });
+}
+
+async function createImageJob(store, account, path, body, imageGenerator, imageStore, imageEntitlementService) {
+  authorize(account, 'GENERATE_IMAGE', store);
+  if (!imageGenerator || typeof imageGenerator.generateScene !== 'function' || !imageStore || typeof imageStore.createModerationUrl !== 'function') throw apiError(503, 'IMAGE_GENERATION_NOT_ENABLED', '本地开发未显式启用图片链路');
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  const referenceAsset = ownMediaAsset(store, account.account_id, body?.reference_asset_id);
+  if (referenceAsset.character_id !== character.character_id || referenceAsset.type !== 'REFERENCE_IMAGE' || referenceAsset.confirmation_state !== 'USER_CONFIRMED') {
+    throw apiError(409, 'REFERENCE_IMAGE_NOT_CONFIRMED', '必须使用当前角色已确认的参考立绘');
+  }
+  const rightsReview = referenceAsset.rights_review_id ? store.contentRightsReviews.get(referenceAsset.rights_review_id) : null;
+  if (!rightsReview || rightsReview.account_id !== account.account_id || rightsReview.subject_type !== 'REFERENCE_IMAGE' || rightsReview.subject_ref !== referenceAsset.asset_id || rightsReview.state !== 'APPROVED') {
+    throw apiError(409, 'REFERENCE_IMAGE_RIGHTS_REVIEW_REQUIRED', '参考立绘尚未通过独立权利审核');
+  }
+  if (referenceAsset.state !== 'AVAILABLE') throw apiError(409, 'REFERENCE_IMAGE_NOT_CONFIRMED', '参考立绘当前不可用于生成');
+  if (typeof body?.source_message_id !== 'string' || !body.source_message_id.trim()) {
+    throw apiError(400, 'IMAGE_SOURCE_MESSAGE_REQUIRED', '创建图片必须关联一条助手回复');
+  }
+  const sourceMessage = ownAssistantMessage(store, account.account_id, body.source_message_id);
+  if (sourceMessage.conversation_id && store.conversations.get(sourceMessage.conversation_id)?.character_id !== character.character_id) {
+    throw apiError(409, 'IMAGE_SOURCE_CHARACTER_MISMATCH', '图片来源消息不属于当前角色');
+  }
+  // Freeze the short-lived state before reserving entitlement or submitting to
+  // the provider. Later user changes must never rewrite an already accepted job.
+  const sourceWorldState = worldStateSnapshot(store, sourceMessage.world_state_id, sourceMessage.world_state_version);
+  if (!sourceWorldState || sourceWorldState.character_id !== character.character_id) {
+    throw apiError(409, 'MULTIMODAL_SOURCE_SNAPSHOT_MISSING', '图片来源回复的情境快照不可用');
+  }
+  const worldState = publicWorldState(sourceWorldState);
+  const imageConsistency = assessMultimodalConsistency({ sourceMessage, worldStateId: worldState.world_state_id, worldStateVersion: worldState.state_version, modality: 'image' });
+  if (imageConsistency.decision !== 'PASS') throw apiError(409, imageConsistency.code, '图片与来源回复的角色情境快照不一致');
+  const job = {
+    job_id: store.next('img'), account_id: account.account_id, character_id: character.character_id, reference_asset_id: referenceAsset.asset_id, source_message_id: sourceMessage.message_id,
+    type: 'IMAGE_GENERATION', state: 'PENDING', attempts: 0, provider: 'tencent-hunyuan', provider_request_id: null, provider_job_id: null, entitlement_id: null,
+    moderation_policy_version: null, result_asset_id: null, failure_code: null, provider_error_code: null,
+    world_state_id: worldState.world_state_id, world_state_version: worldState.state_version, scene_contract: null, created_at: new Date().toISOString()
+  };
+  store.mediaJobs.set(job.job_id, job);
+  if (imageEntitlementService) {
+    try {
+      const reservation = imageEntitlementService.reserveImage({ accountId: account.account_id, jobId: job.job_id });
+      job.entitlement_id = reservation.entitlement_id;
+    } catch (error) {
+      job.state = 'FAILED';
+      job.failure_code = error.code || 'ENTITLEMENT_RESERVE_FAILED';
+      return accepted({ image_job: publicImageJob(job) });
+    }
+  }
+  try {
+    const providerStartedAt = Date.now();
+    let result;
+    try {
+      result = await imageGenerator.generateScene({
+        character, referenceAsset, sourceMessage, scene: body?.scene, confirmedAssets: activeAssets(store, account.account_id), worldState,
+        referenceImageUrl: await imageStore.createModerationUrl(referenceAsset.object_key), style: body?.style, resolution: body?.resolution
+      });
+      recordOperationMetric(store, { accountId: account.account_id, capability: 'IMAGE_GENERATION', provider: providerName(imageGenerator, job.provider), modelVersion: providerModelVersion(imageGenerator), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'COMPLETED' });
+    } catch (error) {
+      recordOperationMetric(store, { accountId: account.account_id, capability: 'IMAGE_GENERATION', provider: providerName(imageGenerator, job.provider), modelVersion: providerModelVersion(imageGenerator), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'FAILED' });
+      throw error;
+    }
+    job.attempts = 1;
+    job.provider_request_id = result.providerRequestId;
+    job.provider_job_id = result.asset.provider_job_id;
+    job.scene_contract = result.sceneContract;
+  } catch (error) {
+    job.state = 'FAILED';
+    job.failure_code = error.code || 'IMAGE_GENERATION_SUBMIT_FAILED';
+    job.provider_error_code = safeProviderErrorCode(error);
+    releaseImageEntitlement(job, account, imageEntitlementService);
+  }
+  return accepted({ image_job: publicImageJob(job) });
+}
+
+async function refreshImageJob(store, account, path, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService) {
+  authorize(account, 'GENERATE_IMAGE', store);
+  requireImagePipeline(imageModerator, imageStore);
+  if (!imageGenerator || typeof imageGenerator.query !== 'function' || typeof imageResultFetcher !== 'function') throw apiError(503, 'IMAGE_GENERATION_NOT_ENABLED', '本地开发未显式启用图片链路');
+  const job = ownImageJob(store, account.account_id, path.split('/')[4]);
+  // 状态推进与后台 Worker 共用同一状态机（./domain/image-job-advance.js）；
+  // 本路由保留为用户手动刷新的兜底入口。
+  await advanceImageJob(store, account, job, { imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService });
+  return accepted({ image_job: publicImageJob(job) });
+}
+
+function getImageJob(store, account, path) { return ok({ image_job: publicImageJob(ownImageJob(store, account.account_id, path.split('/')[4])) }); }
+
+function getMediaAsset(store, account, path) {
+  const asset = store.mediaAssets.get(path.split('/')[4]);
+  if (!asset || asset.account_id !== account.account_id || asset.state !== 'AVAILABLE') throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在');
+  return ok({ media_asset: publicMediaAsset(asset) });
+}
+
+async function getMediaAssetContent(store, account, path, mediaStore, imageStore) {
+  const asset = store.mediaAssets.get(path.split('/')[4]);
+  if (!asset || asset.account_id !== account.account_id || asset.state !== 'AVAILABLE') throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在');
+  try {
+    if (asset.type === 'TTS_AUDIO' && asset.mime_type === 'audio/mpeg') {
+      const raw = await mediaStore.readTtsAudio(asset.object_key);
+      return { status: 200, binary: tagWithAigcMetadata(raw), contentType: 'audio/mpeg', filename: `${asset.asset_id}.mp3`, aigcLabel: AIGC_MARK_VERSION_AUDIO };
+    }
+    if (asset.type === 'USER_CONTEXT_IMAGE' && ['image/jpeg', 'image/png', 'image/webp'].includes(asset.mime_type) && imageStore && typeof imageStore.readImage === 'function') {
+      const raw = await imageStore.readImage(asset.object_key);
+      return { status: 200, binary: raw, contentType: asset.mime_type, filename: `${asset.asset_id}.${asset.mime_type.split('/')[1]}` };
+    }
+    if (asset.type === 'SCENE_IMAGE' && ['image/jpeg', 'image/png', 'image/webp'].includes(asset.mime_type) && imageStore && typeof imageStore.readImage === 'function') {
+      const raw = await imageStore.readImage(asset.object_key);
+      // AIGC 隐式标识（P1-7）：PNG tEXt / JPEG COM 在交付时注入；WebP 容器
+      // 无轻量注释位，开发链路如实不做字节级隐式标识，仅保留响应头与资产元数据。
+      // 字节与声明的格式不符时回退原字节并在响应头如实标注 unlabeled——
+      // 标识失败不得阻断用户下载，也不得伪装成已标识。
+      let labeled = raw;
+      let label = AIGC_MARK_VERSION_IMAGE;
+      try {
+        if (asset.mime_type === 'image/png') labeled = tagPngWithAigcMetadata(raw);
+        else if (asset.mime_type === 'image/jpeg') labeled = tagJpegWithAigcMetadata(raw);
+        else label = `${AIGC_MARK_VERSION_IMAGE}-webp-passthrough`;
+      } catch {
+        labeled = raw;
+        label = `${AIGC_MARK_VERSION_IMAGE}-unlabeled-invalid-bytes`;
+      }
+      return { status: 200, binary: labeled, contentType: asset.mime_type, filename: `${asset.asset_id}.${asset.mime_type.split('/')[1]}`, aigcLabel: label };
+    }
+  } catch {
+    throw apiError(404, 'MEDIA_CONTENT_UNAVAILABLE', '媒体内容不可用');
+  }
+  throw apiError(404, 'MEDIA_CONTENT_UNAVAILABLE', '媒体内容不可用');
+}
+
+async function deleteMediaAsset(store, account, path, mediaStore, imageStore) {
+  const asset = store.mediaAssets.get(path.split('/')[4]);
+  if (!asset || asset.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在');
+  if (asset.state === 'DELETED') return ok({ media_asset: publicMediaAsset(asset), deletion_job: [...store.deletionJobs.values()].find((job) => job.asset_id === asset.asset_id) });
+  asset.state = 'DELETED'; asset.deleted_at = new Date().toISOString(); account.revocation_epoch += 1;
+  const privateStore = asset.media_type === 'IMAGE' ? imageStore : mediaStore;
+  // Image assets always use the separate COS-only image pipeline. Media assets
+  // can use either the local development vault or the explicit COS media store.
+  const isCosPrivateStore = asset.media_type === 'IMAGE' || privateStore?.storageKind === 'COS_PRIVATE';
+  const objectLocation = isCosPrivateStore ? 'COS 私有媒体对象' : '本地私有媒体对象';
+  const deletionJob = { deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: asset.asset_id, scope: 'MEDIA', state: 'ONLINE_DISABLED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'PENDING_DEVELOPMENT', created_at: asset.deleted_at, note: `${objectLocation}待删除。` };
+  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
+  // 对象级删除账本：无论成败逐目标留痕，供删除回执与恢复演练重放使用。
+  registerDeletionTargets(store, deletionJob, [{ target_type: 'MEDIA_OBJECT', target_ref: asset.asset_id }], asset.deleted_at);
+  try {
+    if (!privateStore || typeof privateStore.deleteAsset !== 'function') throw new Error('Private media store is unavailable');
+    await privateStore.deleteAsset(asset.object_key);
+    deletionJob.state = 'COMPLETED';
+    deletionJob.physical_cleanup_state = isCosPrivateStore ? 'COS_PRIVATE_OBJECT_DELETED' : 'LOCAL_PRIVATE_OBJECT_DELETED';
+    deletionJob.note = `${objectLocation}已删除；不构成生产存储、备份或供应商删除证明。`;
+    completeDeletionTarget(store, deletionJob, 'MEDIA_OBJECT', asset.asset_id, { object_key: asset.object_key, deleted_at: new Date().toISOString() });
+  } catch (error) {
+    deletionJob.physical_cleanup_state = 'DELETE_FAILED_DEVELOPMENT';
+    deletionJob.note = '本地私有媒体对象删除失败，需重试；未声称物理删除完成。';
+    failDeletionTarget(store, deletionJob, 'MEDIA_OBJECT', asset.asset_id, error.message);
+  }
+  return ok({ media_asset: publicMediaAsset(asset), deletion_job: deletionJob, deletion_receipt: deletionReceipt(store, deletionJob), revocation_epoch: account.revocation_epoch });
+}
+
+// ---- 结构化偏好档案（沉淀方向一）：确定性注入的称呼/雷区/作息/风格规则 ----
+// 与自由文本关系资产的本质区别：这些规则每次回复 100% 注入提示词（构建于
+// buildMessages 的 preference-data 段），不参与记忆召回竞争、不依赖检索命中。
+const PREFERENCE_TEXT_MAX = 40;
+const PREFERENCE_TABOO_MAX = 20;
+function emptyPreferences() {
+  return { address_terms: { character_to_user: null, user_to_character: null }, taboos: [], schedule: { sleep_at: null, wake_at: null }, style: { reply_length: null, emoji_enabled: null } };
+}
+function sanitizePreferences(input) {
+  if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) throw apiError(400, 'VALIDATION_ERROR', 'preferences 必须是对象');
+  const preferences = emptyPreferences();
+  const address = input.address_terms ?? {};
+  if (typeof address !== 'object' || Array.isArray(address)) throw apiError(400, 'VALIDATION_ERROR', 'address_terms 必须是对象');
+  for (const field of ['character_to_user', 'user_to_character']) {
+    const value = address[field];
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string' || !value.trim() || value.trim().length > PREFERENCE_TEXT_MAX) throw apiError(400, 'VALIDATION_ERROR', `address_terms.${field} 必须是不超过 ${PREFERENCE_TEXT_MAX} 字的非空字符串`);
+    preferences.address_terms[field] = value.trim();
+  }
+  if (input.taboos !== undefined && input.taboos !== null) {
+    if (!Array.isArray(input.taboos) || input.taboos.length > PREFERENCE_TABOO_MAX) throw apiError(400, 'VALIDATION_ERROR', `taboos 必须是不超过 ${PREFERENCE_TABOO_MAX} 条的字符串数组`);
+    for (const item of input.taboos) {
+      if (typeof item !== 'string' || !item.trim() || item.trim().length > PREFERENCE_TEXT_MAX) throw apiError(400, 'VALIDATION_ERROR', `taboos 每项必须是不超过 ${PREFERENCE_TEXT_MAX} 字的非空字符串`);
+      preferences.taboos.push(item.trim());
+    }
+  }
+  const schedule = input.schedule ?? {};
+  if (typeof schedule !== 'object' || Array.isArray(schedule)) throw apiError(400, 'VALIDATION_ERROR', 'schedule 必须是对象');
+  for (const field of ['sleep_at', 'wake_at']) {
+    const value = schedule[field];
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) throw apiError(400, 'VALIDATION_ERROR', `schedule.${field} 必须是 HH:MM 格式`);
+    preferences.schedule[field] = value;
+  }
+  const style = input.style ?? {};
+  if (typeof style !== 'object' || Array.isArray(style)) throw apiError(400, 'VALIDATION_ERROR', 'style 必须是对象');
+  if (style.reply_length !== undefined && style.reply_length !== null && !['short', 'balanced'].includes(style.reply_length)) throw apiError(400, 'VALIDATION_ERROR', 'style.reply_length 只能是 short 或 balanced');
+  if (style.reply_length) preferences.style.reply_length = style.reply_length;
+  if (style.emoji_enabled !== undefined && style.emoji_enabled !== null) preferences.style.emoji_enabled = Boolean(style.emoji_enabled);
+  return preferences;
+}
+function publicPreferences(record) {
+  const base = emptyPreferences();
+  return {
+    address_terms: { ...base.address_terms, ...(record.address_terms ?? {}) },
+    taboos: [...(record.taboos ?? [])],
+    schedule: { ...base.schedule, ...(record.schedule ?? {}) },
+    style: { ...base.style, ...(record.style ?? {}) },
+    version: record.version ?? 1, updated_at: record.updated_at ?? null
+  };
+}
+function publicPreferencesOrNull(record) { return record ? publicPreferences(record) : null; }
+function getPreferences(store, account, path) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  const record = store.userPreferences?.get(`${account.account_id}:${character.character_id}`);
+  return ok({ preferences: record ? publicPreferences(record) : emptyPreferences() });
+}
+function updatePreferences(store, account, path, body) {
+  const character = ownCharacter(store, account.account_id, path.split('/')[4]);
+  const key = `${account.account_id}:${character.character_id}`;
+  const record = store.userPreferences.get(key) ?? { account_id: account.account_id, character_id: character.character_id, ...emptyPreferences(), version: 0 };
+  Object.assign(record, sanitizePreferences(body?.preferences ?? body), { version: (record.version ?? 0) + 1, updated_at: new Date().toISOString() });
+  store.userPreferences.set(key, record);
+  return ok({ preferences: publicPreferences(record) });
+}
+
+function resolveCandidate(store, account, path, body, context = null) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const parts = path.split('/');
+  const candidate = ownCandidate(store, account.account_id, parts[4]);
+  const proposedFactKey = candidate.normalized_value?.fact_key;
+  const action = parts[5];
+  if (action === 'undo-reject') {
+    if (candidate.state !== 'REJECTED') throw apiError(409, 'STATE_TRANSITION_INVALID', '仅刚刚拒绝的候选记忆可撤销');
+    if (body?.expected_version !== candidate.version) throw apiError(409, 'VERSION_CONFLICT', '候选记忆版本冲突');
+    if (!candidate.rejection_undo_until || Date.now() > new Date(candidate.rejection_undo_until).getTime()) throw apiError(409, 'MEMORY_REJECTION_UNDO_EXPIRED', '撤销窗口已结束');
+    candidate.state = 'CANDIDATE'; candidate.version += 1; candidate.rejected_at = null; candidate.rejection_undo_until = null;
+    return ok({ candidate });
+  }
+  if (candidate.state !== 'CANDIDATE') throw apiError(409, 'STATE_TRANSITION_INVALID', '候选记忆已处理');
+  if (new Date(candidate.expires_at).getTime() <= Date.now()) { candidate.state = 'EXPIRED'; throw apiError(409, 'STATE_TRANSITION_INVALID', '候选记忆已过期'); }
+  if (action === 'reject') {
+    const rejectedAt = new Date();
+    candidate.state = 'REJECTED'; candidate.version += 1; candidate.rejected_at = rejectedAt.toISOString();
+    candidate.rejection_undo_until = new Date(rejectedAt.getTime() + 30_000).toISOString();
+    return ok({ candidate, undo_until: candidate.rejection_undo_until });
+  }
+  if (body.expected_version !== candidate.version) throw apiError(409, 'VERSION_CONFLICT', '候选记忆版本冲突');
+  const revisionTarget = candidate.v3_revision ? currentRevisionTarget(store, candidate) : null;
+  if (candidate.v3_revision && (!revisionTarget || body.accept_revision !== true)) {
+    throw apiError(409, 'MEMORY_REVISION_CHANGED', '修订来源已变化或尚未确认替换，请重新查看回忆');
+  }
+  if (candidate.type === 'SKILL') {
+    // 高光沉淀（方向二）：确认行为模式 = 聚合进 persona 下一版本的
+    // example_behaviors（复用"本人编辑即生效"管线），超上限淘汰最旧一条。
+    if (action === 'confirm-edited') candidate.display_text = requiredText(body.display_text, 'display_text').slice(0, SKILL_PATTERN_MAX);
+    const character = ownCharacter(store, account.account_id, candidate.character_id);
+    const currentBehaviors = Array.isArray(character.persona?.example_behaviors) ? character.persona.example_behaviors : [];
+    const replacedOldest = currentBehaviors.length >= SKILL_EXAMPLE_CAP;
+    const nextBehaviors = [...currentBehaviors, candidate.display_text].slice(-SKILL_EXAMPLE_CAP);
+    const result = createPersonaDraft(store, account, `/api/v1/characters/${candidate.character_id}/persona-versions`, { expected_version: character.version, persona: { ...(character.persona ?? {}), example_behaviors: nextBehaviors }, note: `高光沉淀（候选 ${candidate.candidate_id}）` });
+    candidate.state = 'CONFIRMED'; candidate.version += 1;
+    return created({ candidate, persona_version: result.body.persona_version, character: result.body.character, note: replacedOldest ? `示例行为已达 ${SKILL_EXAMPLE_CAP} 条上限，最早的一条已被替换。` : undefined });
+  }
+  if (candidate.type === 'life_event') {
+    // 生活事件候选（六项能力 A1）：确认即固化受控字段 + 建资产 + 写事件投影
+    // （life-event-service 是投影唯一写者）。confirm-edited 必须提交完整的
+    // body.life_event 字段集——不允许只改展示文本而留下旧时间。
+    let editedFields = null;
+    if (action === 'confirm-edited') {
+      if (!body?.life_event || typeof body.life_event !== 'object' || Array.isArray(body.life_event)) {
+        throw apiError(400, 'VALIDATION_ERROR', 'confirm-edited 需要完整的 life_event 字段集', { missing_fields: ['life_event'] });
+      }
+      editedFields = body.life_event;
+    }
+    const confirmed = confirmLifeEventFromCandidate({ store, account, candidate, editedFields, now: new Date() });
+    candidate.state = editedFields === null ? 'CONFIRMED' : 'CONFIRMED_EDITED';
+    if (editedFields !== null) {
+      candidate.display_text = confirmed.asset.display_text;
+      candidate.normalized_value = confirmed.asset.value;
+    }
+    candidate.version += 1;
+    // A3：事件确认成功路径上急切建卡片身份行（一源一卡幂等；READING 类事件
+    // 走 READING_LOG_V1，其余 EVENT_V1）。ARTIFACT_CARDS 关闭时不产卡。
+    let card = null;
+    if (context && devFlagOn(context, 'ARTIFACT_CARDS', account.account_id)) {
+      card = publicArtifactCard(ensureArtifactCard({
+        store, accountId: account.account_id, characterId: confirmed.event.character_id,
+        type: confirmed.event.event_kind === 'READING' ? 'READING_LOG_V1' : 'EVENT_V1',
+        sourceType: 'LIFE_EVENT', sourceId: confirmed.event.event_id, sourceVersion: confirmed.event.version,
+        now: new Date()
+      }));
+    }
+    // 确认生活事件不默认创建提醒（主动关心属 A2 跟进调度，须另行显式开启）。
+    return created({ candidate, asset: confirmed.asset, event: confirmed.event, card });
+  }
+  if (action === 'confirm-edited') {
+    candidate.display_text = requiredText(body.display_text, 'display_text');
+    candidate.normalized_value = body.normalized_value || { text: candidate.display_text };
+    candidate.state = 'CONFIRMED_EDITED';
+  } else {
+    candidate.state = 'CONFIRMED';
+  }
+  candidate.version += 1;
+  const asset = { asset_id: store.next('ras'), account_id: account.account_id, character_id: candidate.character_id, type: candidate.type, value: candidate.normalized_value, display_text: candidate.display_text, state: 'ACTIVE', version: 1, index_state: 'PENDING', origin: 'USER_CONFIRMED', source_candidate_id: candidate.candidate_id, created_at: new Date().toISOString() };
+  if (revisionTarget) {
+    asset.type = revisionTarget.type;
+    asset.supersedes_asset_id = revisionTarget.asset_id;
+    revisionTarget.state = 'SUPERSEDED';
+    revisionTarget.superseded_by = asset.asset_id;
+    invalidateAssetEmbedding(store, revisionTarget.asset_id, 'memory superseded by explicit revision confirmation');
+  }
+  // Confirming a new value explicitly replaces only conflicting automatic
+  // entries. Confirmed assets are never silently overwritten.
+  const factKey = proposedFactKey || asset.value?.fact_key;
+  if (factKey) for (const previous of store.assets.values()) {
+    if (previous.account_id !== account.account_id || previous.character_id !== candidate.character_id || previous.origin !== 'AUTOMATIC' || previous.state !== 'ACTIVE' || previous.value?.fact_key !== factKey) continue;
+    previous.state = 'SUPERSEDED'; previous.superseded_by = asset.asset_id;
+    invalidateAssetEmbedding(store, previous.asset_id, 'automatic memory superseded by user confirmation');
+  }
+  store.assets.set(asset.asset_id, asset);
+  // 技术设计 6.3.2/8.5：确认响应返回 index_state=PENDING；异步建索引就绪后变 READY，
+  // 未就绪期间该资产仍以确定性词法召回参与上下文（不得丢失召回）。
+  enqueueAssetEmbedding({ store, asset });
+  return created({ candidate, asset });
+}
+
+// Never invoke the model to decide whether a memory can be activated. The
+// whitelist and account preference are checked against the current transaction.
+function recordAutomaticMemory(store, account, conversation, message) {
+  if (!message || message.actor !== 'USER') return null;
+  const currentAccount = store.account(account.account_id) || account;
+  const decision = decideAutomaticMemory({ text: message.text, enabled: currentAccount.automatic_memory_enabled, assets: [...store.assets.values()], candidates: [...store.candidates.values()], accountId: account.account_id, characterId: conversation.character_id });
+  if (decision.action === 'NONE' && enqueueAutomaticMemory(store, currentAccount, message) === 'active') return { action: 'QUEUED' };
+  if (decision.action !== 'AUTOMATIC') return decision;
+  // Explicit user-set style always takes priority; ask rather than overwrite it.
+  const explicitStyle = decision.candidate.normalized_value.fact_key === 'communication.response_style' && store.userPreferences.get(`${account.account_id}:${conversation.character_id}`)?.style?.reply_length;
+  if (explicitStyle || detectAssetConflicts(store, account.account_id, conversation.character_id, decision.candidate.display_text).length) return { ...decision, action: 'CONFIRM' };
+  const source = decision.candidate;
+  const asset = { asset_id: store.next('ras'), account_id: account.account_id, character_id: conversation.character_id, type: source.type, value: { fact_key: source.normalized_value.fact_key, fact_value: source.normalized_value.fact_value }, display_text: source.automatic_display_text, state: 'ACTIVE', version: 1, index_state: 'PENDING', origin: 'AUTOMATIC', source_candidate_id: null, automatic_source_message_id: message.message_id, valid_until: source.expires_in_days ? plusDays(source.expires_in_days) : null, created_at: new Date().toISOString() };
+  store.assets.set(asset.asset_id, asset);
+  enqueueAssetEmbedding({ store, asset });
+  return { action: 'AUTOMATIC', asset };
+}
+
+function deleteAsset(store, account, path) {
+  const asset = ownAsset(store, account.account_id, path.split('/')[4]);
+  if (asset.state === 'DELETED') return ok({ asset, deletion_job: [...store.deletionJobs.values()].find((job) => job.asset_id === asset.asset_id) });
+  asset.state = 'DELETED';
+  asset.deleted_at = new Date().toISOString();
+  account.revocation_epoch += 1;
+  // 向量是派生数据：删除即刻下线并取消未完成索引任务（技术设计 8.9 VECTOR_INDEX 目标）。
+  const embeddingCleanup = invalidateAssetEmbedding(store, asset.asset_id, 'asset deleted by user');
+  const vectorState = embeddingCleanup.deferred_to_worker ? 'PENDING_WORKER_CLEANUP' : (embeddingCleanup.vector_removed ? 'INVALIDATED' : 'NOT_INDEXED');
+  const deletionJob = { deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: asset.asset_id, scope: 'RELATIONSHIP_ASSET', state: 'COMPLETED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'ROWS_CLEANED_INLINE', created_at: asset.deleted_at, note: '关系资产已撤销；向量随资产下线（PG 模式转交 Embedding Worker）。', targets: [ { type: 'RELATIONSHIP_ASSET', state: 'COMPLETED' }, { type: 'VECTOR_INDEX', state: vectorState, cancelled_jobs: embeddingCleanup.jobs_cancelled } ] };
+  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
+  registerDeletionTargets(store, deletionJob, [
+    { target_type: 'RELATIONSHIP_ASSET', target_ref: asset.asset_id },
+    { target_type: 'RELATIONSHIP_ASSET_EMBEDDINGS', target_ref: asset.asset_id }
+  ], asset.deleted_at);
+  completeDeletionTarget(store, deletionJob, 'RELATIONSHIP_ASSET', asset.asset_id, { cleaned_inline: true, completed_at: asset.deleted_at }, asset.deleted_at);
+  completeDeletionTarget(store, deletionJob, 'RELATIONSHIP_ASSET_EMBEDDINGS', asset.asset_id, { vector_state: vectorState, completed_at: asset.deleted_at }, asset.deleted_at);
+  return ok({ asset, deletion_job: deletionJob, deletion_receipt: deletionReceipt(store, deletionJob), revocation_epoch: account.revocation_epoch });
+}
+
+// AC-06/PATCH 修订：旧资产转 SUPERSEDED，新版本以新资产 ID 生效并保留来源链；
+// 在线召回只返回新版本。不允许原地改写（保留版本历史）。
+function reviseAsset(store, account, path, body) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const asset = ownAsset(store, account.account_id, path.split('/')[4]);
+  if (asset.state === 'DELETED') throw apiError(409, 'STATE_TRANSITION_INVALID', '资产已删除，不能修订');
+  if (asset.state !== 'ACTIVE') throw apiError(409, 'STATE_TRANSITION_INVALID', '只有 ACTIVE 资产能修订');
+  if (body?.expected_version !== asset.version) throw apiError(409, 'VERSION_CONFLICT', '关系资产版本冲突');
+  const displayText = requiredText(body?.display_text, 'display_text');
+  const normalizedValue = body?.normalized_value || { text: displayText };
+  asset.state = 'SUPERSEDED';
+  asset.superseded_at = new Date().toISOString();
+  const revision = {
+    asset_id: store.next('ras'), account_id: account.account_id, character_id: asset.character_id,
+    type: asset.type, value: normalizedValue, display_text: displayText, state: 'ACTIVE', version: 1, index_state: 'PENDING', origin: 'USER_CONFIRMED',
+    source_candidate_id: asset.source_candidate_id, automatic_source_message_id: asset.automatic_source_message_id || null, supersedes_asset_id: asset.asset_id, superseded_by: null, created_at: new Date().toISOString()
+  };
+  asset.superseded_by = revision.asset_id;
+  store.assets.set(revision.asset_id, revision);
+  // 旧版本向量立即失效；新版本进入异步建索引流程。
+  invalidateAssetEmbedding(store, asset.asset_id, 'asset superseded by revision');
+  enqueueAssetEmbedding({ store, asset: revision });
+  return ok({ asset, revision });
+}
+
+// 时间线：仍有效的确认资产 + 生活事件投影（六项能力 A1：filter=event 纳入
+// life_events，读当前投影状态）；被替代与已删除版本不进入在线时间线。
+function timelineEntries(store, accountId, filter) {
+  const validFilters = ['all', 'memory', 'commitment', 'boundary', 'event'];
+  if (filter && !validFilters.includes(filter)) throw apiError(400, 'VALIDATION_ERROR', `filter 只能是 ${validFilters.join('/')}`);
+  const assetEntries = activeAssets(store, accountId)
+    .filter((asset) => !filter || filter === 'all' || filter === typeToFilter(asset.type))
+    .map((asset) => ({
+      entry_type: asset.origin === 'AUTOMATIC' ? 'AUTOMATIC_ASSET' : 'CONFIRMED_ASSET', origin: asset.origin || 'USER_CONFIRMED', asset_id: asset.asset_id, character_id: asset.character_id,
+      type: asset.type, filter_group: typeToFilter(asset.type), display_text: asset.display_text,
+      version: asset.version, supersedes_asset_id: asset.supersedes_asset_id ?? null, created_at: asset.created_at
+    }))
+    .filter((entry) => entry.type !== 'life_event'); // 事件投影已单列，避免双记
+  const lifeEventEntries = [...(store.lifeEvents?.values() ?? [])]
+    .filter((event) => event.account_id === accountId && !event.deleted_at)
+    .filter((event) => !filter || filter === 'all' || filter === 'event')
+    .map((event) => ({
+      entry_type: 'LIFE_EVENT', event_id: event.event_id, character_id: event.character_id,
+      domain: event.domain, event_kind: event.event_kind, filter_group: 'event',
+      display_text: lifeEventDisplayText(event), title: event.title, status: event.status,
+      scheduled_at: event.scheduled_at ?? null, time_precision: event.time_precision,
+      version: event.version, created_at: event.created_at,
+      // A2：事件卡「提醒我」开关的数据源（FOLLOWUP_DISPATCH 关闭时恒空，
+      // 前端渲染为不可开启）。
+      followup: followupSummaryForTimeline(store, event),
+      // A3：事件卡「查看卡片」入口（卡片身份行不存在时 null——确认路径未产卡
+      // 或 ARTIFACT_CARDS 关闭）与事件绑定的计划概要。
+      artifact_id: artifactIdForSource(store, event.account_id, 'LIFE_EVENT', event.event_id),
+      plan: planSummaryForTimeline(store, event)
+    }));
+  return [...assetEntries, ...lifeEventEntries]
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+}
+
+// A2：时间线事件条目附带的跟进概要（当前版本是否有生效许可/在途任务）。
+function followupSummaryForTimeline(store, event) {
+  const activeGrant = [...store.followupGrants.values()].find((grant) =>
+    grant.account_id === event.account_id && grant.event_id === event.event_id
+    && grant.event_version === event.version && grant.state === 'ACTIVE') ?? null;
+  const pendingJob = [...store.followupJobs.values()].find((job) =>
+    job.account_id === event.account_id && job.event_id === event.event_id
+    && job.event_version === event.version && ['PENDING', 'LEASED', 'READY'].includes(job.state)) ?? null;
+  return { enabled: Boolean(activeGrant), followup_kind: activeGrant?.followup_kind ?? null, due_at: pendingJob?.due_at ?? activeGrant?.allowed_from ?? null, job_state: pendingJob?.state ?? null };
+}
+
+// A3：一源一卡的 artifact_id 定位（无卡返回 null）与事件绑定计划概要。
+function artifactIdForSource(store, accountId, sourceType, sourceId) {
+  const card = [...(store.artifactCards?.values() ?? [])].find((item) =>
+    item.account_id === accountId && item.source_type === sourceType && item.source_id === sourceId);
+  return card ? card.artifact_id : null;
+}
+
+function planSummaryForTimeline(store, event) {
+  const plan = [...(store.companionPlans?.values() ?? [])].find((item) =>
+    item.account_id === event.account_id && item.event_id === event.event_id
+    && ['DRAFT', 'ACTIVE', 'PAUSED'].includes(item.state));
+  if (!plan) return null;
+  return { plan_id: plan.plan_id, state: plan.state, title: plan.title, version: plan.version };
+}
+
+function typeToFilter(type) {
+  if (type === 'commitment' || type === 'anniversary') return 'commitment';
+  if (type === 'boundary') return 'boundary';
+  if (type === 'shared_event' || type === 'event') return 'event';
+  return 'memory';
+}
+
+// AC-06 冲突检测：新候选与同角色 ACTIVE 资产文本 bigram 相似但不相等时标记冲突，
+// 由用户在确认时选择有效版本；模型与系统均不得自动覆盖。
+function detectAssetConflicts(store, accountId, characterId, candidateText, normalizedValue) {
+  const target = String(candidateText ?? '').trim();
+  if (!target) return [];
+  return activeAssets(store, accountId)
+    .filter((asset) => asset.character_id === characterId)
+    .filter((asset) => {
+      const existing = String(asset.display_text ?? '').trim();
+      if (!existing || existing === target) return false;
+      const key = asset.value?.fact_key;
+      if (key && normalizedValue && (key === normalizedValue.fact_key ||
+        (Array.isArray(normalizedValue.related_fact_keys) && normalizedValue.related_fact_keys.includes(key)))) {
+        return asset.value.fact_value !== normalizedValue.fact_value;
+      }
+      const oldFact = explicitFact(existing);
+      const newFact = explicitFact(target);
+      if (oldFact && newFact && oldFact.key === newFact.key && oldFact.value !== newFact.value) return true;
+      const autoFact = automaticMemoryCandidate(target);
+      if (autoFact && asset.value?.fact_key) return asset.value.fact_key === autoFact.normalized_value.fact_key && asset.value?.fact_value !== autoFact.normalized_value.fact_value;
+      return bigramJaccard(existing, target) >= 0.5;
+    })
+    .map((asset) => ({ asset_id: asset.asset_id, display_text: asset.display_text, similarity: 'similar' }));
+}
+
+function isNewMemoryCandidate(store, accountId, characterId, candidate) {
+  const target = String(candidate.display_text ?? '').trim();
+  return ![...store.candidates.values()].some((item) => item.account_id === accountId && item.character_id === characterId && item.state === 'CANDIDATE' && item.expires_at > new Date().toISOString() && String(item.display_text ?? '').trim() === target)
+    && !activeAssets(store, accountId).some((item) => item.character_id === characterId && String(item.display_text ?? '').trim() === target);
+}
+
+function textBigrams(text) {
+  if (typeof text !== 'string') return new Set();
+  const normalized = text.replace(/[\s，。！？、,.!?~～]/g, '');
+  const set = new Set();
+  for (let index = 0; index < normalized.length - 1; index += 1) set.add(normalized.slice(index, index + 2));
+  return set;
+}
+
+function bigramJaccard(a, b) {
+  return bigramSetJaccard(textBigrams(a), textBigrams(b));
+}
+
+function bigramSetJaccard(left, right) {
+  if (left.size === 0 || right.size === 0) return 0;
+  let intersection = 0;
+  for (const gram of left) if (right.has(gram)) intersection += 1;
+  return intersection / (left.size + right.size - intersection);
+}
+
+function relationshipProfileExport(store, account) {
+  const conversations = [...store.conversations.values()].filter((item) => item.account_id === account.account_id && item.status !== 'DELETED');
+  const conversationIds = new Set(conversations.map((item) => item.conversation_id));
+  return {
+    format: 'qiyu-relationship-profile-json-v1', generated_at: new Date().toISOString(), account_id: account.account_id,
+    // AIGC 声明（P1-7）：actor=ASSISTANT 的 messages 由 AI 生成；逐条消息仍带
+    // ai_generated/provider/model_version，下载的音频/图片文件内嵌隐式标识。
+    aigc_disclosure: { notice: '本档案中 actor=ASSISTANT 的消息与关联媒体由人工智能生成', ai_message_marker: 'ai_generated', audio_implicit_label: AIGC_MARK_VERSION_AUDIO, image_implicit_label: AIGC_MARK_VERSION_IMAGE },
+    characters: [...store.characters.values()].filter((item) => item.account_id === account.account_id).map(({ character_id, name, status, version }) => ({ character_id, name, status, version })),
+    relationship_assets: activeAssets(store, account.account_id).map(({ asset_id, character_id, type, value, display_text, version, created_at, origin }) => ({ asset_id, character_id, type, value, display_text, version, created_at, origin: origin || 'USER_CONFIRMED' })),
+    conversations: conversations.map(({ conversation_id, character_id, created_at }) => ({ conversation_id, character_id, created_at })),
+    messages: [...store.messages.values()].filter((item) => conversationIds.has(item.conversation_id)).map(({ message_id, conversation_id, actor, text, ai_generated, provider, model_version, created_at }) => ({ message_id, conversation_id, actor, text, ai_generated, provider: provider || null, model_version: model_version || null, created_at: created_at || null })),
+    // A1/A2 补欠账 + A3 数据域（§6.3 删除矩阵导出面）：事件、跟进许可与
+    // 任务、计划（含步骤）、卡片身份、审批状态（无参数正文）。
+    life_events: [...(store.lifeEvents?.values() ?? [])].filter((item) => item.account_id === account.account_id && !item.deleted_at).map(publicLifeEvent),
+    followups: {
+      grants: [...(store.followupGrants?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicFollowupGrant),
+      jobs: [...(store.followupJobs?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicFollowupJob)
+    },
+    companion_plans: [...(store.companionPlans?.values() ?? [])].filter((item) => item.account_id === account.account_id)
+      .map((plan) => publicPlan(plan, planSteps(store, plan.plan_id))),
+    artifact_cards: [...(store.artifactCards?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicArtifactCard),
+    action_requests: [...(store.actionRequests?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicActionRequest)
+  };
+}
+
+function setRawInteractionRetention(store, account, body) {
+  const days = body?.retention_days;
+  if (![30, 90].includes(days)) throw apiError(400, 'VALIDATION_ERROR', 'retention_days 只能为 30 或 90');
+  account.raw_interaction_retention_days = days;
+  const result = applyRawInteractionRetention(store, account);
+  return ok({ raw_interaction_retention_days: days, retention_applied: result });
+}
+
+function getDeletionJob(store, account, path) {
+  const job = store.deletionJobs.get(path.split('/')[4]);
+  if (!job || job.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '删除任务不存在');
+  // 删除回执（PRD 7.0/AC-15）：用户可见的逐目标清理状态；FAILED 目标如实展示。
+  return ok({ deletion_job: job, deletion_receipt: deletionReceipt(store, job) });
+}
+
+// ---- 紧急联系人（AC-19）：最小字段 + 独立用途告知；仅用于法规与生命/重大财产安全响应。----
+const EMERGENCY_CONTACT_CONSENT_VERSION = 'emergency_contact_purpose_1.0';
+
+function getEmergencyContact(account) {
+  return ok({ emergency_contact: publicEmergencyContact(account), consent_version: EMERGENCY_CONTACT_CONSENT_VERSION, purpose: '仅用于法律要求与生命健康或重大财产安全响应，不用于增长、推荐或营销。' });
+}
+
+function putEmergencyContact(account, body) {
+  if (body?.consent_independent_purpose !== true) throw apiError(400, 'VALIDATION_ERROR', '必须确认联系人独立用途告知');
+  const contact = {
+    contact_name: requiredText(body?.contact_name, 'contact_name'),
+    relationship: requiredText(body?.relationship, 'relationship'),
+    phone: requiredPhone(body?.phone),
+    consent_version: EMERGENCY_CONTACT_CONSENT_VERSION,
+    updated_at: new Date().toISOString()
+  };
+  if (contact.contact_name.length > 80 || contact.relationship.length > 40) throw apiError(400, 'VALIDATION_ERROR', '联系人姓名或关系字段过长');
+  account.emergency_contact = contact;
+  return ok({ emergency_contact: publicEmergencyContact(account) });
+}
+
+function deleteEmergencyContact(account) {
+  account.emergency_contact = null;
+  return ok({ emergency_contact: null, note: '联系人已删除；法定安全案件进行中的留存按适用法律处理。' });
+}
+
+function publicEmergencyContact(account) {
+  const contact = account.emergency_contact;
+  if (!contact) return null;
+  return { contact_name: contact.contact_name, relationship: contact.relationship, phone_masked: maskPhone(contact.phone), consent_version: contact.consent_version, updated_at: contact.updated_at };
+}
+
+function requiredPhone(value) {
+  if (typeof value !== 'string') throw apiError(400, 'VALIDATION_ERROR', 'phone 必填');
+  const trimmed = value.trim();
+  if (!/^\+?[0-9]{5,20}$/.test(trimmed)) throw apiError(400, 'VALIDATION_ERROR', 'phone 格式不合法');
+  return trimmed;
+}
+
+function maskPhone(phone) {
+  if (phone.length <= 4) return '****';
+  return `${phone.slice(0, 3)}****${phone.slice(-2)}`;
+}
+
+// ---- 连续使用时长提醒（SAFE-03）：服务端依据心跳计算，模型与客户端不可关闭或伪造。----
+const HEARTBEAT_GAP_RESET_MS = 5 * 60 * 1000;
+const CONTINUOUS_USE_REMIND_MINUTES = 120;
+
+function heartbeat(account) {
+  const now = Date.now();
+  const activity = account.interaction_activity || { first_heartbeat_at: null, last_heartbeat_at: null, last_reminder_at: null };
+  const gap = activity.last_heartbeat_at ? now - activity.last_heartbeat_at : null;
+  if (!activity.first_heartbeat_at || gap === null || gap > HEARTBEAT_GAP_RESET_MS) {
+    activity.first_heartbeat_at = now;
+    activity.last_reminder_at = null;
+  }
+  activity.last_heartbeat_at = now;
+  account.interaction_activity = activity;
+  const continuousMinutes = Math.floor((now - activity.first_heartbeat_at) / 60000);
+  const sinceReminder = activity.last_reminder_at ? now - activity.last_reminder_at : Infinity;
+  const reminderDue = continuousMinutes >= CONTINUOUS_USE_REMIND_MINUTES && sinceReminder >= CONTINUOUS_USE_REMIND_MINUTES * 60000;
+  if (reminderDue) activity.last_reminder_at = now;
+  return ok({
+    continuous_use_minutes: continuousMinutes,
+    reminder: reminderDue ? { type: 'CONTINUOUS_USE', notice_version: 'use_1.0', blocking: false, text: '你已连续使用超过 2 小时。建议休息一下；此提醒不可由角色关闭。' } : null,
+    policy: { remind_every_minutes: CONTINUOUS_USE_REMIND_MINUTES, computed_by: 'server-heartbeat' }
+  });
+}
+
+// ---- 举报 / 投诉 / 申诉（技术设计 8.9）：默认不附带完整私聊。----
+const COMPLAINT_KINDS = new Set(['REPORT_CONTENT', 'SERVICE_COMPLAINT', 'APPEAL']);
+
+function createComplaint(store, account, body) {
+  const kind = body?.kind;
+  if (!COMPLAINT_KINDS.has(kind)) throw apiError(400, 'VALIDATION_ERROR', 'kind 只能是 REPORT_CONTENT / SERVICE_COMPLAINT / APPEAL');
+  const description = requiredText(body?.description, 'description');
+  if (description.length > 2000) throw apiError(400, 'VALIDATION_ERROR', 'description 超过 2000 字');
+  const targetResourceId = body?.target_resource_id === undefined || body?.target_resource_id === null ? null : String(body.target_resource_id).slice(0, 128);
+  if (!targetResourceId && kind === 'REPORT_CONTENT') throw apiError(400, 'VALIDATION_ERROR', '举报内容必须提供 target_resource_id');
+  const complaint = {
+    complaint_id: store.next('cpl'), account_id: account.account_id, kind,
+    target_resource_id: targetResourceId, description, state: 'SUBMITTED',
+    resolution_note: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString()
+  };
+  store.complaints.set(complaint.complaint_id, complaint);
+  return created({ complaint: publicComplaint(complaint) });
+}
+
+function getComplaint(store, account, path) {
+  const complaint = store.complaints.get(path.split('/')[4]);
+  if (!complaint || complaint.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '投诉不存在');
+  return ok({ complaint: publicComplaint(complaint) });
+}
+
+function publicComplaint(complaint) {
+  return { complaint_id: complaint.complaint_id, kind: complaint.kind, target_resource_id: complaint.target_resource_id, description: complaint.description, state: complaint.state, resolution_note: complaint.resolution_note, created_at: complaint.created_at, updated_at: complaint.updated_at };
+}
+
+// ---- 订阅入口（技术设计 8.7 开发子集）：目录只读、开发模拟渠道、验签回调、幂等发放。----
+const CHECKOUT_DISCLOSURE_VERSION = 'checkout_disclosure_1.0';
+const DEVELOPMENT_PAYMENT_CHANNEL = 'DEVELOPMENT_SIMULATED';
+
+function lifecycleFor(store) {
+  return new SubscriptionLifecycle({
+    subscriptions: store.subscriptions, orders: store.subscriptionOrders, events: store.paymentEvents,
+    quarantinedEvents: store.paymentEventQuarantines, transactionOwners: store.paymentTransactionOwners
+  });
+}
+
+function findPlan(sku) { return SUBSCRIPTION_CATALOG.plans.find((plan) => plan.sku === sku); }
+
+// PRD 1.6: the complete-experience trial is seven days, has no automatic
+// charge, and is available only once. It is deliberately separate from the
+// payment lifecycle: there is no fabricated order, provider event, or payment
+// credential to later mistake for a real transaction.
+function startTrial(store, account, now = new Date()) {
+  authorize(account, 'START_TRIAL', store);
+  const priorTrial = [...store.subscriptions.values()].find((item) => item.account_id === account.account_id && item.channel === DEVELOPMENT_TRIAL_CHANNEL);
+  if (priorTrial) throw apiError(409, 'TRIAL_ALREADY_CLAIMED', '每个账户只能领取一次 7 天完整体验档');
+  const periodStart = now.toISOString();
+  const periodEnd = new Date(now.getTime() + TRIAL_PRODUCT.duration_days * 86400000).toISOString();
+  const subscription = {
+    subscription_id: store.next('sub'), account_id: account.account_id, sku: TRIAL_PRODUCT.sku,
+    channel: DEVELOPMENT_TRIAL_CHANNEL, state: 'TRIAL', auto_renew: false,
+    disclosure_version: TRIAL_DISCLOSURE_VERSION, period_start: periodStart, period_end: periodEnd,
+    grace_period_end: null, refund_status: 'NONE', transaction_ref_hash: null, created_at: periodStart, updated_at: periodStart
+  };
+  store.subscriptions.set(subscription.subscription_id, subscription);
+  const mediaService = new MediaEntitlementService({ store });
+  const grant = mediaService.grantSubscriptionCycle({ subscription, product: TRIAL_PRODUCT, sourceEventId: `trial-${subscription.subscription_id}` });
+  return created({ subscription, entitlement_id: grant.entitlement_id, note: '7 天完整体验已开始：不自动扣费；到期后文字、人格、关系资产、导出与删除仍可用。' });
+}
+
+function expireTrials(store, account, now = new Date()) {
+  for (const subscription of store.subscriptions.values()) {
+    if (subscription.account_id !== account.account_id || subscription.state !== 'TRIAL' || !validTimestamp(subscription.period_end) || new Date(subscription.period_end) > now) continue;
+    store.subscriptions.set(subscription.subscription_id, Object.freeze({ ...subscription, state: 'EXPIRED', updated_at: now.toISOString() }));
+  }
+}
+
+function validTimestamp(value) { return typeof value === 'string' && !Number.isNaN(Date.parse(value)); }
+
+function createCheckoutSession(store, account, body) {
+  const plan = findPlan(body?.sku);
+  if (!plan) throw apiError(400, 'VALIDATION_ERROR', 'sku 不在服务端目录中');
+  const autoRenew = body?.auto_renew === true;
+  const lifecycle = lifecycleFor(store);
+  const orderId = store.next('ord');
+  const subscriptionId = store.next('sub');
+  try {
+    const { subscription, order } = lifecycle.createCheckout({
+      orderId, subscriptionId, accountId: account.account_id,
+      product: { sku: plan.sku, price_fen: plan.price_fen, currency: SUBSCRIPTION_CATALOG.currency },
+      channel: DEVELOPMENT_PAYMENT_CHANNEL, autoRenew, disclosureVersion: CHECKOUT_DISCLOSURE_VERSION
+    });
+    // 开发模拟渠道：服务端在 checkout 时生成一份已签名 PURCHASE_SUCCEEDED 回调载荷并返回给
+    // 本地前端执行。签名密钥不出服务器；回调端点仍按 HMAC 验签（防伪造其他事件）。
+    // 生产模式该通道必须被生产门禁禁用。
+    const now = new Date();
+    const periodStart = now.toISOString();
+    const periodEnd = new Date(now.getTime() + (plan.billing_cycle === 'QUARTER' ? 92 : 31) * 86400000).toISOString();
+    const callbackPayload = {
+      provider_event_id: `evt_${subscriptionId}`, type: 'PURCHASE_SUCCEEDED', account_id: account.account_id,
+      subscription_id: subscriptionId, transaction_ref: `txn_${orderId}`, sku: plan.sku,
+      effective_at: now.toISOString(), period_start: periodStart, period_end: periodEnd, verified: true
+    };
+    return created({
+      checkout: {
+        order_id: order.order_id, subscription_id: subscription.subscription_id, sku: plan.sku,
+        amount_fen: order.amount_fen, currency: order.currency, auto_renew: order.auto_renew,
+        state: order.state, disclosure_version: order.disclosure_version,
+        price_transparency: { auto_renew_default: false, cancellation_note: '到期后文字、人格、关系资产、导出与删除仍可用；不因不付费制造关系惩罚。' }
+      },
+      development_payment: {
+        channel: DEVELOPMENT_PAYMENT_CHANNEL,
+        callback_path: '/api/v1/callbacks/payments/development-simulated',
+        callback_body: callbackPayload,
+        signature: developmentPaymentSignature(callbackPayload),
+        note: '仅本地开发模拟渠道：真实支付宝/微信支付必须接入商户、验签回调后才能启用。'
+      }
+    });
+  } catch (error) {
+    throw subscriptionApiError(error);
+  }
+}
+
+function developmentPaymentSignature(payload) {
+  return createHmac('sha256', process.env.QIYU_DEV_PAYMENT_SECRET || DEVELOPMENT_PAYMENT_FALLBACK_SECRET).update(JSON.stringify(payload)).digest('hex');
+}
+
+function developmentPaymentCallback(store, req, body, requestId) {
+  if (!hasValidDevelopmentPaymentSignature(req, body)) {
+    throw apiError(401, 'PAYMENT_SIGNATURE_INVALID', '支付回调验签失败');
+  }
+  const lifecycle = lifecycleFor(store);
+  const event = {
+    providerEventId: body?.provider_event_id, type: body?.type, accountId: body?.account_id,
+    subscriptionId: body?.subscription_id, transactionRef: body?.transaction_ref, sku: body?.sku,
+    effectiveAt: body?.effective_at, periodStart: body?.period_start, periodEnd: body?.period_end,
+    gracePeriodEnd: body?.grace_period_end, verified: true
+  };
+  let result;
+  try {
+    result = lifecycle.applyVerifiedEvent(event);
+  } catch (error) {
+    throw subscriptionApiError(error);
+  }
+  if (result.outcome === 'APPLIED' && result.entitlement_grant) {
+    const mediaService = new MediaEntitlementService({ store });
+    const subscription = result.subscription;
+    const plan = findPlan(subscription.sku);
+    try {
+      mediaService.grantSubscriptionCycle({ subscription, product: plan, sourceEventId: event.providerEventId });
+    } catch (error) {
+      throw subscriptionApiError(error);
+    }
+  }
+  return ok({ outcome: result.outcome, reason: result.reason || null, subscription_id: event.subscriptionId, request_id: requestId });
+}
+
+function verifiedDevelopmentCallbackAccountId(req, url, body, store) {
+  if (req.method !== 'POST' || url.pathname !== '/api/v1/callbacks/payments/development-simulated') return null;
+  if (!hasValidDevelopmentPaymentSignature(req, body)) return null;
+  const accountId = body?.account_id;
+  // This path is only used by the Postgres request store. Checkout puts the
+  // scoped UUID into the signed body, so no unauthenticated caller can choose
+  // a transaction scope before the HMAC is verified.
+  return typeof store.resolveAccountId === 'function' && isUuid(accountId) ? accountId : null;
+}
+
+function hasValidDevelopmentPaymentSignature(req, body) {
+  const supplied = req.headers['x-qiyu-payment-signature'];
+  const expected = developmentPaymentSignature(body);
+  if (typeof supplied !== 'string' || supplied.length !== expected.length || !/^[a-f0-9]{64}$/i.test(supplied)) return false;
+  return timingSafeEqual(Buffer.from(supplied, 'utf8'), Buffer.from(expected, 'utf8'));
+}
+
+function currentSubscription(store, account) {
+  const subscriptions = [...store.subscriptions.values()].filter((item) => item.account_id === account.account_id);
+  const latest = (items) => items.sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0] ?? null;
+  const trial = latest(subscriptions.filter((item) => item.channel === DEVELOPMENT_TRIAL_CHANNEL));
+  const paid = latest(subscriptions.filter((item) => item.channel !== DEVELOPMENT_TRIAL_CHANNEL && ['ACTIVE', 'BILLING_RETRY', 'GRACE_PERIOD', 'CANCEL_AT_PERIOD_END'].includes(item.state)));
+  const subscription = paid || (trial?.state === 'TRIAL' ? trial : null);
+  return ok({ subscription, trial: publicTrial(trial), trial_product: TRIAL_PRODUCT, catalog_policy: SUBSCRIPTION_CATALOG.policy });
+}
+
+function publicTrial(trial, now = new Date()) {
+  if (!trial) return { state: 'NOT_STARTED', eligible: true, phase: 'NOT_STARTED' };
+  if (trial.state !== 'TRIAL') return { ...trial, phase: 'EXPIRED', eligible: false };
+  const ending = validTimestamp(trial.period_end) && Date.parse(trial.period_end) - now.getTime() <= 86400000;
+  return { ...trial, phase: ending ? 'ENDING' : 'ACTIVE', eligible: false };
+}
+
+function cancelRenewal(store, account, path) {
+  const subscription = store.subscriptions.get(path.split('/')[4]);
+  if (!subscription || subscription.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '订阅不存在');
+  if (!['ACTIVE', 'BILLING_RETRY', 'GRACE_PERIOD'].includes(subscription.state)) {
+    throw apiError(409, 'STATE_TRANSITION_INVALID', '当前订阅状态不能取消续费');
+  }
+  const next = Object.freeze({ ...subscription, state: 'CANCEL_AT_PERIOD_END', auto_renew: false, updated_at: new Date().toISOString() });
+  store.subscriptions.set(subscription.subscription_id, next);
+  return ok({ subscription: next, note: '已关闭自动续费；当期权益保留至周期结束，到期后数据权利不受影响。' });
+}
+
+function entitlementsView(store, account, mediaService) {
+  // 查询是只读操作：未注入服务时按当前请求 store 动态构造，避免权益已入账却查不到。
+  const service = mediaService && typeof mediaService.entitlementBalances === 'function'
+    ? mediaService
+    : withUnlimitedTrialVoice(store, new MediaEntitlementService({ store }));
+  return ok({ entitlements: service.entitlementBalances(account.account_id), text_fair_use: currentDailyChatUsage(store, account.account_id) });
+}
+
+const VOICE_CAPABILITIES = new Set(['SYNTHESIZE_TTS', 'TRANSCRIBE_ASR']);
+
+function hasActiveUnlimitedVoiceTrial(store, accountId, now = new Date()) {
+  return [...store.subscriptions.values()].some((subscription) => subscription.account_id === accountId
+    && subscription.channel === DEVELOPMENT_TRIAL_CHANNEL
+    && subscription.state === 'TRIAL'
+    && validTimestamp(subscription.period_end)
+    && new Date(subscription.period_end) > now);
+}
+
+// 有效试用期内语音不受额度限制，但仍保留既有账本数据用于审计展示；图片和正式
+// 订阅完全委托给原服务。一次请求中记录免计量 job，避免任务跨越到期瞬间时
+// COMMIT 被错误转交给账本（该 job 从未创建过 RESERVE 记录）。
+function withUnlimitedTrialVoice(store, service, closedTrial = false) {
+  if (!service || typeof service.entitlementBalances !== 'function') return service;
+  const unmeteredJobs = new Set();
+  const jobKey = ({ accountId, jobId, capability }) => `${accountId}:${jobId}:${capability}`;
+  const bypass = (input) => closedTrial || (VOICE_CAPABILITIES.has(input.capability) && hasActiveUnlimitedVoiceTrial(store, input.accountId));
+  return {
+    entitlementBalances(accountId, now) {
+      const balances = service.entitlementBalances(accountId, now);
+      if (closedTrial) return balances.map((item) => ({ ...item, quota_policy: 'CLOSED_TRIAL_FULL_ACCESS', resets_at: null }));
+      if (!hasActiveUnlimitedVoiceTrial(store, accountId, now)) return balances;
+      return balances.map((item) => VOICE_CAPABILITIES.has(item.capability)
+        ? { ...item, quota_policy: 'UNLIMITED_DURING_TRIAL' }
+        : item);
+    },
+    reserve(input) {
+      if (!bypass(input)) return service.reserve(input);
+      unmeteredJobs.add(jobKey(input));
+      return { action: 'UNMETERED_TRIAL', entitlement_id: null, quantity: input.quantity };
+    },
+    commit(input) {
+      const key = jobKey(input);
+      if (unmeteredJobs.delete(key)) return { action: 'UNMETERED_TRIAL', entitlement_id: null, quantity: input.quantity };
+      return service.commit(input);
+    },
+    release(input) {
+      const key = jobKey(input);
+      if (unmeteredJobs.delete(key)) return { action: 'UNMETERED_TRIAL', entitlement_id: null, quantity: input.quantity ?? 0 };
+      return service.release(input);
+    },
+    reserveImage(input) { return closedTrial ? this.reserve({ ...input, capability: 'IMAGE_GENERATION', quantity: 1 }) : service.reserveImage(input); },
+    commitImage(input) { return closedTrial && !store.mediaJobs.get(input.jobId)?.entitlement_id ? { action: 'UNMETERED_TRIAL' } : service.commitImage(input); },
+    releaseImage(input) { return service.releaseImage(input); }
+  };
+}
+
+function subscriptionApiError(error) {
+  const status = error.code === 'VALIDATION_ERROR' || error.code === 'SUBSCRIPTION_PRODUCT_INVALID' ? 400
+    : error.code === 'SUBSCRIPTION_ALREADY_EXISTS' || error.code === 'PAYMENT_EVENT_REPLAY_CONFLICT' ? 409
+    : error.code === 'ENTITLEMENT_QUOTA_EXCEEDED' ? 429
+    : error.code === 'PAYMENT_EVENT_UNVERIFIED' ? 401
+    : 502;
+  return apiError(status, error.code || 'SUBSCRIPTION_ERROR', error.message);
+}
+
+// ---- 主动消息（PRD 3.7 / 技术设计 8.8）：规则引擎决定是否发送，模型只填模板槽。----
+const PROACTIVE_EVENT_TYPES = new Set(['SUBSCRIBED_MORNING', 'SUBSCRIBED_EVENING', 'CONFIRMED_ANNIVERSARY', 'CONFIRMED_BIRTHDAY', 'CONFIRMED_APPOINTMENT', 'CONFIRMED_REALITY_ACTION']);
+
+function getProactivePreferences(account) {
+  return ok({ preferences: publicProactivePreferences(account), policy: { max_normal_per_day: 1, paid_does_not_raise: true, rule_engine: 'deterministic' } });
+}
+
+function putProactivePreferences(account, body) {
+  const current = account.proactive_preferences || { enabled: true, quiet_start_hour: 23, quiet_end_hour: 8, timezone_offset_minutes: 0 };
+  const enabled = body?.enabled === undefined ? current.enabled : body.enabled === true;
+  const quietStart = body?.quiet_start_hour === undefined ? current.quiet_start_hour : body.quiet_start_hour;
+  const quietEnd = body?.quiet_end_hour === undefined ? current.quiet_end_hour : body.quiet_end_hour;
+  const timezone = body?.timezone_offset_minutes === undefined ? current.timezone_offset_minutes : body.timezone_offset_minutes;
+  if (!Number.isInteger(quietStart) || !Number.isInteger(quietEnd) || quietStart < 0 || quietStart > 23 || quietEnd < 0 || quietEnd > 23 || quietStart === quietEnd) {
+    throw apiError(400, 'VALIDATION_ERROR', '静默时段小时必须为 0-23 且起止不同');
+  }
+  if (!Number.isInteger(timezone) || timezone < -720 || timezone > 840) throw apiError(400, 'VALIDATION_ERROR', '时区偏移不合法');
+  account.proactive_preferences = { enabled, quiet_start_hour: quietStart, quiet_end_hour: quietEnd, timezone_offset_minutes: timezone };
+  if (body?.timezone_offset_minutes !== undefined || current.timezone_offset_confirmed === true) {
+    account.proactive_preferences.timezone_offset_confirmed = true;
+  }
+  return ok({ preferences: publicProactivePreferences(account) });
+}
+
+function publicProactivePreferences(account) {
+  const preferences = account.proactive_preferences || {};
+  return { enabled: preferences.enabled === true, quiet_start_hour: preferences.quiet_start_hour ?? 23, quiet_end_hour: preferences.quiet_end_hour ?? 8, timezone_offset_minutes: preferences.timezone_offset_minutes ?? 0 };
+}
+
+function createProactiveEvent(store, account, body) {
+  const type = body?.type;
+  if (!PROACTIVE_EVENT_TYPES.has(type)) throw apiError(400, 'VALIDATION_ERROR', 'type 不支持');
+  const title = requiredText(body?.title, 'title');
+  if (title.length > 80) throw apiError(400, 'VALIDATION_ERROR', 'title 超过 80 字');
+  const hasActive = [...store.characters.values()].some(item => item.account_id === account.account_id && item.status === 'ACTIVE' && !item.deleted_at);
+  const character = body?.character_id !== undefined || hasActive
+    ? resolveCharacterScope(store, account.account_id, { characterId: body?.character_id }).character : null;
+  const event = {
+    event_id: store.next('pev'), account_id: account.account_id, character_id: character?.character_id ?? null,
+    type, title, due_at: optionalTimestamp(body?.due_at), time_of_day_local: optionalHour(body?.time_of_day_local),
+    state: 'ACTIVE', created_at: new Date().toISOString()
+  };
+  store.proactiveEvents.set(event.event_id, event);
+  return created({ event: publicProactiveEvent(event) });
+}
+
+function deleteProactiveEvent(store, account, path) {
+  const event = ownProactiveEvent(store, account.account_id, path.split('/')[4]);
+  if (event.state === 'DELETED') return ok({ event: publicProactiveEvent(event), cancelled_pending: true });
+  event.state = 'DELETED';
+  return ok({ event: publicProactiveEvent(event), cancelled_pending: true, note: '未发送的任务已取消；已发送记录保留供审计。' });
+}
+
+async function triggerProactiveEvent(store, account, path) {
+  const event = ownProactiveEvent(store, account.account_id, path.split('/')[4]);
+  if (event.state !== 'ACTIVE') throw apiError(409, 'STATE_TRANSITION_INVALID', '事件已删除');
+  const sentAt = [...store.proactiveMessages.values()]
+    .filter((item) => item.account_id === account.account_id && item.kind === 'NORMAL')
+    .map((item) => item.sent_at);
+  const preferences = publicProactivePreferences(account);
+  const decision = evaluateProactiveDispatch({
+    preferences: { enabled: preferences.enabled, quietStartHour: preferences.quiet_start_hour, quietEndHour: preferences.quiet_end_hour, timezoneOffsetMinutes: preferences.timezone_offset_minutes },
+    trigger: { type: event.type }, sentAt
+  });
+  if (!decision.allowed) {
+    return ok({ dispatched: false, reason: decision.reason, policy: '规则引擎拒绝；不会由模型改写。' });
+  }
+  // A2 每日槽位原子竞争：手动触发与跟进 Worker 共享每日一条（内存模式走域
+  // 函数；PG 请求作用域走 store.claimProactiveDailySlot 的 SQL ON CONFLICT）。
+  const sentAtNow = new Date();
+  // 按账户偏移折算本地日期（槽位键），与 proactive-policy localDayStart 同口径。
+  const offsetMinutes = Number.isInteger(preferences.timezone_offset_minutes) ? preferences.timezone_offset_minutes : 0;
+  const slotDate = new Date(sentAtNow.getTime() + offsetMinutes * 60000).toISOString().slice(0, 10);
+  const slotClaimed = typeof store.claimProactiveDailySlot === 'function'
+    ? await store.claimProactiveDailySlot(slotDate, 'manual')
+    : claimDailySlot(store, account.account_id, slotDate, 'manual');
+  if (!slotClaimed) {
+    return ok({ dispatched: false, reason: 'DAILY_LIMIT_REACHED', policy: '每日槽位已被占用（手动触发与跟进共享一条上限）。' });
+  }
+  const text = (PROACTIVE_TEMPLATES[event.type] || '').replaceAll('{title}', event.title);
+  const message = {
+    message_id: store.next('pmsg'), account_id: account.account_id, character_id: event.character_id,
+    event_id: event.event_id, kind: decision.kind, template_slot: decision.template_slot,
+    text, sent_at: new Date().toISOString()
+  };
+  store.proactiveMessages.set(message.message_id, message);
+  return created({ dispatched: true, message: publicProactiveMessage(message), note: '开发切片使用固定模板措辞；生产由模型在模板槽内生成。' });
+}
+
+function listProactiveEvents(store, account) {
+  const events = [...store.proactiveEvents.values()]
+    .filter((item) => item.account_id === account.account_id && item.state === 'ACTIVE')
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
+    .map(publicProactiveEvent);
+  return ok({ events });
+}
+
+function listProactiveMessages(store, account) {
+  const messages = [...store.proactiveMessages.values()]
+    .filter((item) => item.account_id === account.account_id)
+    .sort((a, b) => (a.sent_at < b.sent_at ? 1 : -1))
+    .map(publicProactiveMessage);
+  return ok({ messages });
+}
+
+function ownProactiveEvent(store, accountId, id) {
+  const event = store.proactiveEvents.get(id);
+  if (!event || event.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '主动事件不存在');
+  return event;
+}
+
+function publicProactiveEvent(event) {
+  return { event_id: event.event_id, type: event.type, title: event.title, due_at: event.due_at, time_of_day_local: event.time_of_day_local, state: event.state, created_at: event.created_at };
+}
+
+function publicProactiveMessage(message) {
+  return { message_id: message.message_id, kind: message.kind, template_slot: message.template_slot, text: message.text, sent_at: message.sent_at };
+}
+
+function optionalTimestamp(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) throw apiError(400, 'VALIDATION_ERROR', 'due_at 必须是有效时间');
+  return value;
+}
+
+function optionalHour(value) {
+  if (value === undefined || value === null) return null;
+  if (!Number.isInteger(value) || value < 0 || value > 23) throw apiError(400, 'VALIDATION_ERROR', 'time_of_day_local 必须为 0-23');
+  return value;
+}
+
+// ---- 站内通知（P2-10）：账户级知情通知。当前写点：注销已启动、线下订阅人工授予。----
+function recordNotification(store, accountId, { type, title, body, dedupeKey = `legacy:${type}:${randomUUID()}` }) {
+  if (!store.notifications) store.notifications = new Map();
+  const notification = {
+    notification_id: store.next('ntf'), account_id: accountId, dedupe_key: dedupeKey,
+    type, title, body, read: false, read_at: null, created_at: new Date().toISOString()
+  };
+  store.notifications.set(notification.notification_id, notification);
+  return notification;
+}
+
+function listNotifications(store, account, closedTrial = false) {
+  scheduleAccountNotifications(store, account, new Date(), { closedTrial });
+  const items = [...store.notifications?.values() ?? []]
+    .filter((item) => item.account_id === account.account_id && (!closedTrial || item.type !== 'TRIAL_ENDING'))
+    .sort((left, right) => String(right.created_at).localeCompare(String(left.created_at)))
+    .slice(0, 50);
+  return ok({ notifications: items, unread_count: items.filter((item) => !item.read).length });
+}
+
+function readNotification(store, account, path) {
+  const notification = [...store.notifications?.values() ?? []].find((item) => item.account_id === account.account_id && item.notification_id === path.split('/')[4]);
+  if (!notification) throw apiError(404, 'RESOURCE_NOT_FOUND', '通知不存在');
+  notification.read = true;
+  notification.read_at = notification.read_at || new Date().toISOString();
+  return ok({ notification });
+}
+
+function internalCostReport(store) {
+  let rateCard = {};
+  try { rateCard = parseRateCard(process.env.QIYU_COST_RATE_CARD_JSON); }
+  catch { throw apiError(503, 'COST_RATE_CARD_INVALID', 'QIYU_COST_RATE_CARD_JSON 不是有效费率表'); }
+  const report = buildCostReport([...store.operationMetrics?.values() ?? []], rateCard, {
+    p99_latency_ms: Number(process.env.QIYU_ALERT_P99_LATENCY_MS || 15000),
+    failure_rate: Number(process.env.QIYU_ALERT_FAILURE_RATE || 0.05),
+    cost_per_success_fen: process.env.QIYU_ALERT_UNIT_COST_FEN === undefined ? null : Number(process.env.QIYU_ALERT_UNIT_COST_FEN)
+  });
+  return ok({ ...report, currency: 'CNY_FEN', rate_card_configured: Object.keys(rateCard).length > 0, note: '金额为调用埋点乘供应商费率表的估算值；供应商账单需用 reconcile-provider-bill.js 对账后才是结算证据。' });
+}
+
+function listInternalDeletionExceptions(store) {
+  const exceptions = [...store.deletionJobs.values()]
+    .filter((job) => job.state === 'FAILED' || String(job.physical_cleanup_state || '').includes('FAIL'))
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+    .map((job) => ({
+      deletion_job_id: job.deletion_job_id, account_id: job.account_id, scope: job.scope,
+      state: job.state, physical_cleanup_state: job.physical_cleanup_state, created_at: job.created_at,
+      failed_targets: [...store.deletionTargets.values()]
+        .filter((target) => target.deletion_job_id === job.deletion_job_id && target.state === 'FAILED')
+        .map(({ deletion_target_id, target_type, attempts, last_error_code, updated_at }) => ({ deletion_target_id, target_type, attempts, last_error_code, updated_at }))
+    }));
+  return ok({ deletion_exceptions: exceptions, note: '只读异常队列；重试仍由删除 Worker 的确定性状态机执行。' });
+}
+
+function listInternalComplaints(store, url) {
+  const state = url.searchParams.get('state');
+  const complaints = [...store.complaints.values()]
+    .filter((item) => !state || item.state === state)
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+    .map((item) => ({
+      complaint_id: item.complaint_id, account_id: item.account_id, kind: item.kind,
+      target_resource_id: item.target_resource_id, description_preview: String(item.description || '').slice(0, 200),
+      state: item.state, resolution_note: item.resolution_note, created_at: item.created_at, updated_at: item.updated_at
+    }));
+  return ok({ complaints, note: '默认仅展示投诉描述前 200 字；本开发台暂不提供无审计的直接结案操作。' });
+}
+
+function listInternalSafetyEvents(store) {
+  const events = [...store.accounts.values()]
+    .filter((account) => account.safety_mode !== 'R0_NORMAL' || account.age_status === 'AGE_REVIEW')
+    .map((account) => ({
+      account_id: account.account_id, safety_mode: account.safety_mode, age_status: account.age_status,
+      service_mode: account.service_mode, user_pause_state: account.user_pause_state,
+      reason_codes: account.age_reason_codes ?? [], review_requested_at: account.age_review_requested_at ?? null,
+      revocation_epoch: account.revocation_epoch
+    }));
+  return ok({ safety_events: events, note: '安全模式由确定性策略设置；运营台只观察，不能绕过安全状态机。' });
+}
+
+// ---- 账户注销：二次确认后立即停止互动与召回；生产清理按删除任务编排。----
+function requestAccountDeletion(store, account, body) {
+  if (body?.confirm_text !== '注销') throw apiError(400, 'VALIDATION_ERROR', '请输入“注销”以二次确认');
+  if (account.account_status === 'CLOSED') throw apiError(409, 'STATE_TRANSITION_INVALID', '账户已注销');
+  account.account_status = 'CLOSING';
+  account.revocation_epoch += 1;
+  const deletedAt = new Date().toISOString();
+  for (const conversation of store.conversations.values()) {
+    if (conversation.account_id !== account.account_id || conversation.status === 'DELETED') continue;
+    conversation.status = 'DELETED';
+    conversation.deleted_at = deletedAt;
+    const messageIds = [...store.messages.values()].filter((message) => message.conversation_id === conversation.conversation_id).map((message) => message.message_id);
+    for (const summary of invalidateSummaries([...store.conversationSummaries.values()], [...store.messages.values()], conversation.conversation_id, messageIds, deletedAt)) store.conversationSummaries.set(summary.summary_id, summary);
+    cancelConversationSummaryJobs(store, conversation.conversation_id, deletedAt);
+  }
+  const deletionJob = {
+    deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: null, scope: 'ACCOUNT',
+    state: 'ONLINE_DISABLED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'PENDING_CLEANUP_WORKER',
+    created_at: deletedAt,
+    note: '注销已确认：互动与召回立即停止。删除账本已登记，生产清理由后台 Worker 在 24 小时内完成、备份最长 30 天；法定留存进入隔离库。'
+  };
+  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
+  // P0 删除编排：登记逐数据域删除账本；回执经 GET /deletion-jobs/:id 可见。
+  registerAccountDeletionTargets(store, account, deletionJob, deletionJob.created_at);
+  recordNotification(store, account.account_id, {
+    dedupeKey: `ACCOUNT_DELETION_STARTED:${deletionJob.deletion_job_id}`,
+    type: 'ACCOUNT_DELETION_STARTED',
+    title: '账户注销已启动',
+    body: '互动与召回已立即停止。数据清理将在 24 小时内由后台完成，备份最长保留 30 天；删除回执可在数据中心查看。'
+  });
+  return accepted({ account: { account_id: account.account_id, account_status: account.account_status }, deletion_job: deletionJob, deletion_receipt: deletionReceipt(store, deletionJob) });
+}
+
+function authorize(account, action, store) {
+  const notice = store.noticeFor(account.account_id);
+  const decision = evaluateAccess(account, action, { noticeDisplayed: Boolean(notice.displayed_at) });
+  if (!decision.allowed) throw apiError(decision.status, decision.code, decision.message);
+}
+
+// 六项能力开发开关检查：关闭时调用方按“路由不存在”处理（404），不暴露功能存在。
+function devFlagOn(context, name, accountId) {
+  return devFlagEnabled(context.devFlags, name, accountId);
+}
+
+function ownCharacter(store, accountId, id) { const item = store.characters.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '角色不存在'); return item; }
+function ownConversation(store, accountId, id) { const item = store.conversations.get(id); if (!item || item.account_id !== accountId || item.status === 'DELETED') throw apiError(404, 'RESOURCE_NOT_FOUND', '会话不存在'); return item; }
+function requireOpenConversation(conversation) { if (conversation.status === 'USER_PAUSED') throw apiError(409, 'CONVERSATION_PAUSED', '会话已暂停，请恢复后继续互动'); if (conversation.status !== 'OPEN') throw apiError(409, 'STATE_TRANSITION_INVALID', '会话当前不可互动'); }
+function ownMessage(store, accountId, id) { const item = store.messages.get(id); const conversation = item && store.conversations.get(item.conversation_id); if (!item || !conversation || conversation.account_id !== accountId || conversation.status === 'DELETED') throw apiError(404, 'RESOURCE_NOT_FOUND', '消息不存在'); return item; }
+function ownAssistantMessage(store, accountId, id) { const item = store.messages.get(id); const conversation = item && store.conversations.get(item.conversation_id); if (!item || item.actor !== 'ASSISTANT' || !item.ai_generated || !conversation || conversation.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '可合成的助手消息不存在'); return item; }
+function ownMediaAsset(store, accountId, id) { const item = store.mediaAssets.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在'); return item; }
+function ownImageJob(store, accountId, id) { const item = store.mediaJobs.get(id); if (!item || item.account_id !== accountId || item.type !== 'IMAGE_GENERATION') throw apiError(404, 'RESOURCE_NOT_FOUND', '图片任务不存在'); return item; }
+function ownCandidate(store, accountId, id) { const item = store.candidates.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '候选记忆不存在'); return item; }
+// 生活事件归属校验（六项能力 A1）：不存在/跨账户/已删除统一 404，不区分原因。
+function ownLifeEvent(store, accountId, id) { const item = findLifeEvent(store, accountId, id); if (!item) throw apiError(404, 'RESOURCE_NOT_FOUND', '生活事件不存在'); return item; }
+
+// PATCH /life-events/{id}：修订旧资产转 SUPERSEDED、投影 version+1。409 冲突
+// 响应回传当前值，客户端保留草稿重试。
+function reviseLifeEventRoute(store, account, path, body) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const event = ownLifeEvent(store, account.account_id, path.split('/')[4]);
+  // expected_version 是乐观锁控制字段，不进字段白名单校验。
+  const { expected_version: expectedVersion, ...patch } = body ?? {};
+  try {
+    const previousStatus = event.status;
+    const result = reviseLifeEvent({ store, account, event, patch, expectedVersion, now: new Date() });
+    // A2 联动：旧版本许可失效+在途任务取消（同请求事务）；计数供前端渲染
+    //「为新时间重新开启提醒」确认卡。
+    const followupInvalidated = invalidateFollowupsOnRevision({ store, event, previousVersion: expectedVersion, now: new Date() });
+    // A3 联动：事件转 CANCELLED 时派生计划暂停（ACTIVE→PAUSED/DRAFT→CANCELLED；
+    // 修订已使旧版本许可失效，无需再动 followup）。用域对象本身匹配——
+    // result.event 是 publicLifeEvent 投影，不含 account_id。
+    const plansPaused = previousStatus !== 'CANCELLED' && event.status === 'CANCELLED'
+      ? pausePlansOnEventCancellation({ store, event, now: new Date() })
+      : { plans_paused: 0, plans_cancelled: 0 };
+    return ok({ ...result, followup_invalidated: followupInvalidated, plans_paused: plansPaused });
+  } catch (error) {
+    if (error?.status === 409 && error.code === 'VERSION_CONFLICT') {
+      error.details = { ...(error.details ?? {}), current_event: publicLifeEvent(event) };
+    }
+    throw error;
+  }
+}
+
+// PUT /life-events/{id}/followup：开启一次跟进（确认事件 ≠ 允许提醒——本路由
+// 才是许可入口）。409 冲突响应回传当前事件；响应如实声明仅站内渠道。
+function grantFollowupRoute(store, account, path, body) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const event = ownLifeEvent(store, account.account_id, path.split('/')[4]);
+  if (body?.expected_version !== event.version) {
+    const error = apiError(409, 'VERSION_CONFLICT', '生活事件版本冲突');
+    error.details = { current_event: publicLifeEvent(event) };
+    throw error;
+  }
+  const validation = validateFollowupGrantRequest(body, { event, now: new Date() });
+  if (!validation.ok) {
+    throw apiError(400, 'VALIDATION_ERROR', `跟进许可字段不合法：${validation.errors.map((item) => `${item.field} ${item.reason}`).join('；')}`, { missing_fields: validation.errors.map((item) => item.field), field_errors: validation.errors });
+  }
+  const granted = grantFollowup({ store, account, event, validated: validation.value, now: new Date() });
+  return created({
+    grant: publicFollowupGrant(granted.grant),
+    job: publicFollowupJob(granted.job),
+    replayed: granted.replayed === true,
+    superseded: granted.superseded ?? { grants_revoked: 0, jobs_cancelled: 0 },
+    channel: 'IN_APP',
+    push_configured: false,
+    note: '跟进许可已开启；到期且符合准入、静默与频控条件时在对话消息流产生一条站内消息。当前未配置 Push 渠道。'
+  });
+}
+
+// DELETE /life-events/{id}：软删资产 + 投影即刻不可见 + 删除账本/回执（202）。
+// A2 联动：许可撤销与待发送任务取消同请求事务（消息先提交则不撤回已见内容）。
+// A3 联动：派生计划非终态清理、卡片行下线（视图随源消失）。
+function deleteLifeEventRoute(store, account, path) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const event = ownLifeEvent(store, account.account_id, path.split('/')[4]);
+  const followup = revokeFollowupsOnDeletion({ store, event, now: new Date() });
+  const plansCleaned = cleanupPlansOnEventDeletion({ store, event, now: new Date() });
+  const result = deleteLifeEvent({ store, account, event, now: new Date() });
+  return { status: 202, body: { ...result, followup_revoked: followup, plans_cleaned_up: plansCleaned } };
+}
+
+// ---- 共同计划路由（六项能力 A3）：路由体只做解析+authorize+域函数调用，
+// 业务全在 plan-service/plan-schema。----
+
+// 归属校验：不存在/跨账户统一 404，不区分原因。
+function ownPlan(store, accountId, id) { const plan = findCompanionPlan(store, accountId, id); if (!plan) throw apiError(404, 'RESOURCE_NOT_FOUND', '计划不存在'); return plan; }
+function ownArtifactCard(store, accountId, id) { const card = store.artifactCards.get(id); if (!card || card.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '卡片不存在'); return card; }
+function ownActionRequest(store, accountId, id) { const action = store.actionRequests.get(id); if (!action || action.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '行动请求不存在'); return action; }
+
+// POST /companion-plans：提议→草案（不建立计划、不开提醒）。事件可选；
+// 同事件旧 DRAFT supersede；卡片行/卡片消息以 ARTIFACT_CARDS 开关守卫
+//（关=不产卡，计划功能不受损）。
+async function createPlanDraftRoute(store, account, body, context, planProposer) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const event = body?.event_id ? ownLifeEvent(store, account.account_id, body.event_id) : null;
+  const validation = validatePlanDraftRequest(body, { event });
+  if (!validation.ok) {
+    throw apiError(400, 'VALIDATION_ERROR', `计划草案字段不合法：${validation.errors.map((item) => `${item.field} ${item.reason}`).join('；')}`, { missing_fields: validation.errors.map((item) => item.field), field_errors: validation.errors });
+  }
+  const character = resolveCharacterScope(store, account.account_id, { characterId: body?.character_id !== undefined ? body.character_id : event?.character_id }).character;
+  if (event && event.character_id !== character.character_id) throw apiError(409, 'CHARACTER_SCOPE_MISMATCH', '事件与角色不一致');
+  const composed = await composePlanProposal({
+    templateVersion: validation.value.template_version, supportMode: validation.value.support_mode,
+    event, character: character ? { name: character.name } : null,
+    model: planProposer ?? null, now: new Date()
+  });
+  const draft = createPlanDraft({
+    store, account, event, characterId: character.character_id, validated: validation.value, proposal: composed, now: new Date(),
+    createCard: devFlagOn(context, 'ARTIFACT_CARDS', account.account_id)
+  });
+  return created({
+    plan: publicPlan(draft.plan, draft.steps),
+    card: draft.card ? publicArtifactCard(draft.card) : null,
+    superseded: draft.superseded,
+    note: '这是可编辑草案，接受后才建立计划；接受不自动开启提醒（提醒需在接受时单独勾选）。'
+  });
+}
+
+// 五条计划 action 路由共用：expected_version 乐观锁 + 状态机；ACTION_EXECUTION
+// 开启时成功后透明留痕（同一次用户确认=审批+执行两状态，§4.6；失败不占幂等
+// 键，关闭时计划照常工作只是不记录）。
+async function planActionRoute(store, account, path, body, context) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const plan = ownPlan(store, account.account_id, path.split('/')[4]);
+  const action = path.split('/')[5];
+  const recordAction = devFlagOn(context, 'ACTION_EXECUTION', account.account_id);
+  const run = async () => {
+    if (action === 'accept') return acceptPlanRoute(store, account, plan, body, context);
+    if (action === 'pause') return pausePlan({ store, plan, now: new Date() });
+    if (action === 'resume') return resumePlan({ store, plan, now: new Date() });
+    if (action === 'cancel') return cancelPlan({ store, plan, now: new Date() });
+    return completePlan({ store, plan, confirm: body?.confirm === true, now: new Date() });
+  };
+  const result = await run();
+  if (recordAction) {
+    await recordTransparentAction({
+      store, accountId: account.account_id, characterId: plan.character_id,
+      actionType: `PLAN_${action.toUpperCase()}`, targetRef: plan.plan_id, targetVersion: plan.version,
+      parameters: { expected_version: body?.expected_version ?? null, confirm: body?.confirm === true },
+      idempotencyKey: `plan:${plan.plan_id}:${action}:${plan.version}`,
+      execute: async () => ({ result_ref: `companion-plans/${plan.plan_id}` }),
+      now: new Date()
+    }).catch(() => {/* 留痕失败不阻断已成功的用户操作 */});
+  }
+  return ok({
+    ...result,
+    action_recorded: recordAction,
+    note: action === 'resume' ? '已恢复；不补发暂停期间的提醒，如需到期提醒请重新开启。' : undefined
+  });
+}
+
+// accept 的专用分支：followup 子对象要求 FOLLOWUP_DISPATCH 开（依赖功能的
+// 独立开关，不静默降级也不悄悄替用户开提醒）。
+function acceptPlanRoute(store, account, plan, body, context) {
+  if (body?.followup != null && !devFlagOn(context, 'FOLLOWUP_DISPATCH', account.account_id)) {
+    throw apiError(400, 'VALIDATION_ERROR', '跟进调度未开启，不能在计划接受时附带提醒');
+  }
+  const event = plan.event_id ? ownLifeEvent(store, account.account_id, plan.event_id) : null;
+  const validation = validateAcceptRequest(body, { event, now: new Date() });
+  if (!validation.ok) {
+    throw apiError(400, 'VALIDATION_ERROR', `接受请求字段不合法：${validation.errors.map((item) => `${item.field} ${item.reason}`).join('；')}`, { missing_fields: validation.errors.map((item) => item.field), field_errors: validation.errors });
+  }
+  try {
+    return acceptPlan({ store, account, plan, validated: validation.value, event, now: new Date() });
+  } catch (error) {
+    if (error?.status === 409 && (error.code === 'VERSION_CONFLICT' || error.code === 'PLAN_DRAFT_EXPIRED' || error.code === 'PLAN_STATE_CONFLICT')) {
+      error.details = { ...(error.details ?? {}), current_plan: publicPlan(store.companionPlans.get(plan.plan_id), planSteps(store, plan.plan_id)) };
+    }
+    throw error;
+  }
+}
+
+// PATCH /companion-plans/{id}/steps/{stepId}：字段白名单 + 计划聚合锁。
+function patchPlanStepRoute(store, account, path, body) {
+  authorize(account, 'WRITE_MEMORY', store);
+  const plan = ownPlan(store, account.account_id, path.split('/')[4]);
+  const { expected_version: expectedVersion, ...patch } = body ?? {};
+  const validation = validateStepPatch(patch);
+  if (!validation.ok) {
+    throw apiError(400, 'VALIDATION_ERROR', `步骤字段不合法：${validation.errors.map((item) => `${item.field} ${item.reason}`).join('；')}`, { missing_fields: validation.errors.map((item) => item.field), field_errors: validation.errors });
+  }
+  try {
+    return ok(patchPlanStep({ store, plan, stepId: path.split('/')[6], expectedVersion, patch: validation.value, now: new Date() }));
+  } catch (error) {
+    if (error?.status === 409) {
+      error.details = { ...(error.details ?? {}), current_plan: publicPlan(store.companionPlans.get(plan.plan_id), planSteps(store, plan.plan_id)) };
+    }
+    throw error;
+  }
+}
+
+// GET /artifacts/{id}：现场渲染卡片（视图不落库）；format=markdown 文本导出。
+function getArtifactRoute(store, account, path, url) {
+  const card = ownArtifactCard(store, account.account_id, path.split('/')[4]);
+  let built;
+  if (card.source_type === 'COMPANION_PLAN') {
+    const plan = store.companionPlans.get(card.source_id);
+    if (!plan || plan.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '卡片来源不存在');
+    built = buildPlanCard({ card, plan, steps: planSteps(store, plan.plan_id) });
+  } else {
+    const event = store.lifeEvents.get(card.source_id);
+    if (!event || event.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '卡片来源不存在');
+    built = card.type === 'READING_LOG_V1' ? buildReadingLogCard({ card, event }) : buildEventCard({ card, event });
+  }
+  if (!built.ok) throw apiError(409, 'CARD_CONTENT_INVALID', `卡片内容不合法：${built.reason}（显示受控摘要，请重载）`, { fallback_summary: { artifact_id: card.artifact_id, type: card.type, schema_version: card.schema_version } });
+  const actionsValidation = validateCardActions(built.value.actions);
+  if (!actionsValidation.ok) throw apiError(409, 'CARD_ACTION_INVALID', actionsValidation.reason);
+  const format = url.searchParams.get('format');
+  if (format === 'markdown') {
+    return { status: 200, contentType: 'text/markdown; charset=utf-8', body: renderCardMarkdown(built.value) };
+  }
+  if (format && format !== 'json') throw apiError(400, 'VALIDATION_ERROR', 'format 只能是 json 或 markdown');
+  return ok({ card: built.value });
+}
+
+// POST /action-requests：显式审批入口——白名单外 400（模型/客户端不能发明
+// 动作）。首批仅 ACCEPT_PLAN；批准后的执行由 approve 路由触发。
+function createActionRequestRoute(store, account, body) {
+  const permission = ACTION_TYPE_REGISTRY[body?.action_type]?.permission;
+  if (!permission) {
+    throw apiError(400, 'ACTION_TYPE_UNKNOWN', `未知动作类型：${String(body?.action_type)}（白名单：${Object.keys(ACTION_TYPE_REGISTRY).join('/')}）`);
+  }
+  authorize(account, permission, store);
+  const idempotencyKey = requiredText(body?.idempotency_key, 'idempotency_key');
+  const target = ownPlan(store, account.account_id, requiredText(body?.target_ref, 'target_ref'));
+  const character = resolveCharacterScope(store, account.account_id, { characterId: body?.character_id !== undefined ? body.character_id : target.character_id }).character;
+  if (target.character_id !== character.character_id) throw apiError(409, 'CHARACTER_SCOPE_MISMATCH', '目标与角色不一致');
+  const { action, replayed } = proposeAction({
+    store, accountId: account.account_id,
+    characterId: character.character_id,
+    actionType: body.action_type, targetRef: requiredText(body?.target_ref, 'target_ref'),
+    targetVersion: Number.isInteger(body?.target_version) ? body.target_version : null,
+    parameters: body?.parameters && typeof body.parameters === 'object' ? body.parameters : {},
+    idempotencyKey, now: new Date()
+  });
+  return created({ action_request: publicActionRequest(action), replayed, note: '审批期限 15 分钟；批准绑定当前参数与目标版本，参数变化后须重新提议。' });
+}
+
+// approve / reject / cancel。approve 短事务重验（assertExecutable：状态/digest/
+// 过期/目标版本/账户）后执行注册表动作——首批 ACCEPT_PLAN 委托
+// plan-service.acceptPlan（expected_version 用提议时绑定的 target_version）。
+function actionRequestDecisionRoute(store, account, path) {
+  const action = ownActionRequest(store, account.account_id, path.split('/')[4]);
+  const decision = path.split('/')[5];
+  const now = new Date();
+  if (decision === 'reject') return ok({ action_request: publicActionRequest(rejectAction({ store, action, now })) });
+  if (decision === 'cancel') return ok({ action_request: publicActionRequest(cancelAction({ store, action, now })) });
+  authorize(account, ACTION_TYPE_REGISTRY[action.action_type]?.permission ?? 'WRITE_MEMORY', store);
+  const approved = approveAction({ store, action, now });
+  const current = store.companionPlans.get(action.target_ref);
+  const verdict = assertExecutable({ action: approved, currentTargetVersion: current ? current.version : null, account, now });
+  if (!verdict.executable) {
+    const lapsed = verdict.reason === 'EXPIRED' ? lapseIfExpired(approved, store, now) : approved;
+    throw apiError(409, 'ACTION_NOT_EXECUTABLE', `执行前重验未通过：${verdict.reason}；请重新提议`, { action_request: publicActionRequest(lapsed), reason: verdict.reason });
+  }
+  if (action.action_type !== 'ACCEPT_PLAN') throw apiError(409, 'ACTION_NOT_EXECUTABLE', '该动作暂不支持站内执行');
+  const plan = ownPlan(store, account.account_id, action.target_ref);
+  const accepted = acceptPlan({ store, account, plan, validated: { expected_version: action.target_version, followup: null }, event: plan.event_id ? ownLifeEvent(store, account.account_id, plan.event_id) : null, now });
+  const executed = Object.freeze({ ...store.actionRequests.get(action.action_id), state: 'SUCCEEDED', result_ref: `companion-plans/${plan.plan_id}`, executed_at: now.toISOString(), updated_at: now.toISOString() });
+  store.actionRequests.set(action.action_id, executed);
+  return ok({ action_request: publicActionRequest(executed), result: accepted });
+}
+function ownAsset(store, accountId, id) { const item = store.assets.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '关系资产不存在'); return item; }
+function currentRevisionTarget(store, candidate) {
+  const accountId = candidate.account_id;
+  if (!memoryV3RecallEnabled(store, accountId)) return null;
+  const source = store.messages.get(candidate.source_message_id);
+  const conversation = source && store.conversations.get(source.conversation_id);
+  if (!source || source.deleted_at || source.actor !== 'USER' || source.safety_level !== 'R0' ||
+      !(Date.parse(source.retention_expires_at) > Date.now()) || source.source_version !== candidate.v3_revision.message_version ||
+      !conversation || conversation.deleted_at || conversation.status === 'DELETED' || !(Date.parse(conversation.retention_expires_at) > Date.now()) || conversation.account_id !== accountId ||
+      conversation.character_id !== candidate.character_id) return null;
+  const targets = activeAssets(store, accountId).filter((asset) => asset.character_id === candidate.character_id &&
+    !asset.deleted_at && asset.value?.fact_key === candidate.normalized_value?.fact_key);
+  if (targets.length !== 1) return null;
+  const [target] = targets;
+  return target.asset_id === candidate.v3_revision.asset_id && String(target.version) === candidate.v3_revision.asset_version ? target : null;
+}
+
+function ownCandidates(store, accountId) {
+  return [...store.candidates.values()].filter((item) => item.account_id === accountId && item.state === 'CANDIDATE' && Date.parse(item.expires_at) > Date.now())
+    .flatMap((item) => {
+      const { v3_revision: proposal, ...candidate } = item;
+      if (proposal) {
+        const target = currentRevisionTarget(store, item);
+        if (!target) return [];
+        const revisionTarget = { asset_id: target.asset_id, display_text: target.display_text };
+        return [{ ...candidate, revision_target: revisionTarget, conflicts_with: [revisionTarget] }];
+      }
+      return [{ ...candidate, conflicts_with: detectAssetConflicts(store, accountId, item.character_id, item.display_text, item.normalized_value) }];
+    });
+}
+function activeAssets(store, accountId) { return [...store.assets.values()].filter((item) => item.account_id === accountId && item.state === 'ACTIVE' && (!item.valid_until || new Date(item.valid_until).getTime() > Date.now())); }
+async function accountIdForRequest(req, store, trialAuth = null, { allowDevelopmentTokens = true } = {}) {
+  const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const developmentId = TOKENS.get(token);
+  if (allowDevelopmentTokens && developmentId) return typeof store.resolveAccountId === 'function' ? store.resolveAccountId(developmentId) : developmentId;
+  if (trialAuth && typeof trialAuth.resolveAccessToken === 'function') {
+    const trialAccountId = await trialAuth.resolveAccessToken(token);
+    if (trialAccountId) return trialAccountId;
+  }
+  // 注册鉴权骨架签发的动态 Access Token（仅内存 store 支持）。
+  if (allowDevelopmentTokens && authServiceFor(store)) return authServiceFor(store).resolveAccessToken(token);
+  return null;
+}
+
+function trialAuthFor(store, injectedTrialAuth = null) {
+  if (injectedTrialAuth) return injectedTrialAuth;
+  if (store.__trialInviteAuth) return store.__trialInviteAuth;
+  if (typeof store.createTrialSession === 'function' && typeof store.resolveTrialAccessToken === 'function') {
+    store.__trialInviteAuth = {
+      createSession: (input) => store.createTrialSession(input),
+      resolveAccessToken: (token) => store.resolveTrialAccessToken(token),
+      refreshSession: (input) => store.refreshTrialSession(input)
+    };
+    return store.__trialInviteAuth;
+  }
+  store.__trialInviteAuth = new MemoryTrialInviteAuth({ store });
+  return store.__trialInviteAuth;
+}
+
+function authServiceFor(store, smsSender = null) {
+  if (store.__authService) return store.__authService;
+  if (typeof store.resolveAccountId === 'function') return null; // Postgres 请求作用域 store 不支持进程内 Token。
+  store.__authService = new AuthService({ store, smsSender });
+  return store.__authService;
+}
+
+async function createSmsChallenge(store, body, smsSender = null) {
+  const service = authServiceFor(store, smsSender);
+  if (!service) throw apiError(503, 'AUTH_NOT_AVAILABLE', '该运行时未启用注册鉴权');
+  try {
+    return ok(await service.createSmsChallenge({ phone: body?.phone }));
+  } catch (error) { throw authApiError(error); }
+}
+
+function registerAccount(store, body) {
+  const service = authServiceFor(store);
+  if (!service) throw apiError(503, 'AUTH_NOT_AVAILABLE', '该运行时未启用注册鉴权');
+  try {
+    const { account, tokens } = service.register({
+      phone: body?.phone, code: body?.code, dateOfBirth: body?.date_of_birth, confirmed18Plus: body?.confirmed_18_plus
+    });
+    return created({ account: { account_id: account.account_id, age_status: account.age_status }, tokens, note: '注册创建 AGE_UNVERIFIED 账户；完成必要告知与年龄声明后才能进入伴侣互动。' });
+  } catch (error) { throw authApiError(error); }
+}
+
+function refreshTokens(store, body) {
+  const service = authServiceFor(store);
+  if (!service) throw apiError(503, 'AUTH_NOT_AVAILABLE', '该运行时未启用注册鉴权');
+  try {
+    return ok({ tokens: service.refresh({ refreshToken: body?.refresh_token }) });
+  } catch (error) { throw authApiError(error); }
+}
+
+async function createTrialSession(trialAuth, body) {
+  try {
+    const result = await trialAuth.createSession({ inviteCode: body?.invite_code });
+    return created({ account: { account_id: result.account_id, age_status: 'AGE_UNVERIFIED' }, tokens: result.tokens,
+      authentication: 'closed-trial-invite', note: '封闭试用账户已建立。完成 AI 告知和年龄声明后才能进入互动。' });
+  } catch (error) { throw trialAuthApiError(error); }
+}
+
+async function refreshTrialSession(trialAuth, body) {
+  try {
+    const result = await trialAuth.refreshSession({ refreshToken: body?.refresh_token });
+    return ok({ account: { account_id: result.account_id }, tokens: result.tokens, authentication: 'closed-trial-invite' });
+  } catch (error) { throw trialAuthApiError(error); }
+}
+
+function trialAuthApiError(error) {
+  if (error instanceof TrialAuthError) return apiError(error.code === 'TRIAL_SESSION_INVALID' ? 401 : 401, error.code, error.message);
+  return apiError(503, 'TRIAL_AUTH_UNAVAILABLE', '试用登录暂不可用，请稍后重试');
+}
+
+function authApiError(error) {
+  const status = error.code === 'VALIDATION_ERROR' || error.code === 'SMS_CODE_INVALID' || error.code === 'SMS_CHALLENGE_NOT_FOUND' ? 400
+    : error.code === 'PHONE_ALREADY_REGISTERED' ? 409
+    : error.code === 'REGISTRATION_RATE_LIMITED' ? 429
+    : error.code === 'REFRESH_TOKEN_INVALID' ? 401
+    : 502;
+  return apiError(status, error.code || 'AUTH_ERROR', error.message);
+}
+function requireAccount(req, store, authenticatedAccountId = null) { const account = authenticatedAccountId && store.account(authenticatedAccountId); if (!account) throw apiError(401, 'AUTH_REQUIRED', '需要有效的试用会话或开发 Bearer token'); return account; }
+function ageStatus(account) { return { status: account.age_status, reason_codes: account.age_reason_codes || [], allowed_actions: account.age_status === 'AGE_PASS' ? ['COMPANION_INTERACTION', 'DATA_RIGHTS'] : ['VIEW_NOTICE', 'DECLARE_AGE', 'APPEAL_AGE', 'DATA_RIGHTS'], policy: 'deterministic-development-only', enhanced_verification: account.age_status === 'AGE_REVIEW' ? { state: 'REQUIRED', provider: null, assertion: null } : { state: 'NOT_REQUIRED' } }; }
+function publicAccount(account, authentication = 'synthetic-development-token-only') { return { account_id: account.account_id, account_status: account.account_status, age_status: account.age_status, revocation_epoch: account.revocation_epoch, authentication }; }
+// 供应商调用埋点与图片任务状态机已抽至领域模块，与独立 Worker 进程共用：
+// ./domain/operation-metrics.js、./domain/image-job-advance.js。
+function ownOperationMetrics(store, accountId) { return [...(store.operationMetrics?.values() || [])].filter((item) => item.account_id === accountId).map(({ metric_id, capability, provider, model_version, input_tokens, output_tokens, latency_ms, outcome, created_at }) => ({ metric_id, capability, provider, model_version, input_tokens, output_tokens, latency_ms, outcome, created_at })); }
+function ownTrialFeedback(store, accountId) { return [...(store.trialFeedback?.values() || [])].filter((item) => item.account_id === accountId).map(publicTrialFeedback); }
+function publicTrialFeedback(feedback) { return { feedback_id: feedback.feedback_id, category: feedback.category, rating: feedback.rating, note: feedback.note, created_at: feedback.created_at }; }
+function publicNotice(notice) { return { ...notice }; }
+function publicTtsJob(job) { return { job_id: job.job_id, type: job.type, state: job.state, attempts: job.attempts, source_message_id: job.source_message_id, voice: { voice_id: job.voice_id || null, voice_version: job.voice_version || null, voice_gender: job.voice_gender || 'unspecified', authorization_record_id: job.authorization_record_id || null, rights_review_id: job.rights_review_id || null, rights_review_state: job.rights_review_state || null }, emotion: job.emotion_category ? { category: job.emotion_category, intensity: job.emotion_intensity ?? null, source: job.emotion_source || null } : null, world_state_id: job.world_state_id || null, world_state_version: job.world_state_version || null, result_asset_id: job.result_asset_id, failure_code: job.failure_code, created_at: job.created_at }; }
+function publicAsrJob(job) { return { job_id: job.job_id, type: job.type, state: job.state, attempts: job.attempts, input_asset_id: job.input_asset_id, transcript: job.transcript_text ? { text: job.transcript_text, state: job.transcript_state, version: 1 } : null, failure_code: job.failure_code, created_at: job.created_at }; }
+function publicImageJob(job) { return { job_id: job.job_id, type: job.type, state: job.state, attempts: job.attempts, reference_asset_id: job.reference_asset_id, source_message_id: job.source_message_id || null, world_state_id: job.world_state_id || null, world_state_version: job.world_state_version || null, result_asset_id: job.result_asset_id, failure_code: job.failure_code, created_at: job.created_at }; }
+function resolvedTtsVoiceProfile(ttsGenerator, gender = 'unspecified') {
+  // Direct function injection is only used by the local synthetic test harness.
+  // Runtime-created Tencent adapters must supply an operator-recorded profile;
+  // adapters that configure a separate male voice expose voiceProfileFor(gender).
+  const profile = (typeof ttsGenerator.voiceProfileFor === 'function' ? ttsGenerator.voiceProfileFor(gender) : null)
+    || ttsGenerator.voiceProfile || {
+      voice_id: 'development-synthetic-voice', voice_version: 'development-v1',
+      authorization_record_id: 'development-synthetic-authorization', rights_review_id: 'development-synthetic-rights-review',
+      rights_review_state: 'APPROVED'
+    };
+  if (!['voice_id', 'voice_version', 'authorization_record_id', 'rights_review_id'].every((key) => typeof profile[key] === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(profile[key]))) {
+    throw apiError(503, 'TTS_VOICE_PROVENANCE_INVALID', 'TTS 音色授权溯源配置无效');
+  }
+  if (profile.rights_review_state !== 'APPROVED') throw apiError(503, 'TTS_VOICE_RIGHTS_NOT_APPROVED', 'TTS 音色权利审核尚未通过');
+  return profile;
+}
+function safeProviderErrorCode(error) {
+  const value = error?.details?.upstream_error_code;
+  return typeof value === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(value) ? value : null;
+}
+function dailyUsageApiError(error) {
+  if (!(error instanceof DailyChatUsageError)) return error;
+  if (error.code === 'DAILY_CHAT_LIMIT_REACHED' || error.code === 'TOKEN_LIMIT_REACHED') {
+    return apiError(429, error.code, error.message, error.details);
+  }
+  return apiError(502, error.code, '普通对话用量结算失败，请稍后重试');
+}
+function publicModeration(moderation) { return { decision: moderation.decision, provider_request_id: moderation.providerRequestId, policy_version: moderation.policyVersion }; }
+function publicMediaAsset(asset) { return { asset_id: asset.asset_id, type: asset.type, state: asset.state, confirmation_state: asset.confirmation_state || null, rights_review_id: asset.rights_review_id || null, conversation_id: asset.conversation_id || null, message_id: asset.message_id || null, media_type: asset.media_type, mime_type: asset.mime_type, byte_length: asset.byte_length, checksum: asset.checksum, width: asset.width || null, height: asset.height || null, metadata_stripped: asset.metadata_stripped ?? null, moderation: asset.moderation_policy_version ? { policy_version: asset.moderation_policy_version, provider_request_id: asset.provider_request_id } : null, ai_generated: asset.ai_generated, aigc_mark_version: asset.aigc_mark_version, created_at: asset.created_at }; }
+function publicReferenceImage(store, asset) {
+  const review = asset.rights_review_id ? store.contentRightsReviews.get(asset.rights_review_id) : null;
+  return { ...publicMediaAsset(asset), content_rights_review: review ? publicContentRightsReview(review) : null };
+}
+function requiredText(value, field) { if (typeof value !== 'string' || !value.trim()) throw apiError(400, 'VALIDATION_ERROR', `${field} 必填`); return value.trim(); }
+function requiredAsrMimeType(value) { if (typeof value !== 'string' || !VOICE_FORMATS[value]) throw apiError(400, 'VALIDATION_ERROR', 'mime_type 不支持'); return value; }
+function requiredImageMimeType(value) { if (!['image/jpeg', 'image/png', 'image/webp'].includes(value)) throw apiError(400, 'VALIDATION_ERROR', '图片 mime_type 不支持'); return value; }
+function decodeAsrAudio(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > Math.ceil(MAX_ASR_AUDIO_BYTES * 4 / 3) + 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 !== 0) {
+    throw apiError(400, 'VALIDATION_ERROR', 'audio_base64 无效或超过开发限制');
+  }
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.length === 0 || bytes.length > MAX_ASR_AUDIO_BYTES || bytes.toString('base64') !== value) throw apiError(400, 'VALIDATION_ERROR', 'audio_base64 无效或超过开发限制');
+  return bytes;
+}
+function decodeImage(value, maxImageBytes = 2 * 1024 * 1024) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > Math.ceil(maxImageBytes * 4 / 3) + 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 !== 0) {
+    throw apiError(400, 'VALIDATION_ERROR', 'image_base64 无效或超过大小限制');
+  }
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.length === 0 || bytes.length > maxImageBytes || bytes.toString('base64') !== value) throw apiError(400, 'VALIDATION_ERROR', 'image_base64 无效或超过开发限制');
+  return bytes;
+}
+function requireImagePipeline(imageModerator, imageStore) {
+  if (typeof imageModerator !== 'function' || !imageStore || typeof imageStore.putImage !== 'function' || typeof imageStore.createModerationUrl !== 'function' || typeof imageStore.deleteAsset !== 'function') {
+    throw apiError(503, 'IMAGE_GENERATION_NOT_ENABLED', '本地开发未显式启用图片链路');
+  }
+}
+async function safeDeleteImage(imageStore, objectKey) { try { await imageStore.deleteAsset(objectKey); } catch {} }
+function plusDays(days) { return new Date(Date.now() + days * 86400000).toISOString(); }
+function isUuid(value) { return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value); }
+function validRequestId(value) { return typeof value === 'string' && value.length <= 128 ? value : null; }
+function ok(body) { return { status: 200, body }; }
+function created(body) { return { status: 201, body }; }
+function accepted(body) { return { status: 202, body }; }
+function apiError(status, code, message, details) { const error = new Error(message); Object.assign(error, { status, code, expose: true, details }); return error; }
+
+async function idempotent(context, account, operation) {
+  const key = context.req.headers['idempotency-key'];
+  if (!key || typeof key !== 'string') throw apiError(400, 'IDEMPOTENCY_KEY_REQUIRED', '写操作需要 Idempotency-Key');
+  const storageKey = context.store.idempotencyKey(account.account_id, context.req.method, context.url.pathname, key);
+  const bodyHash = stableHash(context.body);
+  const previous = context.store.idempotency.get(storageKey);
+  if (previous) {
+    if (previous.bodyHash !== bodyHash) throw apiError(409, 'IDEMPOTENCY_CONFLICT', '同一幂等键不能使用不同请求体');
+    return previous.result;
+  }
+  const result = await operation();
+  context.store.idempotency.set(storageKey, { bodyHash, result });
+  return result;
+}
+
+function stableHash(value) { return createHash('sha256').update(JSON.stringify(sortValue(value))).digest('hex'); }
+function sortValue(value) { if (Array.isArray(value)) return value.map(sortValue); if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortValue(value[key])])); return value; }
+function readJson(req) { return new Promise((resolve, reject) => { if (['GET', 'DELETE'].includes(req.method)) return resolve({}); let data = ''; req.setEncoding('utf8'); req.on('data', (chunk) => { data += chunk; if (data.length > 3 * 1024 * 1024) reject(apiError(413, 'PAYLOAD_TOO_LARGE', '开发 API 请求过大')); }); req.on('end', () => { if (!data) return resolve({}); try { resolve(JSON.parse(data)); } catch { reject(apiError(400, 'INVALID_JSON', '请求体必须是 JSON')); } }); req.on('error', reject); }); }
+function send(res, status, body, requestId, contentType) { res.writeHead(status, { 'content-type': contentType || 'application/json; charset=utf-8', 'x-request-id': requestId, 'cache-control': 'no-store' }); res.end(contentType ? String(body) : JSON.stringify(body)); }
+function sendBinary(res, result, requestId) {
+  res.writeHead(result.status, {
+    'content-type': result.contentType,
+    'content-length': result.binary.length,
+    'content-disposition': `inline; filename="${result.filename}"`,
+    'x-content-type-options': 'nosniff',
+    'x-request-id': requestId,
+    'cache-control': 'private, no-store',
+    ...(result.aigcLabel ? { 'x-qiyu-aigc-label': result.aigcLabel } : {})
+  });
+  res.end(result.binary);
+}
+
+async function sendStatic(res, staticFile, requestId) {
+  try {
+    const file = await readFile(staticFile.file);
+    res.writeHead(200, {
+      'content-type': staticFile.type,
+      'x-request-id': requestId,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      // blob: 仅用于经 /api/v1/media-assets 鉴权代理取得的私有图片/音频对象 URL；
+      // 供应商与对象存储地址仍然被排除，浏览器不得直连。
+      'content-security-policy': "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+    });
+    res.end(file);
+  } catch {
+    send(res, 404, { error: { code: 'STATIC_ASSET_NOT_FOUND', message: '本地开发静态资源不存在', request_id: requestId, retryable: false, details: {} } }, requestId);
+  }
+}
+
+// 孤儿通话定时兜底（内存模式 API 进程 / PG 模式 Worker 进程共用）：把越限的
+// ACTIVE 通话惰性结清——未终局回合按 CALL_ENDED 失败结算、进程内音频缓冲即弃、
+// 落通话记录卡片与一次性摘要。store 全量扫描 ACTIVE 通话，账户解析由调用方注入
+// （内存模式直接取 Map；PG 模式在账户作用域事务内恒为同一账户）。
+function reapExpiredVoiceCalls(store, resolveAccount, summaryGenerator = null) {
+  const reaped = reapExpiredCalls(store);
+  for (const call of reaped) {
+    const account = resolveAccount(call.account_id);
+    if (!account) continue;
+    for (const turn of callTurns(store, call.call_id)) {
+      if (!TURN_TERMINAL_STATES.has(turn.state)) {
+        callAudioRegistry.discard(turn.turn_id);
+        settleTurnSafely(store, call, turn, { state: 'FAILED', failureCode: 'CALL_ENDED', now: new Date() });
+      }
+    }
+    settleEndedCallSideEffects(store, account, call, summaryGenerator);
+  }
+  return reaped;
+}
+
+module.exports = { createApp, TOKENS, rankAssetsForContext, callAudioRegistry, reapExpiredVoiceCalls, internalMetricsText };

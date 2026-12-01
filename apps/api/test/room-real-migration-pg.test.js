@@ -1,0 +1,54 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),{Pool}=require('pg'),{readFile}=require('node:fs/promises'),path=require('node:path'),{randomUUID}=require('node:crypto');
+const url=process.env.QIYU_ROOMS_PG_URL;
+test('093 changes structured room domains and cached replies without changing text or identifiers',{skip:!url&&'isolated PostgreSQL required'},async t=>{
+ const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.match(parsed.pathname,/^\/qiyu_activities_test_/);
+ const pool=new Pool({connectionString:url}),client=await pool.connect(),schema=`room_domain_${randomUUID().replaceAll('-','')}`;
+ t.after(async()=>{await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);client.release();await pool.end();});
+ await client.query(`CREATE SCHEMA ${schema}`);await client.query(`SET search_path TO ${schema},public`);
+ await client.query(`CREATE TABLE schema_migrations(migration_id text PRIMARY KEY);
+ CREATE TABLE companion_rooms(room_id uuid PRIMARY KEY,domain text DEFAULT 'ROOM_SHARED' CHECK(domain='ROOM_SHARED'),payload_json jsonb);
+ CREATE TABLE companion_room_messages(message_id uuid PRIMARY KEY,domain text CHECK(domain='ROOM_SHARED'),payload_json jsonb);
+ CREATE TABLE companion_room_turns(payload_json jsonb);CREATE TABLE companion_room_actions(payload_json jsonb);
+ CREATE TABLE call_sessions(kind text,room_payload_json jsonb);CREATE TABLE idempotency_keys(request_path text,response_body jsonb);`);
+ const id=randomUUID(),payload={domain:'ROOM_SHARED',text:'用户原文 ROOM_SHARED 必须保留',room_id:id},nested={result:{message:payload},commits:{example:{message:payload}},array:[payload,'ROOM_SHARED']};
+ await client.query('INSERT INTO companion_rooms VALUES($1,$2,$3)',[id,'ROOM_SHARED',payload]);await client.query('INSERT INTO companion_room_messages VALUES($1,$2,$3)',[id,'ROOM_SHARED',payload]);
+ const missingId=randomUUID();await client.query('INSERT INTO companion_rooms VALUES($1,$2,$3)',[missingId,'ROOM_SHARED',{room_id:missingId,text:'legacy omitted domain'}]);
+ for(const table of ['companion_room_turns','companion_room_actions'])await client.query(`INSERT INTO ${table} VALUES($1)`,[nested]);
+ await client.query("INSERT INTO call_sessions VALUES('ROOM',$1)",[nested]);await client.query("INSERT INTO idempotency_keys VALUES('/api/v1/rooms/example/messages',$1),('/api/v1/conversations/example/messages',$1)",[nested]);
+ const sql=await readFile(path.resolve(__dirname,'../../../infra/postgres/migrations/093_room_real_domain.sql'),'utf8');await client.query(sql);
+ const expected={...payload,domain:'ROOM_REAL'},mapped={result:{message:expected},commits:{example:{message:expected}},array:[expected,'ROOM_SHARED']};
+ const room=(await client.query('SELECT * FROM companion_rooms WHERE room_id=$1',[id])).rows[0];assert.equal(room.room_id,id);assert.equal(room.domain,'ROOM_REAL');assert.deepEqual(room.payload_json,expected);
+ assert.deepEqual((await client.query('SELECT payload_json FROM companion_rooms WHERE room_id=$1',[missingId])).rows[0].payload_json,{room_id:missingId,text:'legacy omitted domain',domain:'ROOM_REAL'});
+ assert.deepEqual((await client.query('SELECT payload_json FROM companion_room_messages')).rows[0].payload_json,expected);
+ for(const table of ['companion_room_turns','companion_room_actions'])assert.deepEqual((await client.query(`SELECT payload_json FROM ${table}`)).rows[0].payload_json,mapped);
+ assert.deepEqual((await client.query('SELECT room_payload_json FROM call_sessions')).rows[0].room_payload_json,mapped);
+ const caches=(await client.query('SELECT * FROM idempotency_keys ORDER BY request_path')).rows;assert.deepEqual(caches[0].response_body,nested);assert.deepEqual(caches[1].response_body,mapped);
+ await assert.rejects(client.query('INSERT INTO companion_rooms(room_id,payload_json) VALUES($1,$2)',[randomUUID(),payload]),e=>e.code==='23514');
+ await assert.rejects(client.query("INSERT INTO companion_rooms(room_id,payload_json) VALUES($1,'{}')",[randomUUID()]),e=>e.code==='23514');
+ assert.equal((await client.query('SELECT migration_id FROM schema_migrations')).rows[0].migration_id,'093_room_real_domain.sql');
+});
+
+test('093 upgrades the complete 001-090 schema with existing rooms and preserves account RLS',{skip:!url&&'isolated PostgreSQL required'},async t=>{
+ const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.match(parsed.pathname,/^\/qiyu_activities_test_/);
+ const db=`qiyu_activities_test_domain_${randomUUID().replaceAll('-','').slice(0,12)}`;
+ const adminUrl=new URL(url);adminUrl.pathname='/postgres';const admin=new Pool({connectionString:adminUrl.href});
+ await admin.query(`CREATE DATABASE ${db}`);await admin.end();
+ const target=new URL(url);target.pathname=`/${db}`;const pool=new Pool({connectionString:target.href});t.after(()=>pool.end());
+ const root=path.resolve(__dirname,'../../../infra/postgres'),{readdir}=require('node:fs/promises');
+ await pool.query(await readFile(path.join(root,'init/00-extensions-and-roles.sql'),'utf8'));
+ const files=(await readdir(path.join(root,'migrations'))).filter(name=>/^\d{3}.*\.sql$/.test(name)&&Number(name.slice(0,3))<=90).sort();
+ for(const file of files)await pool.query(await readFile(path.join(root,'migrations',file),'utf8'));
+ const accountId=randomUUID(),otherId=randomUUID(),characterId=randomUUID(),secondCharacterId=randomUUID(),roomId=randomUUID(),messageId=randomUUID();
+ await pool.query('INSERT INTO accounts(account_id) VALUES($1),($2)',[accountId,otherId]);await pool.query('INSERT INTO characters(character_id,account_id) VALUES($1,$2),($3,$2)',[characterId,accountId,secondCharacterId]);
+ const room={room_id:roomId,account_id:accountId,domain:'ROOM_SHARED',participant_ids:[characterId,secondCharacterId],state:'ACTIVE',epoch:1,version:1,next_seq:2,rotation:0};
+ const message={message_id:messageId,account_id:accountId,room_id:roomId,domain:'ROOM_SHARED',seq:1,actor:'USER',speaker_character_id:null,text:'迁移前原文含 ROOM_SHARED',epoch:1,state:'COMMITTED'};
+ await pool.query("INSERT INTO companion_rooms(room_id,account_id,state,epoch,version,payload_json) VALUES($1,$2,'ACTIVE',1,1,$3)",[roomId,accountId,room]);
+ await pool.query('INSERT INTO companion_room_members(room_id,account_id,character_id,slot) VALUES($1,$2,$3,1),($1,$2,$4,2)',[roomId,accountId,characterId,secondCharacterId]);
+ await pool.query("INSERT INTO companion_room_messages(message_id,room_id,account_id,seq,domain,payload_json) VALUES($1,$2,$3,1,'ROOM_SHARED',$4)",[messageId,roomId,accountId,message]);
+ await pool.query(await readFile(path.join(root,'migrations/093_room_real_domain.sql'),'utf8'));
+ const rows=(await pool.query('SELECT message_id,domain,payload_json FROM companion_room_messages')).rows;assert.equal(rows.length,1);assert.equal(rows[0].message_id,messageId);assert.deepEqual(rows[0].payload_json,{...message,domain:'ROOM_REAL'});
+ const client=await pool.connect();try{await client.query('BEGIN');await client.query('SET LOCAL ROLE qiyu_app');await client.query("SELECT set_config('app.account_id',$1,true)",[otherId]);assert.equal((await client.query('SELECT * FROM companion_rooms')).rowCount,0);assert.equal((await client.query('SELECT * FROM companion_room_messages')).rowCount,0);await client.query("SELECT set_config('app.account_id',$1,true)",[accountId]);assert.equal((await client.query('SELECT * FROM companion_rooms')).rowCount,1);await client.query('COMMIT');}finally{client.release();}
+ assert.equal((await pool.query('SELECT count(*) AS n FROM schema_migrations')).rows[0].n,String(files.length+1));
+ t.diagnostic(`Retained isolated upgrade fixture: ${db}`);
+});

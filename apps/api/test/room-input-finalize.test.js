@@ -1,0 +1,56 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {finalizeRoomInput}=require('../src/persistence/postgres-room-input-finalize');
+const {finalizeRoomInputRequest}=require('../src/persistence/postgres-room-input-finalize');
+test('request wrapper rejects a hash for a different body before opening a transaction',async()=>{
+ let opened=false;
+ await assert.rejects(finalizeRoomInputRequest({body:{text:'changed'},requestHash:'wrong',store:{withAccountTransaction(){opened=true;}}}),{code:'IDEMPOTENCY_CONFLICT'});
+ await assert.rejects(finalizeRoomInputRequest({body:{text:'changed',client_message_id:'one'},clientActionId:'two',store:{withAccountTransaction(){opened=true;}}}),{code:'ROOM_MODERATION_REQUEST_INVALID'});
+ assert.equal(opened,false);
+});
+test('finalize checks epochs before executing and returns blocked without writing a message',async()=>{
+ let calls=0,decision;
+ const record={state:'RESERVED',request_hash:'hash',client_action_id:'action',room_epoch:3,revocation_epoch:4};
+ record.request_key='key';
+ const scoped={idempotency:new Map(),idempotencyKey:(...args)=>args.join(':'),accounts:new Map([['a',{revocation_epoch:4}]]),companionRooms:new Map([['r',{account_id:'a',state:'ACTIVE',epoch:3}]]),messages:new Map(),conversations:new Map(),assets:new Map(),client:{query:async(sql,args)=>sql.startsWith('SELECT g.')?{rows:[]}:sql.startsWith('SELECT')?{rows:[record]}:(decision=args[5],{rowCount:1,rows:[{state:'REJECTED'}]})}};
+ const store={withAccountTransaction:async(_id,fn)=>fn(scoped)};
+ Object.assign(scoped.accounts.get('a'),{account_id:'a',account_status:'OPEN',age_status:'AGE_PASS',user_pause_state:'ACTIVE',safety_mode:'R0_NORMAL',service_mode:'FULL'});
+ scoped.noticeFor=()=>({displayed_at:'2026-01-01'});
+ for(const [field,value,code] of [['account_status','CLOSED','ACCOUNT_NOT_OPEN'],['age_status','AGE_REVIEW','AGE_NOT_PASSED'],['user_pause_state','PAUSED','USER_PAUSED'],['service_mode','LIMITED','SERVICE_LIMITED']]){
+  const account=scoped.accounts.get('a'),old=account[field];account[field]=value;
+  await assert.rejects(finalizeRoomInput({store,accountId:'a',roomId:'r',requestKey:'key',requestHash:'hash',clientActionId:'action',result:{decision:'PASS'},authorizeReplay:async()=>{},execute:async()=>{calls++;}}),{code});account[field]=old;
+ }
+ const args={store,accountId:'a',roomId:'r',requestKey:'key',requestHash:'hash',clientActionId:'action',result:{decision:'BLOCK'},authorizeReplay:async()=>{},execute:async()=>{calls++;}};
+ scoped.noticeFor=()=>({displayed_at:null});
+ await assert.rejects(finalizeRoomInput(args),{code:'REQUIRED_NOTICE_PENDING'});
+ record.state='APPROVED';
+ await assert.rejects(finalizeRoomInput({...args,result:null}),{code:'REQUIRED_NOTICE_PENDING'});
+ scoped.noticeFor=()=>({displayed_at:'2026-01-01'});record.state='RESERVED';
+ assert.deepEqual(await finalizeRoomInput(args),{blocked:true});assert.equal(decision,'BLOCK');assert.equal(calls,0);
+ scoped.companionRooms.get('r').epoch=4;
+ await assert.rejects(finalizeRoomInput({...args,result:{decision:'PASS'}}),{code:'ROOM_MODERATION_CONTEXT_CHANGED'});assert.equal(calls,0);
+ record.state='APPROVED';scoped.idempotency.set('a:POST:/api/v1/rooms/r/messages:key',{bodyHash:'hash',result:{status:202,body:{message:{message_id:'m'}}}});
+ await assert.rejects(finalizeRoomInput({...args,requestKey:'alias',result:null}),{code:'ROOM_MODERATION_REPLAY_UNAVAILABLE'});
+ const message={message_id:'m',state:'COMMITTED',text:'safe'};
+ scoped.companionRoomActions=new Map([['r:action',{result:{message}}]]);
+ scoped.companionRoomMessages=new Map([['m',{...message}]]);
+ scoped.idempotency.set('a:POST:/api/v1/rooms/r/messages:key',{bodyHash:'hash',result:{status:202,body:{message}}});
+ assert.equal((await finalizeRoomInput({...args,result:null})).status,202);
+ message.shared_dependencies=[{source_type:'MESSAGE',source_id:'revoked'}];
+ scoped.companionRoomMessages.get('m').shared_dependencies=message.shared_dependencies;
+ await assert.rejects(finalizeRoomInput({...args,result:null}),{code:'ROOM_MODERATION_REPLAY_UNAVAILABLE'});
+ message.shared_dependencies=[{source_type:'MESSAGE',source_id:'source',source_version:1}];scoped.companionRoomMessages.get('m').shared_dependencies=message.shared_dependencies;
+ scoped.characters=new Map([['c',{account_id:'a',status:'ACTIVE'}]]);scoped.conversations.set('chat',{account_id:'a',character_id:'c'});scoped.messages.set('source',{message_id:'source',conversation_id:'chat',actor:'USER',text:'source',version:1});
+ assert.equal((await finalizeRoomInput({...args,result:null})).status,202);
+ scoped.companionShareGrants.set('grant',{state:'REVOKED'});assert.equal((await finalizeRoomInput({...args,result:null})).status,202);
+ scoped.messages.get('source').deleted_at=new Date().toISOString();await assert.rejects(finalizeRoomInput({...args,result:null}),{code:'ROOM_MODERATION_REPLAY_UNAVAILABLE'});
+ delete message.shared_dependencies;
+ delete scoped.companionRoomMessages.get('m').shared_dependencies;
+ scoped.companionRoomMessages.get('m').state='EXPIRED';
+ await assert.rejects(finalizeRoomInput({...args,result:null}),{code:'ROOM_MODERATION_REPLAY_UNAVAILABLE'});
+ scoped.accounts.get('a').safety_mode='R2_CRISIS';
+ await assert.rejects(finalizeRoomInput({...args,result:null}),{code:'SAFETY_RESTRICTED'});
+ scoped.accounts.get('a').safety_mode='R0_NORMAL';
+ scoped.idempotency.set('a:POST:/api/v1/rooms/r/messages:key',{bodyHash:'hash',result:{status:410}});
+ assert.deepEqual(await finalizeRoomInput({...args,requestKey:'alias',result:null}),{status:410});assert.equal(calls,0);
+});

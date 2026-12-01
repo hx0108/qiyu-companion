@@ -22,7 +22,8 @@ const { createQwenConversationSummaryGenerator, createQwenEmbeddingProvider, cre
 const { runNextConversationSummaryJob } = require('../src/domain/conversation-summary-worker');
 const { runNextLifeEventExtractionJob } = require('../src/domain/life-event-extraction-worker');
 const { runAutomaticMemoryBatch } = require('../src/domain/automatic-memory-v2');
-const { createQwenAutomaticMemoryExtractor } = require('../src/providers/qwen-adapter');
+const { createQwenAutomaticMemoryExtractor, createQwenMemoryConsolidator } = require('../src/providers/qwen-adapter');
+const { runNextMemoryConsolidation } = require('../src/domain/memory-v3-consolidation');
 const { PostgresFollowupRepository } = require('../src/persistence/postgres-followup-repository');
 const { deterministicEmbedding, DEVELOPMENT_EMBEDDING_MODEL_VERSION } = require('../src/domain/asset-embedding-worker');
 const { advanceImageJob } = require('../src/domain/image-job-advance');
@@ -40,6 +41,9 @@ const { fetchTencentGeneratedImage } = require('../src/media/tencent-image-resul
 const { scheduleAccountNotifications } = require('../src/domain/notification-scheduler');
 const { reapExpiredVoiceCalls } = require('../src/app');
 const pg = require('pg');
+const trialBehaviorPurgeSql = require('node:fs').readFileSync(
+  require('node:path').join(__dirname, 'purge-expired-trial-behavior.sql'), 'utf8'
+);
 
 function parseArgs(argv) {
   return {
@@ -77,6 +81,8 @@ async function main() {
   if (['shadow', 'active'].includes(automaticMemoryMode) && !automaticMemoryExtractor) {
     throw new Error('自动记忆 V2 需要配置现有 Qwen 对话模型');
   }
+  const consolidate = process.env.QIYU_MEMORY_V3_WRITE !== 'off' && ['shadow', 'active'].includes(process.env.QIYU_MEMORY_V3_MODE)
+    ? createQwenMemoryConsolidator() : null;
   // 语义向量（P1-4）：Qwen 配置时用供应商语义向量建索引；否则确定性开发嵌入。
   const embeddingProvider = createQwenEmbeddingProvider(process.env) || null;
   const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
@@ -172,8 +178,20 @@ async function main() {
     return outcomes.some(Boolean);
   }
 
+  let nextTrialBehaviorPurge = 0;
   async function tick() {
     let worked = 0;
+    if (Date.now() >= nextTrialBehaviorPurge) {
+      try {
+        const result = await pool.query(trialBehaviorPurgeSql);
+        nextTrialBehaviorPurge = result.rowCount >= 2000 ? 0 : Date.now() + 60 * 60 * 1000;
+        worked += result.rowCount;
+        if (result.rowCount) console.log(`[worker] 封测浏览明细清理 ${result.rowCount} 项`);
+      } catch (error) {
+        nextTrialBehaviorPurge = Date.now() + 5 * 60 * 1000;
+        console.error('[worker] 封测浏览明细清理失败', error.code || error.name);
+      }
+    }
     const summaryAccounts = await discoverAccounts(`
       SELECT DISTINCT account_id FROM (
         SELECT account_id FROM conversation_summary_jobs WHERE state = 'PENDING' AND exhausted_at IS NULL AND next_attempt_at <= CURRENT_TIMESTAMP
@@ -339,6 +357,19 @@ async function main() {
     }
   }
   const memoryLoop = runAutomaticMemoryLoop();
+  async function runMemoryConsolidationLoop() {
+    if (!consolidate) return;
+    while (running) {
+      try {
+        await runNextMemoryConsolidation({ pool, store, consolidate });
+      } catch (error) {
+        console.error('[worker] 记忆整理失败', error.code || error.name);
+      }
+      if (once || !running) break;
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+  const consolidationLoop = runMemoryConsolidationLoop();
   while (running) {
     const pending = await tick().catch((error) => { console.error('[worker] 队列发现失败：', error.message); return 0; });
     if (once) break;
@@ -346,7 +377,7 @@ async function main() {
     if (pending === 0) continue;
   }
 
-  await memoryLoop;
+  await Promise.all([memoryLoop, consolidationLoop]);
   await Promise.all([pool.end(), store.pool.end(), ...(cleanupPool ? [cleanupPool.end()] : [])]);
   console.log('[worker] 已退出。');
 }

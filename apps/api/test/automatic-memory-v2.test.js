@@ -279,3 +279,26 @@ test('a rollback of the rollout scope stops excluded accounts before a provider 
   assert.equal(calls, 0);
   assert.deepEqual(completions, ['CANCELLED']);
 });
+
+test('non-private domains never extract and changing scope in flight cannot publish', async () => {
+  for (const field of [{ domain: 'FICTION' }, { domain: 'ROOM_REAL' }, { surface: 'ACTIVITY' }, { room_id: 'r' }]) {
+    const { store, scoped } = jobFixture('active');
+    Object.assign(scoped.messages.get('m'), field);
+    let calls = 0;
+    await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() { calls++; return {}; } });
+    assert.equal(calls, 0);
+    assert.equal(scoped.assets.size, 0);
+  }
+  for (const change of ['domain', 'archive', 'archive-restore']) {
+    const { store, scoped } = jobFixture('active');
+    scoped.characters = new Map([['character', { account_id: 'a', status: 'ACTIVE', version: 1 }]]);
+    const result = await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() {
+      if (change === 'domain') scoped.messages.get('m').domain = 'FICTION';
+      else if (change === 'archive') scoped.characters.get('character').status = 'ARCHIVED';
+      else scoped.characters.get('character').version += 2;
+      return { candidates: [proposal('我喜欢清淡饮食', '饮食')] };
+    } });
+    assert.equal(result, 'CANCELLED');
+    assert.equal(scoped.assets.size, 0);
+  }
+});
