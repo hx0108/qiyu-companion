@@ -7,6 +7,7 @@ const COMPLETED_TURN_MESSAGE_THRESHOLD = 60;
 const MAX_SUMMARY_JOB_ATTEMPTS = 8;
 
 function enqueueConversationSummary({ store, account, conversation, now = new Date() }) {
+  if (!validCharacter(store, conversation, account.account_id)) return null;
   const messages = messagesForConversation(store, conversation.conversation_id);
   const previous = validSummary([...store.conversationSummaries.values()], messages, conversation.conversation_id, account.revocation_epoch, now.toISOString());
   const pending = previous ? messagesAfter(messages, previous.source_to_id) : messages;
@@ -14,7 +15,7 @@ function enqueueConversationSummary({ store, account, conversation, now = new Da
   const sourceToId = pending.at(-1).message_id;
   const existing = [...store.conversationSummaryJobs.values()].find((job) => job.conversation_id === conversation.conversation_id && job.source_to_id === sourceToId && ['PENDING', 'PROCESSING'].includes(job.state));
   if (existing) return existing;
-  const job = Object.freeze({ job_id: store.next('sumjob'), account_id: account.account_id, conversation_id: conversation.conversation_id, source_to_id: sourceToId, captured_revocation_epoch: account.revocation_epoch, state: 'PENDING', attempt_count: 0, next_attempt_at: now.toISOString(), last_error: null, created_at: now.toISOString(), completed_at: null });
+  const job = Object.freeze({ job_id: store.next('sumjob'), account_id: account.account_id, conversation_id: conversation.conversation_id, source_to_id: sourceToId, captured_revocation_epoch: account.revocation_epoch, captured_character_version: store.characters.get(conversation.character_id).version, state: 'PENDING', attempt_count: 0, next_attempt_at: now.toISOString(), last_error: null, created_at: now.toISOString(), completed_at: null });
   store.conversationSummaryJobs.set(job.job_id, job);
   if (store.outboxEvents) {
     const event = Object.freeze({ event_id: store.next('evt'), account_id: account.account_id, character_id: conversation.character_id || null, aggregate_type: 'CONVERSATION_SUMMARY_JOB', aggregate_id: job.job_id, event_type: 'conversation.summary_requested.v1', payload: { conversation_id: conversation.conversation_id, source_to_id: sourceToId, captured_revocation_epoch: account.revocation_epoch }, occurred_at: now.toISOString() });
@@ -72,7 +73,7 @@ function replayConversationSummaryDeadLetter({ store, jobId, reviewerId, reasonH
   if (deadLetter.replay_count >= 1) return { state: 'REPLAY_LIMIT_REACHED', dead_letter: deadLetter };
   const job = store.conversationSummaryJobs.get(jobId);
   if (!job || !job.exhausted_at) return { state: 'NOT_EXHAUSTED', dead_letter: deadLetter };
-  if (!validReplaySource(store, job)) return { state: 'SOURCE_REVOKED', dead_letter: deadLetter };
+  if (!validCharacter(store, store.conversations.get(job.conversation_id), job.account_id, job.captured_character_version) || !validReplaySource(store, job)) return { state: 'SOURCE_REVOKED', dead_letter: deadLetter };
   const replayedAt = now.toISOString();
   const replayed = Object.freeze({ ...job, state: 'PENDING', exhausted_at: null, completed_at: null, next_attempt_at: replayedAt, last_error: 'manual summary DLQ replay requested' });
   const updatedDeadLetter = Object.freeze({
@@ -104,6 +105,8 @@ async function createSummaryForJob({ store, job, summaryGenerator, now }) {
   const account = store.accounts.get(job.account_id);
   const conversation = store.conversations.get(job.conversation_id);
   if (!account || !conversation || account.account_status !== 'OPEN' || conversation.status === 'DELETED' || account.revocation_epoch !== job.captured_revocation_epoch) return null;
+  if (!validCharacter(store, conversation, job.account_id, job.captured_character_version)) return null;
+  const characterVersion = store.characters.get(conversation.character_id).version;
   const allMessages = messagesForConversation(store, job.conversation_id);
   const endIndex = allMessages.findIndex((message) => message.message_id === job.source_to_id);
   if (endIndex < 0) return null;
@@ -120,6 +123,7 @@ async function createSummaryForJob({ store, job, summaryGenerator, now }) {
   if (!result || typeof result.text !== 'string' || !result.text.trim() || !result.provider || !result.modelVersion) throw new TypeError('conversation summary generator returned invalid result');
   // Commit-time checks are deliberate: a summary is derived data and must lose
   // to a deletion/revocation which happened while its model call was in flight.
+  if (!validCharacter(store, store.conversations.get(job.conversation_id), job.account_id, characterVersion)) return null;
   const current = messagesForConversation(store, job.conversation_id);
   if (account.account_status !== 'OPEN' || account.revocation_epoch !== job.captured_revocation_epoch || conversation.status === 'DELETED' || current.findIndex((message) => message.message_id === job.source_to_id) < 0) return null;
   const createdAt = now.toISOString();
@@ -139,8 +143,18 @@ async function createSummaryForJob({ store, job, summaryGenerator, now }) {
   return { summary, provider: result.provider, modelVersion: result.modelVersion, usage: result.usage || null };
 }
 
+function validCharacter(store, conversation, accountId, version) {
+  const character = store.characters?.get(conversation?.character_id);
+  return Boolean(privateSummarySource(conversation) && character && character.account_id === accountId && conversation.account_id === accountId && character.status === 'ACTIVE' && !character.deleted_at && (version === undefined || character.version === version));
+}
+
+function privateSummarySource(item) {
+  return Boolean(item && (item.domain === undefined || item.domain === 'PRIVATE_REAL') &&
+    (item.surface === undefined || item.surface === 'PRIVATE') && !item.room_id && !item.activity_id);
+}
+
 function messagesForConversation(store, conversationId) {
-  return [...store.messages.values()].filter((message) => message.conversation_id === conversationId && !message.deleted_at)
+  return [...store.messages.values()].filter((message) => message.conversation_id === conversationId && !message.deleted_at && privateSummarySource(message) && ['USER', 'ASSISTANT'].includes(message.actor))
     .sort((a, b) => a.created_at === b.created_at ? String(a.message_id).localeCompare(String(b.message_id)) : a.created_at < b.created_at ? -1 : 1);
 }
 function messagesAfter(messages, messageId) {

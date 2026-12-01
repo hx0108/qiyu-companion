@@ -47,6 +47,10 @@ class SubscriptionLifecycle {
     const owner = this.transactionOwners.get(transactionRefHash);
     if (owner && owner !== event.accountId) return this.quarantine(event, 'PAYMENT_EVENT_TRANSACTION_ACCOUNT_CONFLICT');
     if (event.sku !== subscription.sku) return this.quarantine(event, 'PAYMENT_EVENT_PRODUCT_MISMATCH');
+    if (event.refundAmountFen !== undefined) {
+      const refundError = this.validateSimulatedRefund(subscription, event, transactionRefHash);
+      if (refundError) return this.quarantine(event, refundError);
+    }
     const next = transition(subscription, event, transactionRefHash);
     if (!next) return this.quarantine(event, 'PAYMENT_EVENT_STATE_INVALID');
     this.transactionOwners.set(transactionRefHash, event.accountId);
@@ -54,6 +58,25 @@ class SubscriptionLifecycle {
     const result = Object.freeze({ outcome: 'APPLIED', subscription: next.subscription, entitlement_grant: next.grant ? Object.freeze({ entitlement_id: `${subscription.subscription_id}:${event.periodEnd}`, source_event_id: event.providerEventId }) : null });
     this.events.set(event.providerEventId, eventRecord(event, eventHash, transactionRefHash, result));
     return result;
+  }
+
+  validateSimulatedRefund(subscription, event, transactionRefHash) {
+    const order = [...this.orders.values()].find(item => item.subscription_id === subscription.subscription_id &&
+      item.account_id === event.accountId && item.channel === 'DEVELOPMENT_SIMULATED');
+    const events = [...this.events.values()].filter(item => item.subscription_id === event.subscriptionId &&
+      item.account_id === event.accountId && item.outcome === 'APPLIED');
+    if (!order || order.currency !== event.refundCurrency || !events.some(item =>
+      item.event_type === 'PURCHASE_SUCCEEDED' && item.transaction_ref_hash === transactionRefHash)) {
+      return 'REFUND_PURCHASE_UNMATCHED';
+    }
+    if (events.some(item => item.refund_ref_hash === sha256(event.refundReference))) return 'REFUND_REFERENCE_REUSED';
+    const refunds = events.filter(item => ['REFUND_PARTIAL', 'REFUND_FULL'].includes(item.event_type));
+    if (refunds.some(item => item.refund_amount_fen == null)) return 'REFUND_PRIOR_AMOUNT_UNAVAILABLE';
+    const total = refunds.reduce((sum, item) => sum + item.refund_amount_fen, event.refundAmountFen);
+    if (total > order.amount_fen || (event.type === 'REFUND_FULL' ? total !== order.amount_fen : total >= order.amount_fen)) {
+      return 'REFUND_AMOUNT_MISMATCH';
+    }
+    return null;
   }
 
   quarantine(event, reason) {
@@ -86,12 +109,31 @@ function transition(subscription, event, transactionRefHash) {
 
 function applied(subscription, grant = false) { return { subscription: Object.freeze(subscription), grant }; }
 function eventRecord(event, eventHash, transactionRefHash, result) {
-  return Object.freeze({ provider_event_id: event.providerEventId, account_id: event.accountId, subscription_id: event.subscriptionId, event_type: event.type, transaction_ref_hash: transactionRefHash, event_hash: eventHash, outcome: result.outcome, quarantine_reason: result.reason || null, effective_at: event.effectiveAt, result });
+  const refund = event.refundAmountFen === undefined ? {} : {
+    refund_ref_hash: sha256(event.refundReference), refund_amount_fen: event.refundAmountFen, refund_currency: event.refundCurrency
+  };
+  return Object.freeze({ provider_event_id: event.providerEventId, account_id: event.accountId, subscription_id: event.subscriptionId, event_type: event.type, transaction_ref_hash: transactionRefHash, event_hash: eventHash, outcome: result.outcome, quarantine_reason: result.reason || null, effective_at: event.effectiveAt, ...refund, result });
 }
 function periodFrom(event) { if (!validTimestamp(event.periodStart) || !validTimestamp(event.periodEnd) || event.periodStart >= event.periodEnd) throw new SubscriptionLifecycleError('PAYMENT_EVENT_PERIOD_INVALID', '支付事件订阅周期无效'); return { start: event.periodStart, end: event.periodEnd }; }
 function validateServerProduct(product) { if (!product || !nonEmpty(product.sku) || !Number.isInteger(product.price_fen) || product.price_fen <= 0 || product.currency !== 'CNY') throw new SubscriptionLifecycleError('SUBSCRIPTION_PRODUCT_INVALID', '服务端商品配置无效'); }
-function validateEvent(event) { if (!event || event.verified !== true) throw new SubscriptionLifecycleError('PAYMENT_EVENT_UNVERIFIED', '未验签支付事件不能改变订阅或权益'); for (const field of ['providerEventId', 'type', 'accountId', 'subscriptionId', 'transactionRef', 'sku', 'effectiveAt']) requireId(event[field], field); if (!validTimestamp(event.effectiveAt)) throw new SubscriptionLifecycleError('PAYMENT_EVENT_TIMESTAMP_INVALID', '支付事件时间无效'); }
-function eventFingerprint(event) { return JSON.stringify([event.type, event.accountId, event.subscriptionId, sha256(event.transactionRef), event.sku, event.effectiveAt, event.periodStart || null, event.periodEnd || null, event.gracePeriodEnd || null]); }
+function validateEvent(event) {
+  if (!event || event.verified !== true) throw new SubscriptionLifecycleError('PAYMENT_EVENT_UNVERIFIED', '未验签支付事件不能改变订阅或权益');
+  for (const field of ['providerEventId', 'type', 'accountId', 'subscriptionId', 'transactionRef', 'sku', 'effectiveAt']) requireId(event[field], field);
+  if (!validTimestamp(event.effectiveAt)) throw new SubscriptionLifecycleError('PAYMENT_EVENT_TIMESTAMP_INVALID', '支付事件时间无效');
+  if ([event.refundReference, event.refundAmountFen, event.refundCurrency].every(value => value === undefined)) return;
+  if (!['REFUND_PARTIAL', 'REFUND_FULL'].includes(event.type) ||
+      !nonEmpty(event.refundReference) || event.refundReference.length > 128 ||
+      !Number.isSafeInteger(event.refundAmountFen) || event.refundAmountFen < 1 || event.refundAmountFen > 2147483647 ||
+      event.refundCurrency !== 'CNY') {
+    throw new SubscriptionLifecycleError('VALIDATION_ERROR', '退款编号、金额和币种需一并提供');
+  }
+}
+function eventFingerprint(event) {
+  const fields = [event.type, event.accountId, event.subscriptionId, sha256(event.transactionRef), event.sku, event.effectiveAt,
+    event.periodStart || null, event.periodEnd || null, event.gracePeriodEnd || null];
+  if (event.refundAmountFen !== undefined) fields.push(sha256(event.refundReference), event.refundAmountFen, event.refundCurrency);
+  return JSON.stringify(fields);
+}
 function sha256(value) { return createHash('sha256').update(value).digest('hex'); }
 function validTimestamp(value) { return typeof value === 'string' && !Number.isNaN(Date.parse(value)); }
 function requireId(value, field) { if (!nonEmpty(value)) throw new SubscriptionLifecycleError('VALIDATION_ERROR', `${field} 不能为空`); }

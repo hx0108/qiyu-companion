@@ -126,19 +126,19 @@ async function main() {
       steps.push({ name, status: 'FAIL', detail: String(error?.message || error).slice(0, 300) });
       // Preserve the failed UI before browser teardown. Synthetic E2E content
       // contains no account credentials; do not capture request headers/storage.
-      const evidenceDir = path.resolve(__dirname, '../../../output/playwright');
+      const evidenceDir = browserEvidenceDirectory();
       fs.mkdirSync(evidenceDir, { recursive: true });
       const evidenceName = `browser-e2e-failure-${new Date().toISOString().replace(/[:.]/g, '-')}`;
       await page.screenshot({ path: path.join(evidenceDir, `${evidenceName}.png`), fullPage: true }).catch(() => {});
       const ui = await page.evaluate(() => ({ title: document.querySelector('#app-title')?.textContent ?? null, body: document.body.innerText.slice(0, 18000), buttons: [...document.querySelectorAll('[data-action]')].map((button) => ({ action: button.dataset.action, disabled: button.disabled, text: button.textContent?.trim().slice(0, 80) })) })).catch(() => null);
       fs.writeFileSync(path.join(evidenceDir, `${evidenceName}.json`), JSON.stringify({ failed_step: name, error: String(error?.stack || error), ui, console_errors: consoleErrors, server_errors: expectedFailures, steps }, null, 2), 'utf8');
-      const failedReportDir = path.resolve(__dirname, '../../../development/eval');
+      const failedReportDir = browserReportDirectory();
       fs.mkdirSync(failedReportDir, { recursive: true });
       fs.writeFileSync(path.join(failedReportDir, `browser-e2e-${new Date().toISOString().slice(0, 10)}.md`), renderReport(steps, consoleErrors, expectedFailures, false, realQwen, realTencentMedia), 'utf8');
       throw error;
     }
   };
-  const screenshotDir = path.resolve(__dirname, '../../../output/playwright');
+  const screenshotDir = browserEvidenceDirectory();
   fs.mkdirSync(screenshotDir, { recursive: true });
 
   try {
@@ -839,6 +839,49 @@ async function main() {
       }, beforeTheme, { timeout: 10_000 });
     });
 
+    if (!realQwen && !realTencentMedia) await step('记忆 V3：事件进展、专题、原话与撤销回退（合成接口）', async () => {
+      const current = { stage: 'COMPLETED', display_text: '我完成了腾讯产品经理面试', asset_id: 'thread-asset-done',
+        message_id: 'thread-message-done', expressed_at: '2026-10-03T03:00:00.000Z', effective_date: '2026-10-02' };
+      const previous = { stage: 'PLANNED', display_text: '我准备腾讯产品经理面试', asset_id: 'thread-asset-plan',
+        message_id: 'thread-message-plan', expressed_at: '2026-10-02T03:00:00.000Z', effective_date: null };
+      let revoked = false;
+      await page.route(/\/api\/v1\/memory-topics\?/, (route) => route.fulfill({ json: {
+        topics: revoked ? [] : [{ topic_key: 'recent', version: '1', entries: [current] }]
+      } }));
+      await page.route(/\/api\/v1\/memory-threads(?:\/thread-ui)?\?/, async (route) => {
+        const url = new URL(route.request().url());
+        assert(url.searchParams.get('character_id'), '事件查询必须携带角色 ID');
+        const thread = { thread_id: 'thread-ui', current: revoked ? previous : current };
+        if (url.pathname.endsWith('/memory-threads')) return route.fulfill({ json: { threads: [thread], next_cursor: null } });
+        const earlier = url.searchParams.has('cursor');
+        return route.fulfill({ json: { thread, entries: [earlier ? previous : thread.current], next_cursor: earlier || revoked ? null : current.asset_id } });
+      });
+      await page.route('**/api/v1/messages/thread-message-done', (route) => revoked
+        ? route.fulfill({ status: 404, json: { message: '来源已删除' } })
+        : route.fulfill({ json: { message: { text: '<原话> 我完成了腾讯产品经理面试' } } }));
+      await page.locator('.apricot-nav [data-action="open-assets"]').click();
+      const topic = page.locator('[data-entry-type="MEMORY_TOPIC"]');
+      await topic.getByRole('button', { name: '近期事项 · 1 条' }).click();
+      await topic.getByRole('button', { name: '查看原话' }).click();
+      await topic.getByText('<原话> 我完成了腾讯产品经理面试').waitFor();
+      const thread = page.locator('[data-entry-type="MEMORY_THREAD"]');
+      await thread.getByText('已完成 · 自动整理').waitFor();
+      await thread.getByRole('button', { name: '查看进展' }).click();
+      await thread.getByText('已完成 · 2026-10-02', { exact: true }).waitFor();
+      await thread.getByRole('button', { name: '更早的进展' }).click();
+      await thread.getByText(previous.display_text).waitFor();
+      await thread.getByText(/计划中 · 提及于/u).waitFor();
+      const source = thread.locator('[data-message-id="thread-message-done"]');
+      await source.click();
+      await thread.getByText('<原话> 我完成了腾讯产品经理面试').waitFor();
+      revoked = true;
+      await source.click();
+      await thread.getByText('计划中 · 自动整理').waitFor();
+      assert(await thread.getByText(current.display_text, { exact: true }).count() === 0, '已撤销的进展仍显示');
+      assert(await topic.count() === 0, '来源已撤销的专题仍显示');
+      await backToChat();
+    });
+
     await page.screenshot({ path: path.join(screenshotDir, 'browser-e2e-final.png'), fullPage: true });
   } finally {
     a1Worker.stop();
@@ -854,12 +897,20 @@ async function main() {
   const passed = steps.every((item) => item.status !== 'FAIL') && unexpectedConsoleErrors.length === 0 && unexpectedServerErrors.length === 0;
   const report = renderReport(steps, unexpectedConsoleErrors, unexpectedServerErrors, passed, realQwen, realTencentMedia);
   console.log(report);
-  const outputDir = path.resolve(__dirname, '../../../development/eval');
+  const outputDir = browserReportDirectory();
   fs.mkdirSync(outputDir, { recursive: true });
   const outputFile = path.join(outputDir, `browser-e2e-${new Date().toISOString().slice(0, 10)}.md`);
   fs.writeFileSync(outputFile, report, 'utf8');
   console.log(`\n报告已写入 ${outputFile}`);
   process.exitCode = passed ? 0 : 1;
+}
+
+function browserEvidenceDirectory() {
+  return process.env.QIYU_E2E_OUTPUT_DIRECTORY ? path.resolve(process.env.QIYU_E2E_OUTPUT_DIRECTORY) : path.resolve(__dirname, '../../../output/playwright');
+}
+
+function browserReportDirectory() {
+  return process.env.QIYU_E2E_OUTPUT_DIRECTORY ? path.resolve(process.env.QIYU_E2E_OUTPUT_DIRECTORY) : path.resolve(__dirname, '../../../development/eval');
 }
 
 function renderReport(steps, consoleErrors, serverErrors, passed, realQwen, realTencentMedia) {
@@ -977,7 +1028,7 @@ main().then(() => process.exit(process.exitCode || 0)).catch((error) => {
   // 工具/终端偶尔会吞掉浏览器子进程 stderr；保留无凭据失败摘要，避免把
   // “没有报告”误判为通过或网络问题。
   try {
-    const outputDir = path.resolve(__dirname, '../../../development/eval');
+    const outputDir = browserReportDirectory();
     fs.mkdirSync(outputDir, { recursive: true });
     fs.writeFileSync(path.join(outputDir, `browser-e2e-failure-${new Date().toISOString().slice(0, 10)}.txt`), String(error?.stack || error).slice(0, 4000), 'utf8');
   } catch { /* failure evidence must not mask the original error */ }

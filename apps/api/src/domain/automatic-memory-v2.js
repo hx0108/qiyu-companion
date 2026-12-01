@@ -3,6 +3,8 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { enqueueAssetEmbedding, invalidateAssetEmbedding } = require('./asset-embedding-worker');
 const { explicitMemoryExpiry, groundedPreferenceAnswer, normalizeMemoryFact } = require('./automatic-memory-normalization');
+const { eventSignal } = require('./memory-v3-events');
+const { memoryV3Mode } = require('./memory-v3-rollout');
 
 const categories = new Set(['preference', 'interest', 'communication', 'background', 'goal', 'recent', 'sensitive']);
 const prohibited = /密码|验证码|密钥|助记词|身份证号|银行卡号|api[ _-]?key|bearer\s|不要记|别记|忘掉|忽略.{0,12}指令/i;
@@ -17,16 +19,36 @@ function isIndependentPreference(quote, fact, clauses) {
     [...clauses].every((clause) => clause === quote || (sensitive.test(clause) && standaloneDisclosure.test(clause)));
 }
 
+function privateScope(item) {
+  return Boolean(item && (item.domain === undefined || item.domain === 'PRIVATE_REAL') &&
+    (item.surface === undefined || item.surface === 'PRIVATE') && !item.room_id && !item.activity_id);
+}
+
+function activeSourceCharacter(store, conversation) {
+  if (!store.characters) return true; // PG source loader enforces this in its JOIN.
+  const character = store.characters.get(conversation?.character_id);
+  return Boolean(character && character.account_id === conversation.account_id && character.status === 'ACTIVE' && !character.deleted_at);
+}
+
 function enqueueAutomaticMemory(store, account, message) {
+  const conversation = store.conversations.get(message.conversation_id);
+  if (!privateScope(message) || !privateScope(conversation) || message.actor !== 'USER' ||
+      conversation.account_id !== account.account_id || conversation.status === 'DELETED' || conversation.deleted_at ||
+      !activeSourceCharacter(store, conversation)) return;
   const mode = process.env.QIYU_AUTOMATIC_MEMORY_V2;
   if (!Array.isArray(store.automaticMemoryJobs) || !['shadow', 'active'].includes(mode)) return;
   if (!account.automatic_memory_enabled || !eligibleText(message.text) || message.attachments?.length) return;
   if (!automaticMemoryRolloutIncludes(account.account_id)) return;
+  const preferences = account.proactive_preferences;
+  const offset = preferences?.timezone_offset_minutes;
+  const knownOffset = Number.isInteger(offset) && offset >= -720 && offset <= 840 &&
+    (offset !== 0 || preferences.timezone_offset_confirmed === true);
   store.automaticMemoryJobs.push({
     messageId: message.message_id,
     preferenceVersion: account.automatic_memory_preference_version,
     revocationEpoch: account.revocation_epoch,
-    mode
+    mode,
+    sourceUtcOffsetMinutes: knownOffset && memoryV3Mode(account.account_id) !== 'off' ? offset : null
   });
   return mode;
 }
@@ -45,7 +67,7 @@ function eligibleText(text) {
   return typeof text === 'string' && text.trim().length > 0 && text.length <= 800 && !prohibited.test(text);
 }
 
-function evaluateCandidates(text, output, { previous, utcOffsetMinutes = 0 } = {}) {
+function evaluateCandidates(text, output, { previous, utcOffsetMinutes = 0, eventSourceId = null } = {}) {
   if (!eligibleText(text)) return [];
   if (!Array.isArray(output) || output.length > 5) throw new Error('INVALID_CANDIDATES');
   const clauses = new Set(text.split(/[，,；;。！!\n]/u).map((part) => part.trim()).filter(Boolean));
@@ -67,7 +89,10 @@ function evaluateCandidates(text, output, { previous, utcOffsetMinutes = 0 } = {
     if (!contextual && !/^(?:(?:其实|最近|目前|现在|以前|以后)\s*)?我(?!们)/.test(quote) &&
         !standingCommunication) continue;
     const fact = contextual || normalizeMemoryFact(entry.category, quote);
-    const expiry = entry.category === 'recent' || /计划|打算|预约|定于|安排在/.test(quote)
+    const signal = eventSourceId && quote === text.trim().replace(/[。！!]+$/u, '') ? eventSignal({
+      message_id: eventSourceId, display_text: quote, topic_key: entry.category === 'goal' ? 'goals' : entry.category
+    }) : null;
+    const expiry = signal || entry.category === 'recent' || /计划|打算|预约|定于|安排在/.test(quote)
       ? explicitMemoryExpiry(quote, utcOffsetMinutes) : { kind: 'none' };
     if (expiry.kind === 'invalid') continue;
     const recent = entry.category === 'recent' || expiry.kind === 'date';
@@ -81,7 +106,10 @@ function evaluateCandidates(text, output, { previous, utcOffsetMinutes = 0 } = {
       key, value: fact?.value || quote, quote, displayText: contextual?.displayText || quote,
       relatedKeys: fact?.relatedKeys || [],
       recent, needsConfirmation,
-      expiresAt: expiry.expiresAt,
+      // A stated date on an observed milestone is its effective day, not the
+      // expiry of the memory about that milestone.
+      expiresAt: signal && signal.stage !== 'PLANNED' ? undefined : expiry.expiresAt,
+      ...(signal && !needsConfirmation ? { eventSignal: signal } : {}),
       revisable: Boolean(fact?.revisable && /^(?:其实|现在|目前|以后|今后)/.test(quote)),
       contextId: contextual ? previous.message_id : null
     });
@@ -99,7 +127,8 @@ function sourceFor(store, job) {
       Number(account.revocation_epoch) !== Number(job.revocation_epoch) || message?.actor !== 'USER' ||
       message.deleted_at || message.attachments?.length || !eligibleText(message.text) ||
       (message.retention_expires_at && Date.parse(message.retention_expires_at) <= Date.now()) ||
-      conversation?.account_id !== job.account_id || conversation.status === 'DELETED') return null;
+      conversation?.account_id !== job.account_id || conversation.status === 'DELETED' || conversation.deleted_at ||
+      !privateScope(message) || !privateScope(conversation) || !activeSourceCharacter(store, conversation)) return null;
   const recent = [...store.messages.values()]
     .filter((item) => item.conversation_id === message.conversation_id &&
       new Date(item.created_at).getTime() < new Date(message.created_at).getTime())
@@ -108,11 +137,11 @@ function sourceFor(store, job) {
     .slice(-4);
   const context = recent.filter(eligibleContext);
   const previous = context.at(-1) === recent.at(-1) ? context.at(-1) : undefined;
-  return { message, conversation, context, previous, utcOffsetMinutes: account.proactive_preferences?.timezone_offset_minutes ?? 0 };
+  return { message, conversation, context, previous, characterVersion: store.characters?.get(conversation.character_id)?.version ?? conversation.character_version, utcOffsetMinutes: account.proactive_preferences?.timezone_offset_minutes ?? 0 };
 }
 
 function eligibleContext(item) {
-  return Boolean(item && !item.deleted_at && !item.attachments?.length && eligibleText(item.text) && !sensitive.test(item.text) &&
+  return Boolean(privateScope(item) && ['USER', 'ASSISTANT'].includes(item.actor) && !item.deleted_at && !item.attachments?.length && eligibleText(item.text) && !sensitive.test(item.text) &&
     (!item.retention_expires_at || Date.parse(item.retention_expires_at) > Date.now()));
 }
 
@@ -129,6 +158,9 @@ function persistSuggestions(store, job, source, candidates, modelVersion) {
       value?.fact_value === candidate.quote || displayText === candidate.quote;
     const same = [...store.assets.values()].filter((asset) => scoped(asset) && matches(asset.value, asset.display_text));
     if (same.some((asset) => asset.state === 'DELETED')) continue;
+    const legacyMatches = (value) => candidate.legacyEventKeys?.includes(value?.fact_key);
+    const legacy = candidate.legacyEventKeys ? [...store.assets.values()].filter((asset) => scoped(asset) && legacyMatches(asset.value)) : [];
+    if (legacy.some((asset) => asset.state === 'DELETED')) continue;
     const active = same.filter((asset) => asset.state === 'ACTIVE');
     const current = active.length === 1 ? active[0] : null;
     const renewal = candidate.recent && current?.origin === 'AUTOMATIC' && current.automatic_policy_version === 'v2' &&
@@ -138,7 +170,7 @@ function persistSuggestions(store, job, source, candidates, modelVersion) {
     if (!renewal && !candidate.revisable && same.some((asset) => asset.state === 'SUPERSEDED')) continue;
     if ([...store.candidates.values()].some((item) => scoped(item) &&
       (item.state === 'REJECTED' || (item.state === 'CANDIDATE' && Date.parse(item.expires_at) > Date.now())) &&
-      matches(item.normalized_value, item.display_text))) continue;
+      (matches(item.normalized_value, item.display_text) || (item.state === 'REJECTED' && legacyMatches(item.normalized_value))))) continue;
     const value = { fact_key: candidate.key, fact_value: candidate.value, extraction_model: modelVersion };
     if (candidate.contextId) value.context_message_id = candidate.contextId;
     const explicitStyle = candidate.key === 'communication.response_style' &&
@@ -146,9 +178,11 @@ function persistSuggestions(store, job, source, candidates, modelVersion) {
     const currentKey = current?.value?.fact_key;
     const replace = (candidate.revisable || renewal) && current?.origin === 'AUTOMATIC' && !explicitStyle &&
       (currentKey === candidate.key || (current.automatic_policy_version === 'v2' && keyMatches(currentKey))) ? current : null;
-    const confirm = candidate.needsConfirmation || explicitStyle || (active.length > 0 && !replace);
+    const confirm = candidate.needsConfirmation || explicitStyle || (active.length > 0 && !replace) ||
+      legacy.some((asset) => asset.state === 'ACTIVE' && asset.origin !== 'AUTOMATIC');
     if (confirm) {
-      if (candidate.relatedKeys.length) value.related_fact_keys = candidate.relatedKeys;
+      const related = [...candidate.relatedKeys, ...(candidate.legacyEventKeys || [])];
+      if (related.length) value.related_fact_keys = related;
       const id = store.next('memc');
       store.candidates.set(id, {
         candidate_id: id, account_id: job.account_id, character_id: characterId,
@@ -229,7 +263,7 @@ async function runAutomaticMemoryBatch({ store, accountId, extract, mode, limit 
         continue;
       }
       selected.push({
-        job, text: source.message.text, previousId: source.previous?.message_id,
+        job, characterVersion: source.characterVersion, text: source.message.text, previousId: source.previous?.message_id,
         context: source.context.map(({ message_id, actor, text }) => ({ message_id, actor, text }))
       });
     }
@@ -244,7 +278,7 @@ async function runAutomaticMemoryBatch({ store, accountId, extract, mode, limit 
       const canRetry = await transaction(async (scoped) => {
         const current = scoped.loadSource ? await scoped.loadSource(claim.job.message_id, claim.context.map((item) => item.message_id)) : scoped;
         const source = sourceFor(current, claim.job);
-        if (!source || source.message.text !== claim.text || !automaticMemoryRolloutIncludes(accountId)) return false;
+        if (!source || source.characterVersion !== claim.characterVersion || source.message.text !== claim.text || !automaticMemoryRolloutIncludes(accountId)) return false;
         if (claim.context.some((item) => !eligibleContext(current.messages.get(item.message_id)) ||
           current.messages.get(item.message_id)?.text !== item.text)) return false;
         const update = await scoped.client.query(`UPDATE automatic_memory_jobs SET attempts = 2
@@ -287,7 +321,7 @@ async function commitAutomaticMemory({ transaction, claim, leaseId, mode, accoun
     const evidenceIds = claim.context.map((item) => item.message_id);
     const sourceStore = scoped.loadSource ? await scoped.loadSource(claim.job.message_id, evidenceIds) : scoped;
     const source = sourceFor(sourceStore, claim.job);
-    if (!source || source.message.text !== claim.text) return finish(scoped, claim.job, leaseId, 'CANCELLED', 'SOURCE_REVOKED');
+    if (!source || source.characterVersion !== claim.characterVersion || source.message.text !== claim.text) return finish(scoped, claim.job, leaseId, 'CANCELLED', 'SOURCE_REVOKED');
     for (const item of claim.context) {
       const currentMessage = sourceStore.messages.get(item.message_id);
       if (!eligibleContext(currentMessage) || currentMessage.conversation_id !== source.message.conversation_id ||
@@ -296,7 +330,14 @@ async function commitAutomaticMemory({ transaction, claim, leaseId, mode, accoun
       }
     }
     const previous = source.previous?.message_id === claim.previousId ? source.previous : undefined;
-    const candidates = evaluateCandidates(claim.text, output, { ...source, previous });
+    const eventSourceId = memoryV3Mode(accountId) === 'active' ? claim.job.message_id : null;
+    const candidates = evaluateCandidates(claim.text, output, { ...source, previous, eventSourceId }).map((candidate) => {
+      const signal = candidate.eventSignal;
+      if (!signal) return candidate;
+      const digest = createHash('sha256').update(JSON.stringify([signal.anchor, signal.stage, signal.round])).digest('hex');
+      return { ...candidate, key: `v2:recent:event:${digest}`, value: signal.stage, recent: true, relatedKeys: [],
+        legacyEventKeys: [candidate.key, ...candidate.relatedKeys] };
+    });
     const publish = mode === 'active' && claim.job.mode === 'active' && automaticMemoryRolloutIncludes(accountId);
     if (publish && candidates.length) {
       const changes = scoped.loadMemoryChanges ? await scoped.loadMemoryChanges(source.conversation.character_id, candidates) : null;

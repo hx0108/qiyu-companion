@@ -6,15 +6,18 @@ const { DevelopmentStore } = require('../src/domain/store');
 const { COMPLETED_TURN_MESSAGE_THRESHOLD, MAX_SUMMARY_JOB_ATTEMPTS, enqueueConversationSummary, replayConversationSummaryDeadLetter, runNextConversationSummaryJob } = require('../src/domain/conversation-summary-worker');
 
 test('生成摘要期间源正文被纠正或删除，晚到模型摘要不可绑定新正文', async () => {
-  for (const operation of ['correct', 'delete']) {
+  for (const operation of ['correct', 'delete', 'archive_restore', 'fiction']) {
     const store = new DevelopmentStore({ accountIds: ['acct_test'] });
     const account = store.account('acct_test');
-    const conversation = { conversation_id: 'c1', account_id: account.account_id, status: 'OPEN' };
+  store.characters.set('chr_test', { character_id: 'chr_test', account_id: account.account_id, status: 'ACTIVE', version: 1 });
+    const conversation = { conversation_id: 'c1', account_id: account.account_id, character_id: 'chr_test', status: 'OPEN' };
     store.conversations.set('c1', conversation);
     for (let i = 0; i < 60; i++) store.messages.set(`m${i}`, { message_id: `m${i}`, conversation_id: 'c1', actor: 'USER', text: `事实${i}`, created_at: new Date(Date.UTC(2026, 8, 1, 0, i)).toISOString() });
     enqueueConversationSummary({ store, account, conversation, now: new Date('2026-09-02T00:00:00Z') });
     const result = await runNextConversationSummaryJob({ store, now: new Date('2026-09-02T00:00:00Z'), summaryGenerator: async () => {
       if (operation === 'correct') store.messages.get('m0').text = '已纠正';
+      else if (operation === 'fiction') store.messages.get('m0').domain = 'FICTION';
+      else if (operation === 'archive_restore') store.characters.get('chr_test').version += 2;
       else store.messages.get('m0').deleted_at = '2026-09-02T00:00:00Z';
       return { text: '旧事实摘要', provider: 'spy', modelVersion: 'spy' };
     } });
@@ -26,6 +29,7 @@ test('生成摘要期间源正文被纠正或删除，晚到模型摘要不可�
 test('摘要 worker 仅在 30 个完整回合边界创建，并捕获撤销与源范围', async () => {
   const store = new DevelopmentStore({ accountIds: ['acct_test'] });
   const account = store.account('acct_test');
+  store.characters.set('chr_test', { character_id: 'chr_test', account_id: account.account_id, status: 'ACTIVE', version: 1 });
   const conversation = { conversation_id: 'cnv_summary', account_id: account.account_id, character_id: 'chr_test', status: 'OPEN' };
   store.conversations.set(conversation.conversation_id, conversation);
   for (let index = 0; index < COMPLETED_TURN_MESSAGE_THRESHOLD; index += 1) {
@@ -50,7 +54,8 @@ test('摘要 worker 仅在 30 个完整回合边界创建，并捕获撤销与�
 test('源消息撤销会取消尚未运行的摘要任务，不允许晚到写入', () => {
   const store = new DevelopmentStore({ accountIds: ['acct_test'] });
   const account = store.account('acct_test');
-  const conversation = { conversation_id: 'cnv_cancel', account_id: account.account_id, status: 'OPEN' };
+  store.characters.set('chr_test', { character_id: 'chr_test', account_id: account.account_id, status: 'ACTIVE', version: 1 });
+  const conversation = { conversation_id: 'cnv_cancel', account_id: account.account_id, character_id: 'chr_test', status: 'OPEN' };
   store.conversations.set(conversation.conversation_id, conversation);
   for (let index = 0; index < COMPLETED_TURN_MESSAGE_THRESHOLD; index += 1) {
     store.messages.set(`msg_${index}`, { message_id: `msg_${index}`, conversation_id: conversation.conversation_id, actor: 'USER', text: `消息 ${index}`, created_at: `2026-09-01T01:${String(index).padStart(2, '0')}:00.000Z` });
@@ -64,6 +69,7 @@ test('源消息撤销会取消尚未运行的摘要任务，不允许晚到写�
 test('摘要任务达到八次失败后进入无正文 DLQ，审核员仅能带理由重放一次', async () => {
   const store = new DevelopmentStore({ accountIds: ['acct_test'] });
   const account = store.account('acct_test');
+  store.characters.set('chr_test', { character_id: 'chr_test', account_id: account.account_id, status: 'ACTIVE', version: 1 });
   const conversation = { conversation_id: 'cnv_dlq', account_id: account.account_id, character_id: 'chr_test', status: 'OPEN' };
   store.conversations.set(conversation.conversation_id, conversation);
   for (let index = 0; index < COMPLETED_TURN_MESSAGE_THRESHOLD; index += 1) {
@@ -101,4 +107,19 @@ test('摘要任务达到八次失败后进入无正文 DLQ，审核员仅能带�
     conversation_id: conversation.conversation_id, source_to_id: job.source_to_id, replay_count: 1
   });
   assert.equal(replayConversationSummaryDeadLetter({ store, jobId: job.job_id, reviewerId: 'rev_test', reasonHash: 'b'.repeat(64), now }).state, 'REPLAY_LIMIT_REACHED');
+});
+
+
+test('private summaries reject room and fiction scopes before generation', () => {
+  const store = new DevelopmentStore({ accountIds: ['scope'] });
+  const account = store.account('scope');
+  store.characters.set('char', { account_id: 'scope', status: 'ACTIVE', version: 1 });
+  const conversation = { conversation_id: 'chat', account_id: 'scope', character_id: 'char', status: 'OPEN' };
+  store.conversations.set('chat', conversation);
+  for (let i=0; i<60; i++) store.messages.set(String(i), { message_id: String(i), conversation_id: 'chat', actor: 'USER', text: 'fiction', domain: 'FICTION', created_at: String(i).padStart(2, '0') });
+  assert.equal(enqueueConversationSummary({ store, account, conversation }), null);
+  for (const m of store.messages.values()) delete m.domain;
+  conversation.surface = 'ROOM';
+  assert.equal(enqueueConversationSummary({ store, account, conversation }), null);
+  assert.equal(store.conversationSummaryJobs.size, 0);
 });

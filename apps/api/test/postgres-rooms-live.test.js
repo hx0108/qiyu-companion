@@ -1,0 +1,50 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),{randomUUID}=require('node:crypto');
+const {Pool}=require('pg');
+const {createRoom,acceptRoomInput,claimRoomTurn}=require('../src/domain/room-service');
+const {persistRoom,persistRoomTurn,persistRoomMessage,persistRoomAction,loadRoomState,listRoomMetadata}=require('../src/persistence/postgres-rooms');
+const url=process.env.QIYU_ROOMS_PG_URL;
+test('087 real PG room RLS, member FK, generator uniqueness, CAS and exact replay', {skip:!url&&'dedicated local PG required'},async()=>{
+ const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.equal(parsed.pathname,'/qiyu_activities_test_rooms');
+ const pool=new Pool({connectionString:url}),c=await pool.connect();
+ const owner=randomUUID(),other=randomUUID(),ids=[randomUUID(),randomUUID()],foreign=randomUUID();
+ const empty=()=>({companionRooms:new Map(),companionRoomTurns:new Map(),companionRoomMessages:new Map(),companionRoomActions:new Map()});
+ const store={...empty(),accounts:new Map([[owner,{account_status:'OPEN',revocation_epoch:0}]]),characters:new Map(ids.map(id=>[id,{account_id:owner,status:'ACTIVE'}]))};
+ const begin=async id=>{await c.query('BEGIN');await c.query('SET LOCAL ROLE qiyu_app');await c.query("SELECT set_config('app.account_id',$1,true)",[id]);};
+ try{
+ await c.query('INSERT INTO accounts(account_id) VALUES($1),($2)',[owner,other]);
+ for(const id of ids)await c.query('INSERT INTO characters(character_id,account_id) VALUES($1,$2)',[id,owner]);
+ await c.query('INSERT INTO characters(character_id,account_id) VALUES($1,$2)',[foreign,other]);
+ await c.query('INSERT INTO account_interaction_controls(account_id) VALUES($1),($2)',[owner,other]);
+ await c.query("INSERT INTO required_notices(account_id,type,notice_version,displayed_at) VALUES($1,'AI_IDENTITY','test',now()),($2,'AI_IDENTITY','test',now())",[owner,other]);
+ const room=createRoom(store,{accountId:owner,characterIds:ids});await begin(owner);await persistRoom(c,room);await c.query('COMMIT');
+ await begin(other);assert.equal((await c.query('SELECT * FROM companion_rooms WHERE room_id=$1',[room.room_id])).rowCount,0);assert.equal((await c.query('SELECT * FROM companion_room_members WHERE room_id=$1',[room.room_id])).rowCount,0);await c.query('ROLLBACK');
+ await begin(owner);await assert.rejects(c.query('INSERT INTO companion_room_members(room_id,account_id,character_id,slot) VALUES($1,$2,$3,3)',[room.room_id,owner,foreign]),{code:'23503'});await c.query('ROLLBACK');
+ const accepted=acceptRoomInput(store,{accountId:owner,roomId:room.room_id,clientActionId:'250',text:'synthetic room input'});
+ const lease=claimRoomTurn(store,{accountId:owner,roomId:room.room_id,workerId:'test',now:100});
+ await begin(owner);await persistRoom(c,store.companionRooms.get(room.room_id),room);await persistRoomTurn(c,lease);await persistRoomMessage(c,accepted.message);await persistRoomAction(c,store.companionRoomActions.get(`${room.room_id}:250`));await c.query('COMMIT');
+ await begin(owner);await assert.rejects(persistRoomTurn(c,{...lease,turn_id:randomUUID()}),{code:'23505'});await c.query('ROLLBACK');
+ await begin(owner);await assert.rejects(persistRoom(c,{...room,version:99},room),{code:'VERSION_CONFLICT'});await c.query('ROLLBACK');
+ await begin(owner);const loaded=empty();await loadRoomState(c,loaded,owner,{roomId:room.room_id,clientActionId:'250'});assert.equal(loaded.companionRoomActions.size,1);assert.equal(loaded.companionRoomTurns.size,1);assert.equal(loaded.companionRoomMessages.size,1);assert.equal(loaded.companionRooms.get(room.room_id).version,3);await c.query('ROLLBACK');
+ const {PostgresStore}=require('../src/persistence/postgres-store');const pgStore=new PostgresStore({pool});
+ await pgStore.withAccountTransaction(owner,async scoped=>assert.equal(scoped.companionRooms.size,0));
+ await pgStore.withAccountTransaction(owner,async scoped=>{
+  assert.equal(scoped.companionRooms.get(room.room_id).version,3);
+  acceptRoomInput(scoped,{accountId:owner,roomId:room.room_id,clientActionId:'interrupt',text:'interrupting synthetic input'});
+ },{roomScope:{roomId:room.room_id,clientActionId:'interrupt'}});
+ assert.equal((await c.query("SELECT * FROM companion_room_turns WHERE room_id=$1 AND state='CANCELLED'",[room.room_id])).rowCount,1);
+ assert.equal((await c.query("SELECT * FROM companion_room_turns WHERE room_id=$1 AND state='PENDING'",[room.room_id])).rowCount,1);
+ await pgStore.withAccountTransaction(owner,async scoped=>{const ch=scoped.characters.get(ids[0]);ch.status='ARCHIVED';ch.active_slot=null;ch.version++;});
+ const cancelled=(await c.query('SELECT state,version FROM companion_rooms WHERE room_id=$1',[room.room_id])).rows[0];assert.equal(cancelled.state,'CANCELLED');assert.equal(Number(cancelled.version),5);
+ assert.equal((await c.query("SELECT * FROM companion_room_turns WHERE room_id=$1 AND state IN ('LEASED','PENDING')",[room.room_id])).rowCount,0);
+ await pgStore.withAccountTransaction(owner,async scoped=>{const ch=scoped.characters.get(ids[0]);ch.status='ACTIVE';ch.active_slot=1;ch.version++;});
+ assert.equal((await c.query('SELECT state FROM companion_rooms WHERE room_id=$1',[room.room_id])).rows[0].state,'CANCELLED');
+ const extra=await pgStore.withAccountTransaction(owner,s=>createRoom(s,{accountId:owner,characterIds:ids}),{lockMemory:true});
+ const page1=await pgStore.withAccountTransaction(owner,s=>s.roomListRows,{roomListScope:{limit:1,before:null}});assert.equal(page1.length,2);
+ assert.deepEqual(Object.keys(page1[0]).sort(),['domain','epoch','participant_ids','room_id','state','version']);
+ const page2=await pgStore.withAccountTransaction(owner,s=>s.roomListRows,{roomListScope:{limit:1,before:page1[0].room_id}});assert.equal(page2.length,1);assert.notEqual(page2[0].room_id,page1[0].room_id);
+ assert.ok(page1.some(r=>r.state==='CANCELLED'));assert.ok(page1.some(r=>r.room_id===extra.room_id));
+ await pgStore.withAccountTransaction(other,s=>assert.equal(s.roomListRows.length,0),{roomListScope:{limit:20}});
+ await pgStore.withAccountTransaction(owner,s=>{assert.equal(s.roomListRows,undefined);assert.equal(s.companionRooms.size,0);});
+ }finally{await c.query('ROLLBACK');c.release();await pool.end();}
+});

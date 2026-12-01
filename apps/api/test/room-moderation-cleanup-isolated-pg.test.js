@@ -1,0 +1,74 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const {Pool}=require('pg');
+const {purgeRoomModeration,reviewRoomModerationRetention}=require('../src/persistence/postgres-room-moderation-cleanup');
+const url=process.env.QIYU_RETENTION_ISOLATED_URL;
+test('isolated PostgreSQL cleanup honors holds, time, transaction rollback and scoped roles',{skip:!url&&'isolated PostgreSQL required'},async()=>{
+ const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.match(parsed.pathname,/^\/qiyu_retention_isolated(?:[0-9]+)?$/);
+ const pool=new Pool({connectionString:url});
+ const a='10000000-0000-0000-0000-000000000001',b='10000000-0000-0000-0000-000000000002',room='20000000-0000-0000-0000-000000000001';
+ const tx=async(role,account,fn)=>{const c=await pool.connect();try{await c.query('BEGIN');await c.query(`SET LOCAL ROLE ${role}`);await c.query("SELECT set_config('app.account_id',$1,true)",[account]);const r=await fn(c);await c.query('COMMIT');return r;}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}};
+ try{
+  // This creates fixtures only in the deliberately named, empty test database.
+  assert.equal((await pool.query("SELECT count(*)::int n FROM pg_tables WHERE schemaname='public'")).rows[0].n,0);
+  await pool.query(`CREATE SCHEMA app; CREATE FUNCTION app.current_account_id() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('app.account_id',true),'')::uuid $$;
+   DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='qiyu_test_cleanup') THEN CREATE ROLE qiyu_test_cleanup NOLOGIN; CREATE ROLE qiyu_test_reviewer NOLOGIN; CREATE ROLE qiyu_test_app NOLOGIN; END IF; END $$;
+   CREATE TABLE schema_migrations(migration_id text PRIMARY KEY);
+   CREATE TABLE accounts(account_id uuid PRIMARY KEY);
+   CREATE TABLE companion_room_input_moderation(account_id uuid NOT NULL,room_id uuid NOT NULL,request_key text NOT NULL,state text NOT NULL,updated_at timestamptz NOT NULL,client_action_id text,PRIMARY KEY(account_id,room_id,request_key));
+   CREATE TABLE companion_room_input_moderation_key_alias(account_id uuid NOT NULL,room_id uuid NOT NULL,request_key text NOT NULL,canonical_key text NOT NULL,PRIMARY KEY(account_id,room_id,request_key),FOREIGN KEY(account_id,room_id,canonical_key) REFERENCES companion_room_input_moderation(account_id,room_id,request_key));
+   CREATE TABLE companion_room_actions(account_id uuid NOT NULL,room_id uuid NOT NULL,client_action_id text NOT NULL, PRIMARY KEY(account_id,room_id,client_action_id));
+   CREATE TABLE idempotency_keys(account_id uuid NOT NULL,request_method text NOT NULL,request_path text NOT NULL,idempotency_key text NOT NULL,updated_at timestamptz NOT NULL);`);
+  const migration=fs.readFileSync(path.join(__dirname,'../../../infra/postgres/migrations/105_room_moderation_retention_clearance.sql'),'utf8');await pool.query(migration);
+  await pool.query(fs.readFileSync(path.join(__dirname,'../../../infra/postgres/migrations/106_room_moderation_alias_retention.sql'),'utf8'));
+  await pool.query(`GRANT USAGE ON SCHEMA app,public TO qiyu_test_cleanup,qiyu_test_reviewer,qiyu_test_app;
+   GRANT SELECT,UPDATE(account_id) ON accounts TO qiyu_test_cleanup,qiyu_test_reviewer;
+   GRANT SELECT,DELETE ON companion_room_input_moderation,companion_room_input_moderation_key_alias,idempotency_keys,companion_room_actions TO qiyu_test_cleanup;
+   GRANT SELECT,DELETE ON companion_room_moderation_retention_clearance TO qiyu_test_cleanup;
+   GRANT UPDATE(account_id) ON companion_room_input_moderation,companion_room_input_moderation_key_alias,idempotency_keys,companion_room_moderation_retention_clearance TO qiyu_test_cleanup;
+   GRANT SELECT,INSERT,UPDATE ON companion_room_moderation_retention_clearance TO qiyu_test_reviewer;
+   CREATE POLICY test_cleanup ON companion_room_moderation_retention_clearance TO qiyu_test_cleanup USING(account_id=app.current_account_id()) WITH CHECK(account_id=app.current_account_id());
+   CREATE POLICY test_reviewer ON companion_room_moderation_retention_clearance TO qiyu_test_reviewer USING(account_id=app.current_account_id()) WITH CHECK(account_id=app.current_account_id());
+   ALTER TABLE accounts ENABLE ROW LEVEL SECURITY; ALTER TABLE accounts FORCE ROW LEVEL SECURITY;
+   CREATE POLICY test_scope ON accounts TO qiyu_test_cleanup,qiyu_test_reviewer USING(account_id=app.current_account_id()) WITH CHECK(account_id=app.current_account_id());
+   ALTER TABLE companion_room_input_moderation ENABLE ROW LEVEL SECURITY; ALTER TABLE companion_room_input_moderation FORCE ROW LEVEL SECURITY;
+   CREATE POLICY test_scope ON companion_room_input_moderation TO qiyu_test_cleanup USING(account_id=app.current_account_id()) WITH CHECK(account_id=app.current_account_id());
+   ALTER TABLE companion_room_input_moderation_key_alias ENABLE ROW LEVEL SECURITY; ALTER TABLE companion_room_input_moderation_key_alias FORCE ROW LEVEL SECURITY;
+   CREATE POLICY test_scope ON companion_room_input_moderation_key_alias TO qiyu_test_cleanup USING(account_id=app.current_account_id()) WITH CHECK(account_id=app.current_account_id());
+   ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY; ALTER TABLE idempotency_keys FORCE ROW LEVEL SECURITY;
+   CREATE POLICY test_scope ON idempotency_keys TO qiyu_test_cleanup USING(account_id=app.current_account_id()) WITH CHECK(account_id=app.current_account_id());`);
+  await pool.query("INSERT INTO accounts VALUES($1),($2)",[a,b]);
+  await pool.query("INSERT INTO companion_room_input_moderation VALUES($1,$2,'key','APPROVED',now()-interval '31 days','action')",[a,room]);
+  await pool.query("INSERT INTO companion_room_input_moderation_key_alias(account_id,room_id,request_key,canonical_key) VALUES($1,$2,'key','key'),($1,$2,'alias','key')",[a,room]);
+  await pool.query("INSERT INTO companion_room_actions VALUES($1,$2,'action')",[a,room]);
+  const target={accountId:a,roomId:room,requestKey:'key'};
+  assert.equal(await tx('qiyu_test_cleanup',a,c=>purgeRoomModeration(c,target)),false);
+  await assert.rejects(tx('qiyu_test_app',a,c=>c.query('SELECT * FROM companion_room_moderation_retention_clearance')),{code:'42501'});
+  await tx('qiyu_test_reviewer',a,c=>reviewRoomModerationRetention(c,{...target,state:'HELD',reviewer:'synthetic'}));
+  assert.equal(await tx('qiyu_test_cleanup',a,c=>purgeRoomModeration(c,target)),false);
+  await tx('qiyu_test_reviewer',a,c=>reviewRoomModerationRetention(c,{...target,state:'CLEARED',reviewer:'synthetic'}));
+  assert.equal(await tx('qiyu_test_cleanup',a,c=>purgeRoomModeration(c,target)),false);
+  await pool.query("UPDATE companion_room_input_moderation_key_alias SET created_at=now()-interval '31 days'");
+  assert.equal((await tx('qiyu_test_cleanup',b,c=>c.query('SELECT * FROM companion_room_moderation_retention_clearance'))).rowCount,0);
+  await pool.query("INSERT INTO idempotency_keys VALUES($1,'POST',$2,'alias',now())",[a,`/api/v1/rooms/${room}/messages`]);
+  assert.equal(await tx('qiyu_test_cleanup',a,c=>purgeRoomModeration(c,target)),false);
+  await pool.query("UPDATE idempotency_keys SET updated_at=now()-interval '31 days'");
+  const reviewer=await pool.connect();
+  try {
+   await reviewer.query('BEGIN'); await reviewer.query('SET LOCAL ROLE qiyu_test_reviewer');
+   await reviewer.query("SELECT set_config('app.account_id',$1,true)",[a]);
+   await reviewRoomModerationRetention(reviewer,{...target,state:'HELD',reviewer:'synthetic'});
+   await assert.rejects(tx('qiyu_test_cleanup',a,async c=>{await c.query("SET LOCAL lock_timeout='100ms'");return purgeRoomModeration(c,target);}),{code:'55P03'});
+   await reviewer.query('COMMIT');
+  } finally { reviewer.release(); }
+  assert.equal(await tx('qiyu_test_cleanup',a,c=>purgeRoomModeration(c,target)),false);
+  await tx('qiyu_test_reviewer',a,c=>reviewRoomModerationRetention(c,{...target,state:'CLEARED',reviewer:'synthetic'}));
+  await assert.rejects(tx('qiyu_test_cleanup',a,async c=>{assert.equal(await purgeRoomModeration(c,target),true);throw Error('rollback fixture');}),/rollback fixture/);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM companion_room_input_moderation')).rows[0].n,1);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM companion_room_actions')).rows[0].n,1);
+  assert.equal(await tx('qiyu_test_cleanup',a,c=>purgeRoomModeration(c,target)),true);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM companion_room_input_moderation_key_alias')).rows[0].n,0);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM idempotency_keys')).rows[0].n,0);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM companion_room_actions')).rows[0].n,0);
+ }finally{await pool.end();}
+});

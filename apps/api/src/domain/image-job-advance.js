@@ -10,7 +10,10 @@ const { recordOperationMetric, providerName, providerModelVersion, moderateImage
 
 async function advanceImageJob(store, account, job, { imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService }) {
   if (!['PENDING', 'RUNNING'].includes(job.state)) return job;
+  const characterVersion = job.character_version === undefined ? store.characters.get(job.character_id)?.version : job.character_version;
+  const assertCurrent = () => assertImageCharacter(store, account, job, characterVersion);
   try {
+    assertCurrent();
     const providerStartedAt = Date.now();
     let status;
     try {
@@ -20,6 +23,7 @@ async function advanceImageJob(store, account, job, { imageGenerator, imageModer
       recordOperationMetric(store, { accountId: account.account_id, capability: 'IMAGE_GENERATION', provider: providerName(imageGenerator, job.provider), modelVersion: providerModelVersion(imageGenerator), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'FAILED' });
       throw error;
     }
+    assertCurrent();
     job.provider_request_id = status.providerRequestId;
     job.state = status.state;
     if (status.state === 'FAILED') {
@@ -27,7 +31,7 @@ async function advanceImageJob(store, account, job, { imageGenerator, imageModer
       releaseImageEntitlement(job, account, imageEntitlementService);
     }
     if (status.state === 'COMPLETED') {
-      await persistGeneratedImage(store, account, job, status, imageModerator, imageStore, imageResultFetcher, imageEntitlementService);
+      await persistGeneratedImage(store, account, job, status, imageModerator, imageStore, imageResultFetcher, imageEntitlementService, assertCurrent);
       if (job.state === 'BLOCKED') releaseImageEntitlement(job, account, imageEntitlementService);
     }
   } catch (error) {
@@ -39,8 +43,9 @@ async function advanceImageJob(store, account, job, { imageGenerator, imageModer
   return job;
 }
 
-async function persistGeneratedImage(store, account, job, status, imageModerator, imageStore, imageResultFetcher, imageEntitlementService) {
+async function persistGeneratedImage(store, account, job, status, imageModerator, imageStore, imageResultFetcher, imageEntitlementService, assertCurrent) {
   const downloaded = await imageResultFetcher(status.resultImageUrl);
+  assertCurrent();
   const asset = {
     asset_id: store.next('med'), account_id: account.account_id, character_id: job.character_id, job_id: job.job_id,
     type: 'SCENE_IMAGE', state: 'PENDING_MODERATION', confirmation_state: 'NOT_REQUIRED', media_type: 'IMAGE', mime_type: downloaded.mimeType,
@@ -50,8 +55,10 @@ async function persistGeneratedImage(store, account, job, status, imageModerator
   store.mediaAssets.set(asset.asset_id, asset);
   try {
     const persisted = await imageStore.putImage({ assetId: asset.asset_id, bytes: downloaded.bytes, mimeType: downloaded.mimeType });
-    Object.assign(asset, { object_key: persisted.objectKey, checksum: persisted.checksum, byte_length: persisted.byteLength });
+    if (store.onRollback) store.onRollback(() => imageStore.deleteAsset(persisted.objectKey));
+    Object.assign(asset, { object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null, checksum: persisted.checksum, byte_length: persisted.byteLength });
     const moderation = await moderateImageWithMetric(store, account, imageModerator, { fileUrl: await imageStore.createModerationUrl(asset.object_key), dataId: `generated-${asset.asset_id}` });
+    assertCurrent();
     asset.provider_request_id = moderation.providerRequestId;
     asset.moderation_policy_version = moderation.policyVersion;
     if (moderation.decision !== 'PASS') {
@@ -86,4 +93,10 @@ function safeProviderErrorCode(error) {
 
 async function safeDeleteImage(imageStore, objectKey) { try { await imageStore.deleteAsset(objectKey); } catch { /* 已删除或不可达：保留账本状态即可 */ } }
 
-module.exports = { advanceImageJob, releaseImageEntitlement };
+function assertImageCharacter(store, account, job, version) {
+  const character = store.characters.get(job.character_id);
+  if (!character || character.account_id !== account.account_id || character.status !== 'ACTIVE' || character.deleted_at || character.version !== version) {
+    throw Object.assign(new Error('角色已更新，图片生成已停止'), { code: 'CHARACTER_SCOPE_CHANGED', status: 409 });
+  }
+}
+module.exports = { advanceImageJob, releaseImageEntitlement, assertImageCharacter };

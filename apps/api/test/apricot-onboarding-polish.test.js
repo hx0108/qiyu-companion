@@ -18,7 +18,7 @@ test('notice checkbox keeps receipt identity but does not expose the English ver
 });
 
 test('template buttons start unselected and selecting one replaces the prior selection and all persona fields', () => {
-  const state = {personaTemplateId:null,busy:false};
+  const state = {personaTemplateId:null,busy:false,characters:[]};
   const context = vm.createContext({ state, escapeHtml:String, prototypeShell:html=>html,prototypeIcon:()=>'',selectedPortrait:()=>({src:'/fixture.png'}),personaFields:()=>'', });
   vm.runInContext(source.slice(source.indexOf('const PERSONA_TEMPLATES ='), source.indexOf('function personaFromForm(')),context);
   vm.runInContext(source.slice(source.indexOf('function renderCharacter()'),source.indexOf('function renderOcImport()')),context);
@@ -62,7 +62,7 @@ test('profile fields have an unclipped orange focus indicator without suppressin
 test('home call action prepares the current character conversation without requiring a first text message', async () => {
   const state={character:{character_id:'character-1'},route:'home'};
   let options; let prepared=0;
-  const context=vm.createContext({state,callClient:null,characterId:()=> 'character-1',conversationId:()=>null,
+  const context=vm.createContext({state,callClient:null,stopPrivateAudioPlayback(){},characterId:()=> 'character-1',conversationId:()=>null,
     realtimeCallAvailable:()=>true,setToast(){},render(){},API_BASE:'/api/v1',window:{},handleCallEvent(){},
     authenticatedHeaders:()=>new Map(),ensureConversation:async()=>{prepared++;return {conversation_id:'conversation-1',character_id:'character-1'};},
     RealtimeCallClient:class{constructor(value){options=value;}async start(){await this.prepare();}async prepare(){return options.prepareConversation();}}});
@@ -86,3 +86,4 @@ test('profile destinations remove title subtitles but retain functional forms an
   assert.ok(!plans.includes('角色提议只是草案'));
   assert.ok(source.includes('name="contact_consent"'));
 });
+

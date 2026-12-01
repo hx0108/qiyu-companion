@@ -1,0 +1,44 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),{randomUUID}=require('node:crypto'),{Pool}=require('pg');
+const {reserveRoomInputModeration,markRoomInputModerationUnknown,finishRoomInputModeration,expireRoomInputReservations}=require('../src/persistence/postgres-room-input-moderation');
+const url=process.env.QIYU_ROOM_MODERATION_PG_URL;
+test('PG moderation reservation is concurrent-safe, account scoped, and unknown is not retried',{skip:!url&&'isolated PostgreSQL required'},async()=>{
+ const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.equal(parsed.pathname,'/qiyu_room_moderation_test');
+ const pool=new Pool({connectionString:url}),accountId=randomUUID(),other=randomUUID(),roomId=randomUUID();
+ const tx=async(id,fn)=>{const c=await pool.connect();try{await c.query('BEGIN');await c.query('SET LOCAL ROLE qiyu_app');await c.query("SELECT set_config('app.account_id',$1,true)",[id]);const r=await fn(c);await c.query('COMMIT');return r;}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}};
+ try{
+  await pool.query('INSERT INTO accounts(account_id) VALUES($1),($2)',[accountId,other]);
+  await pool.query('INSERT INTO account_interaction_controls(account_id) VALUES($1),($2)',[accountId,other]);
+  await pool.query("INSERT INTO required_notices(account_id,type,notice_version,displayed_at) VALUES($1,'AI_IDENTITY','test',now())",[accountId]);
+  const characterId=randomUUID();await pool.query('INSERT INTO characters(character_id,account_id) VALUES($1,$2)',[characterId,accountId]);
+  await pool.query("INSERT INTO companion_rooms(room_id,account_id,domain,state,epoch,version,payload_json) VALUES($1,$2,'ROOM_REAL','ACTIVE',1,1,$3)",[roomId,accountId,{room_id:roomId,account_id:accountId,domain:'ROOM_REAL',state:'ACTIVE',epoch:1,version:1,participant_ids:[characterId]}]);
+  await pool.query('INSERT INTO companion_room_members(room_id,account_id,character_id,slot) VALUES($1,$2,$3,1)',[roomId,accountId,characterId]);
+  const scope={accountId,roomId,requestKey:'same',clientActionId:'message-1',requestHash:'a'.repeat(64),roomEpoch:1,revocationEpoch:0};
+  const results=await Promise.all([tx(accountId,c=>reserveRoomInputModeration(c,scope)),tx(accountId,c=>reserveRoomInputModeration(c,{...scope,requestKey:'other'}))]);assert.deepEqual(results.map(r=>r.created).sort(),[false,true]);
+  scope.requestKey=results.find(r=>r.created).record.request_key;
+  await assert.rejects(tx(accountId,c=>reserveRoomInputModeration(c,{...scope,clientActionId:'message-2'})),/IDEMPOTENCY_CONFLICT/);
+  assert.equal((await tx(other,c=>c.query('SELECT count(*)::int n FROM companion_room_input_moderation'))).rows[0].n,0);
+  await tx(accountId,c=>markRoomInputModerationUnknown(c,scope));const replay=await tx(accountId,c=>reserveRoomInputModeration(c,scope));assert.equal(replay.created,false);assert.equal(replay.record.state,'UNKNOWN');
+  await assert.rejects(tx(accountId,c=>finishRoomInputModeration(c,{...scope,decision:'PASS'})),/RESERVATION_STALE/);
+  await assert.rejects(tx(accountId,c=>reserveRoomInputModeration(c,{...scope,requestHash:'b'.repeat(64)})),/IDEMPOTENCY_CONFLICT/);
+  const second={...scope,requestKey:'independent',clientActionId:'message-2',requestHash:'b'.repeat(64)};
+  assert.equal((await tx(accountId,c=>reserveRoomInputModeration(c,second))).created,true);
+  await pool.query("UPDATE companion_room_input_moderation SET updated_at=now()-interval '1 hour' WHERE account_id=$1 AND room_id=$2 AND request_key='independent'",[accountId,roomId]);
+  const cutoff=new Date(Date.now()-60000);
+  const recovered=await Promise.all([tx(accountId,c=>expireRoomInputReservations(c,{accountId,cutoff,limit:100})),tx(accountId,c=>expireRoomInputReservations(c,{accountId,cutoff,limit:100}))]);
+  assert.equal(recovered.flat().filter(x=>x.request_key==='independent').length,1);
+  await assert.rejects(tx(accountId,c=>finishRoomInputModeration(c,{...second,decision:'PASS'})),/RESERVATION_STALE/);
+  const replacement={...second,requestKey:'second-new',clientActionId:'message-4'};
+  await assert.rejects(tx(accountId,c=>reserveRoomInputModeration(c,{...scope,clientActionId:'message-2'})),/IDEMPOTENCY_CONFLICT/);
+  const alias=await tx(accountId,c=>reserveRoomInputModeration(c,{...scope,requestKey:'replacement'}));assert.equal(alias.created,false);assert.equal(alias.record.request_key,scope.requestKey);assert.equal(alias.record.state,'UNKNOWN');
+  await assert.rejects(tx(accountId,c=>reserveRoomInputModeration(c,{...second,requestKey:'replacement',clientActionId:'message-3'})),/IDEMPOTENCY_CONFLICT/);
+  const competing=await Promise.allSettled([tx(accountId,c=>reserveRoomInputModeration(c,{...scope,requestKey:'race',clientActionId:'race-one',requestHash:'c'.repeat(64)})),tx(accountId,c=>reserveRoomInputModeration(c,{...scope,requestKey:'race',clientActionId:'race-two',requestHash:'d'.repeat(64)}))]);assert.equal(competing.filter(x=>x.status==='fulfilled').length,1);assert.equal(competing.filter(x=>x.status==='rejected'&&/IDEMPOTENCY_CONFLICT/.test(x.reason.message)).length,1);
+  await tx(accountId,c=>reserveRoomInputModeration(c,replacement));
+  await assert.rejects(tx(accountId,async c=>{await finishRoomInputModeration(c,{...replacement,decision:'REVIEW'});throw Error('synthetic-finalize-failure');}),/synthetic-finalize-failure/);
+  assert.equal((await tx(accountId,c=>reserveRoomInputModeration(c,replacement))).record.state,'RESERVED');
+  assert.equal((await tx(accountId,c=>finishRoomInputModeration(c,{...replacement,decision:'REVIEW'}))).state,'APPROVED');
+  const {PostgresStore}=require('../src/persistence/postgres-store'),store=new PostgresStore({pool});
+  await assert.rejects(store.withAccountTransaction(accountId,s=>require('../src/domain/deletion-orchestration').runAccountDeletionCleanup(s,{account_id:accountId,account_status:'CLOSING'},{scope:'ACCOUNT',state:'ONLINE_DISABLED'})),{code:'ACCOUNT_CLEANUP_ROOM_MODERATION_REQUIRED'});
+  await assert.rejects(store.withAccountTransaction(accountId,s=>require('../src/domain/character-deletion').runCharacterDeletionCleanup(s,{account_id:accountId},{scope:'CHARACTER',state:'ONLINE_DISABLED',account_id:accountId,character_id:characterId}),{characterDeletionScope:{characterId}}),{code:'CHARACTER_CLEANUP_ROOM_MODERATION_REQUIRED'});
+ }finally{await pool.end();}
+});

@@ -5,10 +5,15 @@
 class PostgresRepository {
   constructor(client) { this.client = client; }
 
-  async beginAccountScope(accountId) {
-    await this.client.query('BEGIN');
+  async beginAccountScope(accountId, memoryV3 = 'off', {readOnly = false} = {}) {
+    await this.client.query(readOnly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN');
     await this.client.query('SET LOCAL ROLE qiyu_app');
-    await this.client.query("SELECT set_config('app.account_id', $1, true), set_config('app.character_id', '', true)", [accountId]);
+    const scope = "SELECT set_config('app.account_id', $1, true), set_config('app.character_id', '', true)";
+    if (memoryV3 === 'active' || memoryV3 === 'shadow') {
+      await this.client.query(scope + ", set_config('app.memory_v3_mode', $2, true)", [accountId, memoryV3]);
+    } else {
+      await this.client.query(scope, [accountId]);
+    }
   }
 
   async seedDevelopmentAccount(accountId, noticeId) {

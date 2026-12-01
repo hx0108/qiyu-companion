@@ -1,0 +1,8 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),{randomUUID}=require('node:crypto'),{startInteractionPreview}=require('../scripts/start-interaction-preview');
+test('synthetic preview supports explicit summary HTTP without inventing a UI button',async t=>{
+ const {server,origin}=await startInteractionPreview({port:0});t.after(async()=>{await server.interactionRuntime.drain();server.closeAllConnections();await new Promise(r=>server.close(r));});
+ const api=async(path,body,key=randomUUID())=>{const r=await fetch(`${origin}/api/v1${path}`,{method:body?'POST':'GET',headers:{authorization:'Bearer dev-alice-token','content-type':'application/json','idempotency-key':key},body:body?JSON.stringify(body):undefined});const data=await r.json();assert.ok(r.ok,JSON.stringify(data));return data;};
+ const chars=(await api('/characters')).characters;const room=(await api('/rooms',{member_character_ids:chars.slice(0,2).map(c=>c.character_id)})).room;
+ await api(`/rooms/${room.room_id}/messages`,{client_message_id:randomUUID(),text:'周末一起读书',mode:'NATURAL'});await server.interactionRuntime.drain();const state=await api(`/rooms/${room.room_id}`);const body={expected_epoch:state.room.epoch,sources:state.messages.map(m=>({message_id:m.message_id,version:m.version??1}))};const key=randomUUID();const made=await api(`/rooms/${room.room_id}/summaries`,body,key);assert.equal(made.summary.state,'ACTIVE');assert.equal((await api(`/rooms/${room.room_id}/summaries`,body,key)).summary.summary_id,made.summary.summary_id);assert.equal((await api(`/rooms/${room.room_id}/summaries`)).summaries.length,1);
+});

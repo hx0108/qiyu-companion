@@ -22,12 +22,12 @@ class TencentTtsAdapter {
     this.sampleRate = Number(sampleRate);
   }
 
-  async synthesize({ text, sessionId }) {
+  async synthesize({ text, sessionId, signal }) {
     if (!nonBlank(text) || text.trim().length > MAX_TTS_TEXT_LENGTH) {
       throw new TencentProviderError('TENCENT_TTS_TEXT_INVALID', `语音文本必须为 1-${MAX_TTS_TEXT_LENGTH} 个字符`, 400);
     }
     const response = await this.client.request({
-      service: 'tts', action: 'TextToVoice', version: TTS_VERSION,
+      service: 'tts', action: 'TextToVoice', version: TTS_VERSION, signal,
       body: { Text: text.trim(), SessionId: safeSessionId(sessionId), ModelType: this.modelType, VoiceType: this.voiceType, Codec: this.codec, SampleRate: this.sampleRate, Speed: 0, Volume: 0, EnableSubtitle: false }
     });
     if (!nonBlank(response.Audio) || !nonBlank(response.RequestId)) throw new TencentProviderError('TENCENT_TTS_RESPONSE_INVALID', '腾讯云 TTS 未返回音频', 502);
@@ -115,8 +115,16 @@ function buildSignedStreamUrl(secretKey, params) {
   return `${STREAM_WS_URL}${encodedQuery}&Signature=${encodeURIComponent(signature)}`;
 }
 
+function tencentSpeed(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < -2 || value > 6) {
+    throw new TencentProviderError('TENCENT_TTS_SPEED_INVALID', '语速必须在 -2 到 6 之间', 400);
+  }
+  return value;
+}
+
 function normalizeStreamEmotion({ emotion, intensity, speed } = {}) {
-  if (emotion === undefined || emotion === null || emotion === '') return null;
+  const pace = speed == null ? {} : { Speed: tencentSpeed(Number(speed)) };
+  if (emotion === undefined || emotion === null || emotion === '') return Object.keys(pace).length ? pace : null;
   if (!/^[a-z][a-z0-9_]{0,31}$/.test(String(emotion))) {
     throw new TencentProviderError('TENCENT_TTS_EMOTION_INVALID', '情感参数必须是实时合成接口的小写枚举值', 400);
   }
@@ -127,13 +135,7 @@ function normalizeStreamEmotion({ emotion, intensity, speed } = {}) {
     }
     normalized.EmotionIntensity = Number(intensity);
   }
-  if (speed !== undefined && speed !== null) {
-    if (!Number.isFinite(Number(speed)) || Number(speed) < -2 || Number(speed) > 6) {
-      throw new TencentProviderError('TENCENT_TTS_SPEED_INVALID', '语速必须在 -2 到 6 之间', 400);
-    }
-    normalized.Speed = Number(speed);
-  }
-  return normalized;
+  return { ...normalized, ...pace };
 }
 
 async function receiveStreamAudio(socket, timeoutMs, fallbackRequestId, { onAudioSegment, signal } = {}) {
@@ -234,6 +236,9 @@ function createTencentTtsGeneratorFromEnvironment(environment = process.env, dep
   const maleAdapter = positiveInteger(environment.TENCENT_TTS_VOICE_TYPE_MALE)
     ? createAdapter(environment.TENCENT_TTS_VOICE_TYPE_MALE)
     : defaultAdapter;
+  const thirdAdapter = positiveInteger(environment.TENCENT_TTS_VOICE_TYPE_THIRD)
+    ? createAdapter(environment.TENCENT_TTS_VOICE_TYPE_THIRD)
+    : null;
   const dispatch = (input) => (input?.gender === 'male' ? maleAdapter : defaultAdapter);
   const synthesize = (input) => dispatch(input).synthesize(input);
   // 通话回合引擎用逐段回调；仅实时合成（stream）适配器具备，basic 模式不透出。
@@ -254,6 +259,14 @@ function createTencentTtsGeneratorFromEnvironment(environment = process.env, dep
   synthesize.voiceProfile = profileFor(defaultAdapter);
   const maleProfile = maleAdapter === defaultAdapter ? synthesize.voiceProfile : profileFor(maleAdapter);
   synthesize.voiceProfileFor = (gender) => (gender === 'male' ? maleProfile : synthesize.voiceProfile);
+  const profiles = new Map([[synthesize.voiceProfile.voice_id, {profile:synthesize.voiceProfile,adapter:defaultAdapter}], [maleProfile.voice_id, {profile:maleProfile,adapter:maleAdapter}]]);
+  if (thirdAdapter) { const thirdProfile = profileFor(thirdAdapter); profiles.set(thirdProfile.voice_id, {profile:thirdProfile,adapter:thirdAdapter}); }
+  synthesize.voiceProfiles = () => [...profiles.values()].map(entry=>entry.profile);
+  synthesize.synthesizeByVoiceId = (input) => {
+    const adapter = profiles.get(input?.voice_id);
+    if (!adapter) throw Object.assign(Error('ROOM_VOICE_PROVIDER_MAPPING_MISSING'), {code:'ROOM_VOICE_PROVIDER_MAPPING_MISSING',status:503});
+    return adapter.adapter.synthesize(input);
+  };
   synthesize.provider = 'tencent-tts';
   synthesize.modelVersion = environment.TENCENT_TTS_API_MODE === 'stream'
     ? 'TextToStreamAudioWS:emotion-v1'

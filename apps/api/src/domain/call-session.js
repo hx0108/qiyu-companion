@@ -71,7 +71,7 @@ function activeCallForAccount(store, accountId) {
 
 function ownCall(store, accountId, callId) {
   const call = store.callSessions.get(callId);
-  if (!call || call.account_id !== accountId) {
+  if (!call || call.account_id !== accountId || call.kind === 'ROOM') {
     throw new CallSessionError('CALL_NOT_FOUND', '通话不存在');
   }
   return call;
@@ -202,7 +202,7 @@ function reapExpiredCalls(store, now = new Date()) {
   requireStore(store);
   const reaped = [];
   for (const call of [...store.callSessions.values()]) {
-    if (call.state !== 'ACTIVE') continue;
+    if (call.state !== 'ACTIVE' || call.kind === 'ROOM') continue;
     const { endedNow } = ensureCallWithinLimits(store, call, now);
     if (endedNow) reaped.push(call);
   }

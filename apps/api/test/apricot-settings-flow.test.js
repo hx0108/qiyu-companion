@@ -74,7 +74,10 @@ test('profile draft capture retains hidden fields and checkbox state across rere
   context.captureProfileDraft();
   assert.equal(state.profileDraft.persona_worldview.value,'保留世界观');
   assert.equal(state.profileDraft.pref_emoji.checked,false);
-  assert.ok(source.indexOf('captureProfileDraft();', source.indexOf('function render()')) < source.indexOf('app.innerHTML = view', source.indexOf('function render()')));
+  const renderStart=source.indexOf('function render()');
+  const captureAt=source.indexOf('captureProfileDraft();',renderStart);
+  const commitAt=source.indexOf('updateCompanionView(view +',renderStart);
+  assert.ok(captureAt>renderStart&&commitAt>captureAt,'必须先捕获草稿，再经当前DOM更新入口提交视图');
 });
 
 test('portrait confirmation is right-aligned, without the former header label or Done text', () => {

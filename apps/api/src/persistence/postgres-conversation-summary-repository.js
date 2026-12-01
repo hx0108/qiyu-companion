@@ -17,7 +17,7 @@ class PostgresConversationSummaryRepository {
     return this.withWorkerScope(async (client) => {
       const claimed = await client.query(`WITH next_job AS (
         SELECT job_id FROM conversation_summary_jobs
-         WHERE exhausted_at IS NULL AND ((state = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP)
+         WHERE EXISTS (SELECT 1 FROM conversations c JOIN characters ch ON ch.character_id=c.character_id AND ch.account_id=c.account_id WHERE c.conversation_id=conversation_summary_jobs.conversation_id AND ch.status='ACTIVE' AND ch.deleted_at IS NULL) AND exhausted_at IS NULL AND ((state = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP)
             OR (state = 'PROCESSING' AND lease_expires_at <= CURRENT_TIMESTAMP)
          )
          ORDER BY next_attempt_at ASC, created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1
@@ -25,7 +25,7 @@ class PostgresConversationSummaryRepository {
            SET state = 'PROCESSING', attempt_count = job.attempt_count + 1,
                last_attempt_at = CURRENT_TIMESTAMP, lease_expires_at = CURRENT_TIMESTAMP + ($1 * INTERVAL '1 second'), last_error = NULL
           FROM next_job WHERE job.job_id = next_job.job_id
-      RETURNING job_id, account_id, conversation_id, source_to_id, captured_revocation_epoch`, [this.leaseSeconds]);
+      RETURNING job.job_id, job.account_id, job.conversation_id, job.source_to_id, job.captured_revocation_epoch, (SELECT ch.version FROM conversations c JOIN characters ch ON ch.character_id=c.character_id AND ch.account_id=c.account_id WHERE c.conversation_id=job.conversation_id) AS captured_character_version`, [this.leaseSeconds]);
       if (!claimed.rows.length) return null;
       const job = claimed.rows[0];
       const source = await sourceMessages(client, job.conversation_id, job.source_to_id);
@@ -40,12 +40,14 @@ class PostgresConversationSummaryRepository {
 
   async complete(job, generated, latencyMs = 0) {
     return this.withWorkerScope(async (client) => {
-      const guard = await client.query(`SELECT a.account_status, a.revocation_epoch, c.status
-        FROM accounts a JOIN conversations c ON c.account_id = a.account_id
-       WHERE a.account_id = $1 AND c.conversation_id = $2 FOR UPDATE`, [job.account_id, job.conversation_id]);
+      const guard = await client.query(`SELECT a.account_status, a.revocation_epoch, c.status, ch.status AS character_status, ch.deleted_at AS character_deleted_at, ch.version AS character_version
+        FROM accounts a JOIN conversations c ON c.account_id = a.account_id JOIN characters ch ON ch.character_id=c.character_id AND ch.account_id=c.account_id
+       WHERE a.account_id = $1 AND c.conversation_id = $2`, [job.account_id, job.conversation_id]);
       const current = guard.rows[0];
+      const task = await client.query("SELECT state FROM conversation_summary_jobs WHERE job_id=$1 FOR UPDATE", [job.job_id]);
+      if (task.rows[0]?.state !== 'PROCESSING') return { state: 'CANCELLED' };
       const source = await sourceMessages(client, job.conversation_id, job.source_to_id);
-      if (!current || current.account_status !== 'OPEN' || current.status === 'DELETED' || Number(current.revocation_epoch) !== Number(job.captured_revocation_epoch) || !source.length || source.at(-1).message_id !== job.source_to_id || sourceChecksum(source) !== job.captured_source_checksum) {
+      if (!current || current.character_status !== 'ACTIVE' || current.character_deleted_at || Number(current.character_version) !== Number(job.captured_character_version) || current.account_status !== 'OPEN' || current.status === 'DELETED' || Number(current.revocation_epoch) !== Number(job.captured_revocation_epoch) || !source.length || source.at(-1).message_id !== job.source_to_id || sourceChecksum(source) !== job.captured_source_checksum) {
         await client.query(`UPDATE conversation_summary_jobs SET state = 'CANCELLED', completed_at = CURRENT_TIMESTAMP,
           lease_expires_at = NULL, last_error = 'source revoked before summary commit' WHERE job_id = $1 AND state = 'PROCESSING'`, [job.job_id]);
         return { state: 'CANCELLED' };

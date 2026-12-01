@@ -21,6 +21,18 @@ class DevelopmentStore {
     this.followupGrants = new Map();
     this.followupJobs = new Map();
     this.proactiveDailySlots = new Map();
+    this.companionShareGrants = new Map(); this.companionRoomSummaries = new Map();
+    this.companionRooms = new Map();
+    this.companionRoomEvents = new Map();
+    this.companionRoomTurns = new Map();
+    this.companionRoomMessages = new Map();
+    this.companionRoomActions = new Map();
+    this.companionActivities = new Map();
+    this.companionActivityActions = new Map();
+    this.companionActivityMessages = new Map();
+    this.companionJournalEntries = new Map();
+    this.companionJournalSources = new Map();
+    this.companionJobs = new Map();
     this.companionPlans = new Map();
     this.companionPlanSteps = new Map();
     this.artifactCards = new Map();
@@ -120,3 +132,4 @@ function account(accountId) {
 }
 
 module.exports = { DevelopmentStore };
+

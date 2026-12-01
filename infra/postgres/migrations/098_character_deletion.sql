@@ -1,0 +1,12 @@
+BEGIN;
+ALTER TABLE deletion_jobs ADD COLUMN character_id uuid REFERENCES characters(character_id);
+ALTER TABLE deletion_jobs ADD CONSTRAINT deletion_jobs_scope_character_check CHECK (scope IN ('ACCOUNT','CONVERSATION','MESSAGE','MEMORY','MEDIA','RELATIONSHIP_ASSET','LIFE_EVENT','CHARACTER')) NOT VALID;
+ALTER TABLE deletion_jobs DROP CONSTRAINT deletion_jobs_scope_check;
+ALTER TABLE deletion_jobs RENAME CONSTRAINT deletion_jobs_scope_character_check TO deletion_jobs_scope_check;
+ALTER TABLE deletion_jobs ADD CONSTRAINT deletion_jobs_character_scope_check CHECK ((scope='CHARACTER')=(character_id IS NOT NULL)) NOT VALID;
+COMMIT;
+BEGIN;
+ALTER TABLE deletion_jobs VALIDATE CONSTRAINT deletion_jobs_scope_check;
+ALTER TABLE deletion_jobs VALIDATE CONSTRAINT deletion_jobs_character_scope_check;
+INSERT INTO schema_migrations(migration_id) VALUES('098_character_deletion.sql');
+COMMIT;

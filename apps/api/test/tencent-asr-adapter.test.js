@@ -20,6 +20,14 @@ test('腾讯 ASR 适配器仅发送受控短音频并返回可编辑转写', asy
   await assert.rejects(() => adapter.transcribe({ bytes: Buffer.from('x'), mimeType: 'audio/webm' }), (error) => error.code === 'TENCENT_ASR_AUDIO_FORMAT_INVALID');
 });
 
+test('一句话识别保留供应商时长，按秒结算房间订阅用量', async () => {
+  const adapter = new TencentAsrAdapter({ client: {
+    request: async () => ({Result:'测试', RequestId:'synthetic', AudioDuration:1234})
+  } });
+  const result = await adapter.transcribe({bytes:Buffer.alloc(64), mimeType:'audio/wav'});
+  assert.equal(result.duration_seconds, 1.234);
+});
+
 test('ASR 工厂保持显式开关并使用默认中文引擎', () => {
   assert.equal(createTencentAsrTranscriberFromEnvironment({}), null);
   const transcriber = createTencentAsrTranscriberFromEnvironment({ QIYU_ASR_PROVIDER: 'tencent', TENCENT_SECRET_ID: 'id', TENCENT_SECRET_KEY: 'key', TENCENT_REGION: 'ap-guangzhou' }, { fetchImpl: async () => ({}) });

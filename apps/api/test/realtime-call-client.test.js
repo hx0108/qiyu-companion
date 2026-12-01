@@ -73,7 +73,7 @@ test('malformed relationship rejection cannot stop arbitrary active playback', a
   assert.throws(() => f.client.handleEvent('realtime.response-rejected', { question_id: 'q1', reply_id: 'r1', code: 'UNKNOWN_CODE' }));
   await f.client.end();
 });
-function fixture({ ready = true, slowUpload = false, timers } = {}) {
+function fixture({ ready = true, slowUpload = false, apiBase = '/api/v1', timers } = {}) {
   const calls = []; const events = []; const players = []; let streamController; let micStarts = 0; let micStops = 0;
   const socket = { readyState: 1, bufferedAmount: 0, frames: [], send(frame) {
     this.frames.push(frame);
@@ -96,7 +96,7 @@ function fixture({ ready = true, slowUpload = false, timers } = {}) {
     return json({});
   };
   const Client = load({ timers });
-  const client = new Client({ apiBase: '/api/v1', authHeaders: () => ({ authorization: 'Bearer synthetic' }), conversationId: 'synthetic-conversation', fetchImpl,
+  const client = new Client({ apiBase, authHeaders: () => ({ authorization: 'Bearer synthetic' }), conversationId: 'synthetic-conversation', fetchImpl,
     socketFactory: (url, protocols) => { socket.url = url; socket.protocols = protocols; queueMicrotask(() => socket.onopen?.()); return socket; },
     onEvent: (event) => events.push(event), contextFactory: () => context, micFactory: (options) => { mic.options = options; return mic; },
     playerFactory: () => { const player = { enqueued: [], stopped: false, enqueue(bytes) { this.enqueued.push(bytes); return 1.015; }, stop() { this.stopped = true; } }; players.push(player); return player; } });
@@ -120,6 +120,16 @@ test('native client waits for stream readiness before opening microphone and str
   assert.equal(f.socket.protocols[0], 'qiyu-realtime-v1'); assert.equal(f.socket.url.includes('ticket'), false);
   assert.equal(f.calls.some((call) => call.url.endsWith('/audio')), false);
   await f.client.end();
+});
+test('email session uses its own backend for audio upload, downstream events and hangup', async () => {
+  const apiBase = '/api/email-pilot/app/api/v1';
+  const f = fixture({ apiBase });
+  await f.client.start();
+  assert.equal(f.socket.url, 'wss://qiyu.example.test' + apiBase + '/realtime-calls/rt_test/audio-socket');
+  await f.client.end();
+  assert.ok(f.calls.some(call => call.url.endsWith('/stream')));
+  assert.ok(f.calls.some(call => call.url.endsWith('/end')));
+  assert.ok(f.calls.every(call => call.url.startsWith(apiBase + '/')));
 });
 test('first native PCM schedules immediately, diagnostics explicitly exclude acoustic verification', async () => {
   const f = fixture(); await f.client.start();
@@ -230,4 +240,44 @@ test('default browser fetch keeps Window receiver instead of being rebound to cl
   const client = new Client({ authHeaders: () => ({}), conversationId: 'synthetic' });
   const result = await client.request('/synthetic', {});
   assert.equal(result.accepted, true); assert.equal(requests, 1);
+});
+
+test('manual interruption stops current and late reply audio but permits next question', async()=>{
+ const f=fixture();await f.client.start();const audio=sentence(f);f.client.handleEvent('realtime.audio',audio);
+ f.client.bargeIn();assert.equal(f.client.phase,'ready');
+ f.client.handleEvent('realtime.audio',audio);assert.equal(f.players.at(-1).enqueued.length,0);
+ const next=sentence(f,'q-next','r-next','s-next');f.client.handleEvent('realtime.audio',next);assert.equal(f.players.at(-1).enqueued.length,1);await f.client.end();
+});
+test('muting clears queued speech and disables microphone, unmuting restores it',()=>{
+ const Client=load();const client=new Client({authHeaders:()=>({})});const track={enabled:true};
+ client.mic={stream:{getAudioTracks:()=>[track]},bucket:[1]};client.uploadQueue=[{bytes:new Uint8Array([1,2])}];
+ client.setMuted(true);assert.equal(track.enabled,false);assert.deepEqual([...client.uploadQueue[0].bytes],[0,0]);assert.equal(client.mic.bucket.length,0);
+ client.setMuted(false);assert.equal(track.enabled,true);
+});
+
+test('PCM playback absorbs delayed chunks, then rebuilds headroom after an underrun', async () => {
+  const { RealtimePcmPlayer } = await import('../../web/call-client.js');
+  const scheduled = [];
+  const stopped = [];
+  const context = {
+    currentTime: 0,
+    createBuffer: (_, length, rate) => ({ duration: length / rate, getChannelData: () => new Float32Array(length) }),
+    createBufferSource: () => ({
+      connect() {}, disconnect() {},
+      start(when) { this.when = when; scheduled.push(Math.round(when * 1000)); },
+      stop() { stopped.push(this.when); },
+    }),
+  };
+  const player = new RealtimePcmPlayer(context);
+  const chunk = new Uint8Array(960);
+  player.enqueue(chunk);
+  context.currentTime = 0.132;
+  player.enqueue(chunk);
+  context.currentTime = 0.250;
+  player.enqueue(chunk);
+  assert.deepEqual(scheduled, [120, 140, 370]);
+  player.stop();
+  player.enqueue(chunk);
+  assert.equal(stopped.length, 3);
+  assert.equal(scheduled.length, 3);
 });

@@ -29,8 +29,8 @@ class PostgresFollowupRepository {
     return this.withWorkerScope(async (client) => {
       const claimed = await client.query(`WITH next_job AS (
         SELECT job_id FROM followup_jobs
-         WHERE (state = 'PENDING' AND next_attempt_at <= $1::timestamptz AND due_at <= $1::timestamptz)
-            OR (state = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz)
+         WHERE EXISTS (SELECT 1 FROM characters ch WHERE ch.character_id=followup_jobs.character_id AND ch.account_id=followup_jobs.account_id AND ch.status='ACTIVE' AND ch.deleted_at IS NULL) AND ((state = 'PENDING' AND next_attempt_at <= $1::timestamptz AND due_at <= $1::timestamptz)
+            OR (state = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz))
          ORDER BY next_attempt_at ASC, created_at ASC
          FOR UPDATE SKIP LOCKED LIMIT $2
       ) UPDATE followup_jobs AS job
@@ -40,7 +40,7 @@ class PostgresFollowupRepository {
       RETURNING job.job_id, job.account_id, job.character_id, job.event_id, job.event_version, job.grant_id,
         job.followup_kind, job.due_at, job.expires_at, job.local_date, job.attempts,
         (SELECT e.title FROM life_events e WHERE e.event_id = job.event_id AND e.account_id = job.account_id) AS event_title,
-        (SELECT c.display_name FROM characters c WHERE c.character_id = job.character_id AND c.account_id = job.account_id) AS character_name`,
+        (SELECT c.display_name FROM characters c WHERE c.character_id = job.character_id AND c.account_id = job.account_id) AS character_name, (SELECT c.version FROM characters c WHERE c.character_id=job.character_id AND c.account_id=job.account_id) AS captured_character_version`,
       [now.toISOString(), limit, workerId, this.leaseSeconds]);
       return claimed.rows.map(mapJobRow);
     });
@@ -52,6 +52,12 @@ class PostgresFollowupRepository {
   async publish(job, composed, { now = new Date() } = {}) {
     return this.withWorkerScope(async (client) => {
       const nowIso = now.toISOString();
+      const scope = await client.query('SELECT status, deleted_at, version FROM characters WHERE character_id=$1 AND account_id=$2', [job.character_id, job.account_id]);
+      const character = scope.rows[0];
+      if (!character || character.status !== 'ACTIVE' || character.deleted_at || Number(character.version) !== Number(job.captured_character_version)) {
+        await client.query("UPDATE followup_jobs SET state='CANCELLED', lease_owner=NULL, lease_expires_at=NULL, last_error='character revoked' WHERE job_id=$1 AND state='LEASED'", [job.job_id]);
+        return { state: 'CANCELLED', job_id: job.job_id };
+      }
       // 并发串行化不靠账户行锁（worker 角色最小授权无 UPDATE，FOR UPDATE 会
       // 被拒）——真正的闸门是每日槽位 ON CONFLICT 原子竞争：双 Worker 同投
       // 恰一胜，输家 EXPIRED。这里只读决策快照。
@@ -104,11 +110,11 @@ class PostgresFollowupRepository {
       const messageId = randomUUID();
       // provider 固定 proactive-followup（与内存 Worker 对齐，前端据此打「主动」
       // 角标）；模型来源记 model_version 与 operation_metrics，不进 provider。
-      await client.query(`INSERT INTO messages (message_id, conversation_id, actor, content_ciphertext, created_at, retention_expires_at, provider, model_version, ai_generated, attachments)
-        VALUES ($1, $2, 'ASSISTANT', convert_to($3, 'UTF8'), $4::timestamptz, $4::timestamptz + make_interval(days => $5), $6, $7, $8, '[]'::jsonb)`, [
+      await client.query(`INSERT INTO messages (message_id, conversation_id, actor, content_ciphertext, created_at, retention_expires_at, provider, model_version, ai_generated, attachments, shared_dependencies)
+        VALUES ($1, $2, 'ASSISTANT', convert_to($3, 'UTF8'), $4::timestamptz, $4::timestamptz + make_interval(days => $5), $6, $7, $8, '[]'::jsonb, $9::jsonb)`, [
         messageId, conversation.conversation_id, composed.text, nowIso, retentionDays(accountRow?.retention_policy_id),
         'proactive-followup', composed.model_version ?? 'followup-template-v1',
-        composed.provider !== 'template' && composed.provider !== 'template-fallback'
+        composed.provider !== 'template' && composed.provider !== 'template-fallback', JSON.stringify(composed.shared_dependencies ?? [])
       ]);
       await client.query(`INSERT INTO message_memory_refs (ref_id, message_id, account_id, character_id, conversation_id, refs_json, context_bundle_version, created_at)
         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::timestamptz)`, [
@@ -222,7 +228,7 @@ function mapJobRow(row) {
     event_id: row.event_id, event_version: Number(row.event_version), grant_id: row.grant_id,
     followup_kind: row.followup_kind, due_at: dateTimeValue(row.due_at), expires_at: dateTimeValue(row.expires_at),
     local_date: databaseDate(row.local_date), attempts: Number(row.attempts),
-    event_title: row.event_title ?? null, character_name: row.character_name ?? null
+    captured_character_version: Number(row.captured_character_version), event_title: row.event_title ?? null, character_name: row.character_name ?? null
   };
 }
 
@@ -246,3 +252,4 @@ function safeMetricValue(value, fallback) { const normalized = String(value || '
 function nullableMetricValue(value) { const normalized = String(value || '').trim(); return normalized && normalized.length <= 160 ? normalized : null; }
 
 module.exports = { DEFAULT_LEASE_SECONDS, MAX_FOLLOWUP_ATTEMPTS, PostgresFollowupRepository };
+

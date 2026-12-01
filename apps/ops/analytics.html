@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>栖语产品数据看板</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/analytics.css">
+</head>
+<body class="analytics">
+  <header>
+    <div><a href="/">返回运营台</a><h1>栖语产品数据看板</h1><small>测试看板</small></div>
+    <label>导入聚合报表<input id="report-files" type="file" accept=".json,application/json" multiple></label>
+  </header>
+  <main>
+    <nav aria-label="看板">
+      <button type="button" data-mode="closed-trial" aria-pressed="true">封测体验</button>
+      <button type="button" data-mode="development-simulated" aria-pressed="false">订阅沙箱</button>
+    </nav>
+    <label id="report-selection" hidden>统计窗口<select id="report-window"></select></label>
+    <div id="report-status" role="status">请选择只读报表命令生成的 JSON。</div>
+    <section id="report-view" aria-label="指标"></section>
+  </main>
+  <script src="/analytics.js" defer></script>
+</body>
+</html>

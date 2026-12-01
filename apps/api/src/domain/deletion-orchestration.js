@@ -26,14 +26,18 @@ const RECEIPT_VERSION = 'qiyu-deletion-receipt-v1';
 const BACKUP_RETENTION_DAYS = 30;
 
 const ACCOUNT_DOMAIN_TARGETS = Object.freeze([
-  'MESSAGES', 'CONVERSATION_SUMMARIES', 'MEMORY_CANDIDATES',
+  'COMPANION_SHARE_GRANTS',
+  'COMPANION_ROOM_SUMMARIES', 'MESSAGES', 'CONVERSATION_SUMMARIES', 'MEMORY_CANDIDATES',
   'RELATIONSHIP_ASSETS', 'RELATIONSHIP_ASSET_EMBEDDINGS', 'OC_IMPORTS',
   // 六项能力 A1（迁移 063/064）：事件投影/提取任务/引用快照随注销清理。
   'LIFE_EVENTS', 'LIFE_EVENT_EXTRACTION_JOBS', 'MESSAGE_MEMORY_REFS',
   // 六项能力 A2 补欠账（迁移 065）：跟进许可/任务/每日槽位随注销清理。
   'FOLLOWUP_GRANTS', 'FOLLOWUP_JOBS', 'PROACTIVE_DAILY_SLOTS',
   // 六项能力 A3（迁移 066/067）：计划/步骤/卡片身份/审批记录随注销清理。
-  'COMPANION_PLANS', 'COMPANION_PLAN_STEPS', 'ARTIFACT_CARDS', 'ACTION_REQUESTS'
+  'COMPANION_PLANS', 'COMPANION_PLAN_STEPS', 'ARTIFACT_CARDS', 'ACTION_REQUESTS',
+  'COMPANION_ACTIVITIES', 'COMPANION_ACTIVITY_ACTIONS', 'COMPANION_ACTIVITY_MESSAGES',
+  'COMPANION_JOURNAL_ENTRIES', 'COMPANION_JOURNAL_SOURCES', 'COMPANION_JOBS',
+  'COMPANION_ROOMS', 'COMPANION_ROOM_TURNS', 'COMPANION_ROOM_MESSAGES', 'COMPANION_ROOM_ACTIONS', 'COMPANION_ROOM_EVENTS'
 ]);
 
 function registerDeletionTargets(store, deletionJob, targets, now = new Date().toISOString()) {
@@ -83,6 +87,37 @@ async function runAccountDeletionCleanup(store, account, deletionJob, { mediaSto
   if (account.account_status !== 'CLOSING' && account.account_status !== 'CLOSED') return deletionJob;
   const accountId = account.account_id;
   const nowIso = now.toISOString();
+  // Voice authorization records are read-only to qiyu_app. Never sign account
+  // deletion complete while a binding remains; do this before external deletes.
+  if(store.client){
+    const moderationTable=await store.client.query("SELECT to_regclass('public.companion_room_input_moderation') AS name");
+    if(moderationTable.rows[0]?.name){const records=await store.client.query('SELECT count(*)::int n FROM companion_room_input_moderation WHERE account_id=$1',[accountId]);if(records.rows[0].n)throw Object.assign(Error('ACCOUNT_CLEANUP_ROOM_MODERATION_REQUIRED'),{code:'ACCOUNT_CLEANUP_ROOM_MODERATION_REQUIRED'});}
+    const table=await store.client.query("SELECT to_regclass('public.character_voice_bindings') AS name");
+    if(table.rows[0]?.name){const bindings=await store.client.query('SELECT count(*)::int n FROM character_voice_bindings WHERE account_id=$1',[accountId]);if(bindings.rows[0].n)throw Object.assign(Error('ACCOUNT_CLEANUP_VOICE_BINDING_REQUIRED'),{code:'ACCOUNT_CLEANUP_VOICE_BINDING_REQUIRED'});}
+  }
+
+  // These collections are loaded by exact id on normal requests. PG must delete
+  // the entire account scope, including rows absent from this request snapshot.
+  const interactionCollections = {
+    companionRoomSummaries: 'COMPANION_ROOM_SUMMARIES',
+    companionShareGrants: 'COMPANION_SHARE_GRANTS',
+    companionActivities: 'COMPANION_ACTIVITIES',
+    companionActivityActions: 'COMPANION_ACTIVITY_ACTIONS',
+    companionActivityMessages: 'COMPANION_ACTIVITY_MESSAGES',
+    companionJournalEntries: 'COMPANION_JOURNAL_ENTRIES',
+    companionJournalSources: 'COMPANION_JOURNAL_SOURCES',
+    companionJobs: 'COMPANION_JOBS',
+    companionRooms: 'COMPANION_ROOMS', companionRoomTurns: 'COMPANION_ROOM_TURNS',
+    companionRoomMessages: 'COMPANION_ROOM_MESSAGES', companionRoomActions: 'COMPANION_ROOM_ACTIONS',
+    companionRoomEvents: 'COMPANION_ROOM_EVENTS'
+  };
+  for (const [collection, target] of Object.entries(interactionCollections)) {
+    for (const [key, item] of store[collection] ?? []) {
+      if (item.account_id === accountId) store[collection].delete(key);
+    }
+    completeDeletionTarget(store, deletionJob, target, undefined, { deleted_domain: target.toLowerCase(), completed_at: nowIso }, nowIso);
+  }
+  store.pendingInteractionAccountDeletion = accountId;
 
   // 1) 原始消息：物理删除（30/90 天保留期在注销面前即刻失效）。
   for (const [messageId, message] of [...store.messages]) {
@@ -309,3 +344,4 @@ module.exports = {
   registerConversationDeletionTargets, replayConversationDeletion,
   runNextAccountDeletionCleanup, startAccountDeletionCleanupWorker
 };
+

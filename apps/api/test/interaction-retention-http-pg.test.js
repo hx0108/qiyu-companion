@@ -1,0 +1,45 @@
+'use strict';
+const test = require('node:test'), assert = require('node:assert/strict');
+const { createApp } = require('../src/app');
+const { PostgresStore } = require('../src/persistence/postgres-store');
+const { Pool } = require('pg');
+const url=process.env.QIYU_ROOMS_PG_URL;
+test('retention HTTP replay, reads and export redact expired room sources', {skip:!url&&'dedicated PG required'}, async t => {
+  const priorJournal=process.env.QIYU_JOURNAL;process.env.QIYU_JOURNAL='enabled';t.after(()=>{if(priorJournal===undefined)delete process.env.QIYU_JOURNAL;else process.env.QIYU_JOURNAL=priorJournal;});const previous = process.env.QIYU_ROOMS; process.env.QIYU_ROOMS = 'enabled';
+  t.after(() => { if (previous === undefined) delete process.env.QIYU_ROOMS; else process.env.QIYU_ROOMS = previous; });
+  const parsed=new URL(url);assert.equal(parsed.hostname,'127.0.0.1');assert.equal(parsed.pathname,'/qiyu_activities_test_rooms');
+  const pool=new Pool({connectionString:url});t.after(()=>pool.end());const store=new PostgresStore({pool});
+  const envNames=['QIYU_THREE_CHARACTERS','QIYU_THREE_CHARACTER_ACCOUNTS','QIYU_CHARACTER_LIFECYCLE'];const old=envNames.map(k=>process.env[k]);
+  process.env.QIYU_THREE_CHARACTERS='enabled';process.env.QIYU_THREE_CHARACTER_ACCOUNTS='00000000-0000-7000-8000-0000000000a1';process.env.QIYU_CHARACTER_LIFECYCLE='enabled';
+  t.after(()=>envNames.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];}));
+  const server = createApp({ store, interactionProviders:{journal:{generator:async i=>({paragraphs:[{kind:'FACT',text:i.sources[0].text,source_keys:[`ROOM_MESSAGE:${i.sources[0].source_id}`]}],usage:{input_tokens:1}}),moderator:async()=>({allowed:true})}} }); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  let seq = 0; const run=require('node:crypto').randomUUID();
+  const request = async (path, body, key = `room-${++seq}`, token = 'dev-alice-token') => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'idempotency-key': `${run}:${key}` }, body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, body: await response.json() };
+  };
+  assert.equal((await request('/rooms/not-a-uuid')).status,404);
+  const notices=(await request('/required-notices')).body.notices;
+  for(const n of notices)await request(`/required-notices/${n.notice_id}/displayed`,{notice_version:n.notice_version});
+  await request('/age/declarations',{date_of_birth:'1990-01-01',confirmed_18_plus:true});
+  const listed=await request('/characters');
+  for(const character of listed.body.characters||[])if(character.status==='ACTIVE')await request(`/characters/${character.character_id}/archive`,{expected_version:character.version});
+  const first=await request('/characters',{name:'room synthetic A'});assert.equal(first.status,201,JSON.stringify(first));
+  const second=await request('/characters',{name:'room synthetic B'});assert.equal(second.status,201,JSON.stringify(second));
+  const ids=[first.body.character.character_id,second.body.character.character_id];
+  const made = await request('/rooms', { member_character_ids: ids }); assert.equal(made.status, 201, JSON.stringify(made));
+  const id = made.body.room.room_id;
+  const marker=`retention-http-private-${run}`;
+  const input={client_message_id:run,text:marker,mode:'NATURAL'};
+  const accepted=await request(`/rooms/${id}/messages`,input,'original');assert.equal(accepted.status,202,JSON.stringify(accepted));
+  const journal=await request('/journal-entries',{room_id:id,source_ids:[{source_type:'ROOM_MESSAGE',source_id:accepted.body.message_id}]});assert.equal(journal.status,202,JSON.stringify(journal));await server.interactionRuntime.drain();
+  const job=(await request(`/companion-jobs/${journal.body.job_id}`)).body.job;assert.equal(job.state,'COMPLETED',JSON.stringify(job));
+  const initial=await request(`/journal-entries/${job.result_entry_id}`);assert.ok(JSON.stringify(initial).includes(marker));
+  await pool.query("UPDATE companion_room_messages SET payload_json=payload_json||'{\"created_at\":\"2000-01-01T00:00:00Z\",\"retention_expires_at\":\"2000-02-01T00:00:00Z\"}'::jsonb WHERE message_id=$1",[accepted.body.message_id]);
+  const replay=await request(`/rooms/${id}/messages`,input,'original');assert.equal(replay.status,410,JSON.stringify(replay));assert.ok(!JSON.stringify(replay).includes(marker));
+  const detail=await request(`/rooms/${id}`);assert.equal(detail.status,200);assert.ok(!JSON.stringify(detail).includes(marker));
+  const expired=await request(`/journal-entries/${job.result_entry_id}`);assert.equal(expired.body.entry.state,'NEEDS_REVIEW');assert.equal(expired.body.entry.paragraphs[0].text,null);
+  const exported=await request('/data-exports/relationship-profile');assert.equal(exported.status,200,JSON.stringify(exported));assert.ok(!JSON.stringify(exported).includes(marker));
+});
+

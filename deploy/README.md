@@ -1,9 +1,47 @@
 # 栖语封测环境部署（阿里云）
 
-更新：2026-10-22。[当前状态](../development/CURRENT_PRODUCT_STATUS.md) · [运维](../development/OPERATIONS_RUNBOOK.md)。当前线上入口为 [HTTPS 邀请封测](https://qiyu.qualisense.top/)，前端 v32；数据库目标迁移 001–069。下面命令是运维示例，不代表本轮执行了发布、备份或恢复。本轮仅更新文档、截图并同步 GitHub，不重启线上服务。
+更新：2026-11-02。[当前状态](../development/CURRENT_PRODUCT_STATUS.md) · [运维](../development/OPERATIONS_RUNBOOK.md)。线上入口为 [HTTPS 邀请封测](https://qiyu.qualisense.top/)，自动记忆发布后前端 v33，数据库迁移 001–070；发布记录见 [本轮验证](../development/eval/automatic-memory-20261102.md)。下方命令是运维示例，执行前仍须确认当前状态。
 
 ## 当前升级要求
 
+### 普通文字聊天供应商数据记录（2026-11-27）
+
+DeepSeek 开放平台第七章允许在无其他书面约定时使用加密、去标识化的 API 输入和输出训练模型。栖语采用允许训练口径。公开政策规定按必要期间保留，提供权利请求渠道；对权利请求的回复期限不能作为删除完成期限或删除回执。未取得适用于本账号的固定删除时限或删除回执证据。[开放平台隐私政策](https://cdn.deepseek.com/policies/zh-CN/deepseek-open-platform-privacy-policy.html)
+
+腾讯云内容安全平台服务条款第 3.4、3.6–3.9 条覆盖文本审核、处理地点、必要期间保存和服务终止后的删除。审核发生错误或偏差时，条款允许腾讯使用相关数据改进服务。本文记录公开条款，账号特别约定及逐条删除时限尚未核实。[腾讯云内容安全平台服务条款](https://cloud.tencent.com/document/product/301/120087) · [文本审核接口](https://cloud.tencent.com/document/product/1124/51860)
+
+邮箱业务候选版本使用迁移 126 保存逐次授权，默认不勾选、不沿用上次授权。启用 DeepSeek LLM 的训练标记时，客户端逐次展示本轮发送说明。服务端初版采用可核验的普通问候及公共话题短句，超出范围时停止发送。每一轮只发送本轮通过检查的短句及固定系统提示。私密角色、历史、记忆、附件和账户标识均不进入 DeepSeek 请求。授权在两分钟后到期，撤回对后续派发生效。账号持有人可在“我的账号”撤回。实际删除请求、处置时限与回执仍须按实际供应商能力核验。
+
+### 邮箱验证码登录候选版本
+
+正式邮箱登录使用两个 Node 进程，编排见 `deploy/docker-compose.email.yml`。鉴权进程只接收三个邮箱会话接口，持有 SES 发信权和邮箱 HMAC 密钥。业务进程用只读会话连接确认账号和有效邀请权益，再用另一条账户权限连接访问业务数据。业务入口当前覆盖生日、必要告知、角色和文本会话。语音、互动剧情、手记、房间、支付和运营端都需要单独验收后再纳入此入口。现有用户依赖这些能力时，应在功能对齐后切流。
+
+1. 使用从当前数据库快照恢复的独立集群演练。核对迁移账本；线上 001–079、112–122 序列使用对应发布基线，在该序列后单独应用 123、124、125。核对旧账户、有效邀请、角色及会话的归属和数量。生产角色配置脚本及操作身份要求见下文。
+2. 为认证、会话只读、业务事务设置各自的数据库连接。真实模型/审核服务的批准记录由运营按实际供应商协议填入 `QIYU_PROVIDER_CONFIG_JSON`；本地测试夹具的数据政策记录仅在测试内使用。验证配置中的版本与实际模型相符。
+3. 将 `development/.email-release/candidate` 作为构建上下文，以核验后的在线 API 镜像 ID 为 `BASE_IMAGE`，使用 `deploy/email-candidate.Dockerfile` 构建，再将候选镜像 ID 赋给 `QIYU_EMAIL_RELEASE_IMAGE`。Docker Compose 使用目标数据库所在的隔离网络 `QIYU_DATABASE_NETWORK`。两个端口仅绑定回环；在测试域名下通过同一 HTTPS 反代接入，示例见 `deploy/email-proxy.locations.conf`。来源限流启用代理地址时，要使用实际可信的代理对端，并由最后一跳重写 X-Real-IP。
+4. 先验证新用户、旧设备自助绑定、错误码拒绝、年龄限制、刷新和老角色续聊，再校验受影响功能、人工找回与申诉。记录发信与登录分别的响应时间、错误率及数据库连接使用量。登录请求不应触发聊天模型或媒体调用。
+5. 正式切流涉及迁移账号状态，先冻结旧环境写入，补齐快照后的增量并核对，再切换反代；确保单一环境接收用户写入。接收新业务数据后需要回滚时，先暂停写入并保全新账号和会话绑定，再在同一份最新数据上验证兼容业务和运营角色，或完成可验证的反向同步。直接切回旧快照会丢失切流后的业务状态。
+
+邮箱模式需要 PostgreSQL 迁移 `123_email_login.sql`、独立备份的 `QIYU_EMAIL_AUTH_KEY` 和腾讯云邮件推送服务。该密钥使用密码学随机生成的 32 字节，按 64 位十六进制注入，只在 API 侧保存；它参与邮箱标识计算，直接更换会使原有绑定无法匹配。
+
+在邮件服务中验证自有发信子域名，建立发信地址和包含 `{{code}}` 的已审核模板。把发信地址、模板编号、与模板相同的地域和专用发信凭据配置到 API，变量见 `.env.example`。在隔离环境设置 `QIYU_TRIAL_AUTH=email`，先让受控 QQ 或 163 邮箱完成实际收件、登录、刷新和生日填写，再用有效旧会话验证原角色与手记归属。失去旧凭证的用户走人工找回，核实归属前保留原账号数据。
+
+切流前核对当前运行源码、迁移和备份。回滚应用时保留新增表和 HMAC 密钥；回滚到邀请入口后，新邮箱注册用户将暂时无法登录，已绑定的老用户需要重新建立会话。上线验收须分别记录邮件服务接单耗时、真实收件耗时及登录接口延迟。
+
+#### 专用生产数据库身份与年龄申诉
+
+部署主机上的邮箱候选数据库 `qiyu-email-db` 仅加入 `qiyu-email-private` 内部网络。邮箱编排的 `QIYU_DATABASE_NETWORK` 使用此网络名，应用同时加入 `qiyu-email-egress` 以调用腾讯邮件和外部业务供应商。数据库无需加入出站网络。候选服务仅绑定回环地址，公网是否已切换以 `/api/v1/trial-access` 返回值为准。
+
+先在独立 PostgreSQL 集群恢复经过验证的备份，核对迁移和表数据，应用 123–125 与目标应用依赖的其他迁移。管理员在目标集群执行 `infra/postgres/scripts/prepare-production-email-roles.sql`。迁移 055 曾把审核角色授给业务角色；角色成员关系影响同一集群中的全部数据库，因此需要独立集群。该脚本仅在目标侧分离原运营授权。切换前演练写入暂停、最终数据同步与回滚；切流后有新写入时，先核对并同步差异再恢复旧入口，保留邮箱绑定和新增记录。
+
+分别创建非 owner 的 LOGIN。发信认证身份仅继承 `qiyu_email_auth`，会话查询身份仅继承 `qiyu_email_session_reader`，业务身份使用 `NOINHERIT`，仅能在账号事务中 `SET LOCAL ROLE qiyu_app`。年龄申诉专员的独立数据库 LOGIN 仅继承 `qiyu_email_age_ops`。所有 LOGIN 均禁止超级用户、建库、建角色、复制、绕过行级安全及成员转授权。每个 LOGIN 的凭据单独保管，分别从新连接运行角色探针。
+
+人工申诉接受现有 `DECIDE_AGE_REVIEW` 权限对应的 `REVIEWER` 及其在目标数据库有效的审核员会话。运营者先安排实际审核员、签发与撤销会话的受控运营入口、申诉受理与反馈渠道，再演练查询、裁决、撤销及审计。迁移 055 原运营入口直接读写审核账号、会话和审计表，新生产业务身份没有这些权限；旧集群已有的登录状态不能用于跨库证明审核员身份。需要将运营登录服务连接到独立后台，按原密码、MFA、锁定、会话吊销和追加审计契约验收。请勿给公网业务身份补回运营权限。数据库及脚本均不会创建审核员。
+
+运维工具在受控主机运行 `node apps/api/scripts/operate-email-age-appeal.js`。通过密钥注入提供专用数据库连接 `QIYU_AGE_OPS_DATABASE_URL` 和审核员当前的 `QIYU_REVIEWER_SESSION_TOKEN`，标准输入提交一个 JSON 对象。先用 `{"action":"read","account_id":"<账户 UUID>"}` 获取单笔待复核状态和版本号。处理时发送 `{"action":"decide","account_id":"<账户 UUID>","version":1,"request_id":"<本次请求 UUID>","decision":"MAINTAIN_REVIEW","reason":"<真实复核依据摘要>"}`，用实际读取的版本替换 1，保留请求 UUID 用于结果不明时重试。复核结论沿用 `PASS`、`DENIED_MINOR`、`MAINTAIN_REVIEW`。理由仅记录必要摘要，证件原文和身份凭据不得写入。命令返回裁决回执，审核员通过已核实的申诉渠道反馈给用户。
+
+- 自动记忆变更（迁移 070）已于 2026-11-02 发布到现有邀请封测环境，开关默认关闭；发布证据见 `development/eval/automatic-memory-20261102.md`。后续发布仍须重新核对目标备份、迁移账本、API/Worker 镜像及实际运行代码。
+- 回滚到不识别自动来源的旧应用前，必须在确认备份和影响范围后，先将 `activation_actor='SYSTEM' AND state='ACTIVE'` 的自动资产转为 `PENDING`，并关闭账户自动记忆开关，确保旧代码不会把自动记录当作用户确认事实；再回滚兼容的 API/Worker 镜像。该步骤保留数据但暂停其召回；不得在恢复新版本时未经冲突检查批量重新激活。真实环境的事务顺序、可恢复性和恢复演练须在发布前验证。
 - 先核对 Git commit/本地差异、运行镜像、主机资源和同机其他服务，保留旧镜像与私有源码/数据库备份，再应用追加迁移、构建并更新 API/Worker。
 - 069 为人格恢复持久化，前端不能代替该迁移；先检查迁移账本，再验证恢复后新进程读取、幂等与并发，不改历史快照。
 - 邀请模式开放全部已实现能力，无需 7 天体验或媒体额度领取；邀请码有效期/撤销、每日文字限制、安全审核与技术限流仍存在。
@@ -11,9 +49,32 @@
 - 分别检查健康、匿名鉴权、公开能力、静态依赖/缓存键与受控账号业务链路；真实媒体探针另获授权并限制预算。回滚优先恢复旧兼容应用，不自动覆盖发布后的数据库内容。
 - 会话实际持久化于 localStorage：安全上下文 AES-GCM + IndexedDB，非安全上下文 Base64 兼容不是加密，不能推荐公开 HTTP 作为正式入口。
 
+### 自动记忆 V2 灰度准备
+
+迁移 071 必须先于新版 API 和 Worker。旧账户保留现有开关，新账户默认开启。V2 提取由发布配置单独控制。上线前核对 API 和 Worker 的以下变量一致，勿在日志中输出完整环境：
+
+| 变量 | 用途 |
+|---|---|
+| `QIYU_AUTOMATIC_MEMORY_V2` | 留空时暂停 V2。验收先用 `shadow` 观察，再用 `active` 写入 |
+| `QIYU_AUTOMATIC_MEMORY_V2_ACCOUNTS` | 逗号分隔的合成账户 ID。填写后优先于百分比 |
+| `QIYU_AUTOMATIC_MEMORY_V2_PERCENT` | 无名单时按账户稳定分桶，初始为 0，验收后逐级放量 |
+
+发布后分别检查合成账户入队、Worker 完成、候选确认和资产来源，核对非灰度账户与关闭开关的账户无新 V2 任务。影子任务入队时固定为影子模式。停用时同时关闭 API 入队和 Worker 提取。旧版本回滚前按上文流程暂停不兼容自动资产，保留用户已确认资产和发布后数据。
+
+灰度观察可执行 `infra/postgres/scripts/inspect-automatic-memory-v2.sql`，查看最近 15 分钟的任务结果、待处理任务年龄、过期租约及 V2 资产数量。脚本只返回汇总。
+
+回滚到本次 V2 的直接前一版（已识别 V1 自动资产）时，先停止 V2 入队及 Worker，再用数据库运维账号执行 `infra/postgres/scripts/suspend-automatic-memory-v2.sql`。它暂停 V2 系统资产、取消在途任务并更新受影响账户的撤销版本。迁移 071 和用户开关保留。恢复 V2 时按冲突处理规则单独决定哪些暂停资产可以恢复召回。
+
+### 记忆 V3 暂停与回滚
+
+- `QIYU_MEMORY_V3_WRITE=off` 暂停 V3 入队、整理外呼和发布，既有专题与事件仍可读。API 与 Worker 都要采用更新后的配置。
+- `QIYU_MEMORY_V3_RECALL=off` 将聊天切回 V2 召回路径，并暂停 V3 专题、事件和修订建议入口。基础记忆与用户已确认的修订保留。
+- 完整暂停时同时应用两项配置，核对旧 Worker 已退出、每个 API 和 Worker 实例已加载新配置，再记录暂停生效时间。修改配置文件本身不会更新运行中进程；旧 Worker 退出前可能完成原有任务。
+- 需要恢复旧镜像时保留 072 及之后的加法迁移。先在受控账户验证 V2 读写、主动关闭状态和新用户修订，再切流。数据库继续使用当前数据，回滚只切换应用和开关。
+
 三运行容器编排：API + 独立 Worker + PostgreSQL(pgvector)，另含一次性 `migrate`
 服务。它会在 API/Worker 启动前补齐未执行的 SQL 迁移；已执行的迁移仅按文件名跳过。
-历史已验证 compose 语法、全新卷迁移和已有账本读取；当前迁移共 69 项，应以目标环境账本核对，不沿用旧报告的 54/56 数量。本次本机 Docker daemon 未运行，未重新运行容器级验证。
+历史已验证 compose 语法、全新卷迁移和已有账本读取；当前源码迁移共 70 项，执行前应以目标环境账本核对。
 
 ## ⚠️ 诚实边界（先读）
 
@@ -69,7 +130,7 @@ cd deploy && docker compose up -d --build
 # 4) 验证
 docker compose ps                                  # postgres/api healthy、worker running、migrate Exited (0)
 curl http://127.0.0.1:3000/health                  # {"status":"ok",...}
-docker exec qiyu-beta-postgres psql -U postgres -d qiyu -Atc "SELECT count(*) FROM schema_migrations;"  # 源码目标 69，逐项核对文件名
+docker exec qiyu-beta-postgres psql -U postgres -d qiyu -Atc "SELECT count(*) FROM schema_migrations;"  # 源码目标 70，逐项核对文件名
 docker compose logs -f api worker                  # 观察日志（Ctrl+C 退出）
 
 # 5) 对外：HTTPS 反向代理与受限访问，不直接公开数据库、internal 或开发端口

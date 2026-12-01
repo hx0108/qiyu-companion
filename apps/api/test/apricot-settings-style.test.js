@@ -19,7 +19,9 @@ async function render(name, overrides = {}, closed = true) {
   const state = {theme:'day', busy:false, assets:[], trialFeedback:[], entitlements:[], trial:{state:'CLOSED_TRIAL'}, ...overrides};
   const context = vm.createContext({
     state, escapeHtml, screen: content => `<section class="screen">${content}</section>`,
-    isClosedTrial: () => closed, PROACTIVE_EVENT_TYPE_LABELS:{}, FEEDBACK_CATEGORY_LABELS:{}, DELETION_STATE_LABELS:{},
+    emailLoginEnabled: () => state.trialAccess?.authentication === "email-otp", isClosedTrial: () => closed, PROACTIVE_EVENT_TYPE_LABELS:{}, FEEDBACK_CATEGORY_LABELS:{}, DELETION_STATE_LABELS:{},
+    trialBehaviorEnabled: () => state.trialBehaviorEnabled ?? null,
+    trialBehaviorPreference: { processing: false },
     prototypeIcon: () => '<svg aria-hidden="true"></svg>', prototypeNav: ui.apricotNav, ...ui, ...cards,
   });
   for (const fn of ['trialFeedbackMarkup', 'deletionMarkup', name]) {
@@ -64,6 +66,9 @@ test('capabilities keep closed-trial and subscription truth, actions, and unavai
   const closed = await render('renderSubscription', {entitlements:[{capability:'SYNTHESIZE_TTS'}]});
   assert.ok(closed.includes('已自动开通') && closed.includes('角色语音'));
   assert.ok(!closed.includes('data-action="purchase-plan"'));
+  const email = await render('renderSubscription', {trialAccess:{authentication:'email-otp'}, trial:{state:'NOT_STARTED',eligible:true}, subscriptionCatalog:{plans:[{sku:'fixture',label:'测试方案',price_fen:2000}]}});
+  assert.ok(email.includes('data-action="start-trial"'));
+  assert.doesNotMatch(email, /已自动开通|data-action="purchase-plan"/);
   const expired = await render('renderSubscription', {trial:{state:'EXPIRED'}}, false);
   assert.ok(expired.includes('7 天完整体验已结束'));
   assert.ok(expired.includes('服务端未返回订阅目录'));
@@ -136,11 +141,11 @@ test('settings forms cannot inherit shrinking onboarding flex layout or undersiz
 });
 
 test('versioned app imports and cached settings assets advance together', () => {
-  const version = '20261107-memory-review-v34';
+  const version = '20261126-email-login';
   const index = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
   const worker = fs.readFileSync(path.join(web, 'service-worker.js'), 'utf8');
   assert.ok(index.includes(`app.js?v=${version}`) && index.includes(`apricot.css?v=${version}`));
   assert.ok(source.includes(`apricot-ui.js?v=${version}`));
   assert.ok(worker.includes(`/apricot-ui.js?v=${version}`) && worker.includes(`/apricot.css?v=${version}`));
-  assert.ok(worker.includes('qiyu-shell-v34-memory-review'));
+  assert.ok(worker.includes('qiyu-shell-v50-email-login'));
 });

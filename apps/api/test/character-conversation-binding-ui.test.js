@@ -6,13 +6,20 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.resolve(__dirname, '../../web/app.js'), 'utf8');
 function load(start, end, state, extra = {}) {
-  const context = vm.createContext({ state,
+  state.characters??=[];state.characterDrafts??=new Map();
+  const context = vm.createContext({ state, bearerToken:()=> 'synthetic', stopPrivateAudioPlayback(){},
+    app:{querySelector:()=>null,querySelectorAll:()=>[]},callClient:null,render(){},
+    loadSelectedCharacterSession:async()=>{},refreshCharacterManagement:async()=>{},
     characterId: () => state.character?.character_id ?? state.character?.id,
     conversationId: () => state.conversation?.conversation_id ?? state.conversation?.id,
     unwrap: (value, key) => value?.[key], uuid: () => 'synthetic-id',
     refreshWorldState: async () => {}, restoreReferenceImage: async () => {},
     hydrateContextImages: async () => {}, refreshMemoryAndAssets: async () => {}, refreshTrialFeedback: async () => {},
     ...extra });
+  if(start==='async function createCharacter(form)'){
+    vm.runInContext(source.slice(source.indexOf('async function finishCharacterCreation('),source.indexOf('async function createCharacter(form)')),context);
+    vm.runInContext(source.slice(source.indexOf('async function switchCharacter(id)'),source.indexOf('async function refreshTrialFeedback()')),context);
+  }
   vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
   return context;
 }
@@ -71,7 +78,7 @@ test('creating a new character clears the prior characters conversation and mess
   const state = { character: { character_id: 'old' }, conversation: { conversation_id: 'old-call', character_id: 'old' }, messages: [{ text: 'old fixture' }], portraitDraft: 'original' };
   const context = load('async function createCharacter(form)', 'async function submitOcImport(form)', state, {
     setBusy() {}, setToast() {}, serverMessage: value => value.message,
-    api: async () => ({ character: { character_id: 'new' } }), personaFromForm: () => ({})
+    api: async () => ({ character: { character_id: 'new', status: 'ACTIVE' } }), personaFromForm: () => ({})
   });
   await context.createCharacter({ elements: { character_name: { value: 'Synthetic' }, rights_confirmed: { checked: true } } });
   assert.equal(state.character.character_id, 'new'); assert.equal(state.conversation, null); assert.equal(state.messages.length, 0);
@@ -87,3 +94,5 @@ test('matching-character dial starts the native client synchronously with the cu
   context.startVoiceCall();
   assert.equal(received.conversationId, 'mine'); assert.equal(starts, 1); assert.equal(state.route, 'call');
 });
+
+

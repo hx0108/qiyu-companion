@@ -67,3 +67,11 @@ test('prewarm starts only from persisted final reply paths; history and render n
   const render = source.slice(source.indexOf('function render()'), source.indexOf('function render()') + 300);
   assert.doesNotMatch(render, /prewarmLatestMessageAudio|prepareMessageAudio\(/);
 });
+
+test('stream failure retains the server reason instead of becoming TTS_NOT_DELIVERED', async () => {
+  const h = harness(); const task = h.prepareMessageAudio(h.message); await tick();
+  h.requests[0].send('message.failed', { code: 'TTS_OUTPUT_REVIEW_REQUIRED' });
+  await task.completion;
+  assert.equal(task.error.payload.error.code, 'TTS_OUTPUT_REVIEW_REQUIRED');
+  assert.equal(h.state.audioUrls.size, 0);
+});

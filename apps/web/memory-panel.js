@@ -17,6 +17,39 @@ function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
 }
 
+function memoryThreadPanel({ threads, nextCursor, detail, source, busy }) {
+  if (!threads.length) return '';
+  const disabled = busy ? 'disabled' : '';
+  const stage = (value) => STATUS_LABELS[value] ?? '';
+  const dateLabel = (entry) => entry.effective_date ?? `提及于 ${new Date(entry.expressed_at).toLocaleString()}`;
+  const cards = threads.map((thread) => {
+    const expanded = detail?.thread.thread_id === thread.thread_id;
+    const entries = expanded ? detail.entries.map((entry) => `<li><b>${escapeHtml(entry.display_text)}</b><small>${escapeHtml(stage(entry.stage))} · ${escapeHtml(dateLabel(entry))}</small><div class="button-row"><button class="btn btn-line" data-action="memory-thread-source" data-message-id="${escapeHtml(entry.message_id)}" ${disabled}>查看原话</button><button class="btn btn-line" data-action="revise-asset" data-asset-id="${escapeHtml(entry.asset_id)}" ${disabled}>修订</button><button class="btn btn-danger" data-action="delete-asset" data-asset-id="${escapeHtml(entry.asset_id)}" ${disabled}>删除</button></div>${source?.messageId === entry.message_id ? `<blockquote class="memory-quote">${escapeHtml(source.text)}</blockquote>` : ''}</li>`).join('') : '';
+    const more = expanded && detail.next_cursor ? `<button class="btn btn-line" data-action="memory-thread-more-entries" ${disabled}>更早的进展</button>` : '';
+    const toggle = `<button class="btn btn-line" data-action="toggle-memory-thread" data-thread-id="${escapeHtml(thread.thread_id)}" aria-expanded="${expanded}" ${disabled}>${expanded ? '收起进展' : '查看进展'}</button>`;
+    return `<article class="asset timeline-entry" data-entry-type="MEMORY_THREAD"><div><b>${escapeHtml(thread.current.display_text)}</b><small>${escapeHtml(stage(thread.current.stage))} · 自动整理</small>${expanded ? `<ul class="stack">${entries}</ul>${more}` : ''}</div><div class="button-row">${toggle}</div></article>`;
+  }).join('');
+  return `<section class="stack" aria-label="事件进展"><h2>事件进展</h2>${cards}${nextCursor ? `<button class="btn btn-line" data-action="memory-thread-more" ${disabled}>更多事件</button>` : ''}</section>`;
+}
+
+const TOPIC_LABELS = { communication: '沟通偏好', interests: '兴趣与偏好', goals: '目标', recent: '近期事项' };
+
+function memoryTopicPanel({ topics, openTopic, source, busy }) {
+  if (!topics.length) return '';
+  const disabled = busy ? 'disabled' : '';
+  const cards = topics.map((topic) => {
+    const expanded = topic.topic_key === openTopic;
+    const entries = expanded ? topic.entries.map((entry) => {
+      const id = escapeHtml(entry.asset_id);
+      const original = entry.message_id ? `<button class="btn btn-line" data-action="memory-topic-source" data-message-id="${escapeHtml(entry.message_id)}" ${disabled}>查看原话</button>` : '';
+      const quote = source?.messageId === entry.message_id ? `<blockquote class="memory-quote">${escapeHtml(source.text)}</blockquote>` : '';
+      return `<li><b>${escapeHtml(entry.display_text)}</b><div class="button-row">${original}<button class="btn btn-line" data-action="revise-asset" data-asset-id="${id}" ${disabled}>修订</button><button class="btn btn-danger" data-action="delete-asset" data-asset-id="${id}" ${disabled}>删除</button></div>${quote}</li>`;
+    }).join('') : '';
+    return `<article class="asset timeline-entry" data-entry-type="MEMORY_TOPIC"><div><button class="btn btn-line" data-action="toggle-memory-topic" data-topic-key="${escapeHtml(topic.topic_key)}" aria-expanded="${expanded}" ${disabled}>${escapeHtml(TOPIC_LABELS[topic.topic_key] ?? '回忆')} · ${topic.entries.length} 条</button>${expanded ? `<ul class="stack">${entries}</ul>` : ''}</div></article>`;
+  }).join('');
+  return `<section class="stack" aria-label="记忆专题"><h2>记忆专题</h2>${cards}</section>`;
+}
+
 // life_event 候选的确认 sheet：与通用候选的差异是日期确认区——含糊时间
 // （raw_time_text / time_uncertain）给出修正输入；确认必须整体字段合法
 // （confirm-edited 提交完整 life_event 字段集，服务端 400 会带 missing_fields）。
@@ -122,4 +155,4 @@ function formatWhen(ref) {
 
 function shortId(id) { return String(id ?? "").slice(-4); }
 
-export { lifeEventCandidateSheet, collectLifeEventCandidateFields, memoryReferenceSheet, lifeEventTimelineCard, lifeEventReviseForm, fromLocalInputValue, KIND_LABELS, DOMAIN_LABELS, STATUS_LABELS };
+export { lifeEventCandidateSheet, collectLifeEventCandidateFields, memoryReferenceSheet, memoryThreadPanel, memoryTopicPanel, lifeEventTimelineCard, lifeEventReviseForm, fromLocalInputValue, KIND_LABELS, DOMAIN_LABELS, STATUS_LABELS };
