@@ -2,36 +2,29 @@
 
 一段由用户掌控、可以查看、修正和延续的角色关系。
 
-栖语面向成年用户，围绕单角色陪伴，提供文字交流、语音陪伴、确认式关系记忆、人格版本与数据控制。界面采用已定版的「杏桃微光」：温暖、安静、克制，四个入口为「此刻、陪伴、回忆、我的」。
+栖语面向成年用户，支持单角色陪伴和小客厅多人聊天，提供文字交流、语音陪伴、确认式关系记忆、人格版本与数据控制。界面采用已定版的「晨光相簿」：温暖、安静、克制，四个入口为「此刻、陪伴、回忆、我的」。
 
-[访问邀请封测](https://qiyu.qualisense.top/) · [当前状态](development/CURRENT_PRODUCT_STATUS.md) · [文档导航](docs/README.md) · [设计规范](DESIGN.md)
+[打开栖语](https://qiyu.qualisense.top/api/email-pilot/app/) · [当前状态](development/CURRENT_PRODUCT_STATUS.md) · [文档导航](docs/README.md) · [设计规范](DESIGN.md)
 
-> 当前是邀请制封闭测试，不是正式公开运营。需要独立签发的邀请码；本仓库不提供可用凭据。不接真实支付或第三方增强年龄核验，不以工程测试代替法律意见、长期用户效果或全设备验收。
+> 当前处于测试阶段，不是正式公开运营。线上邮箱入口与本地邀请演示分别运行；本仓库不提供可用凭据。不接真实支付或第三方增强年龄核验，不以工程测试代替法律意见、长期用户效果或全设备验收。
 
 ## 产品界面
 
-2026-10-22 从当前 v32 真实前端重拍，使用本地一次性合成账号和确定性回复；不是原型截图或真实用户聊天。语音入口展示不代表本轮已调用语音供应商。来源和复现方法见[截图说明](docs/screenshots/README.md)。
+以下六张图来自「晨光相簿」前端的本地渲染，使用合成角色与对话。[截图说明](docs/screenshots/README.md)
 
-| 此刻 | 陪伴 · 日间 | 陪伴 · 夜间 |
+| 此刻 | 陪伴 | 回忆 |
 | --- | --- | --- |
-| <img src="docs/screenshots/09-home.png" alt="此刻首页" width="250"> | <img src="docs/screenshots/04-chat-day.png" alt="日间陪伴" width="250"> | <img src="docs/screenshots/05-chat-night.png" alt="夜间陪伴" width="250"> |
+| <img src="docs/screenshots/morning-album/home.png" alt="此刻的约定与四个快捷入口" width="250"> | <img src="docs/screenshots/morning-album/chat.png" alt="知秋的陪伴对话" width="250"> | <img src="docs/screenshots/morning-album/memory.png" alt="约定与回忆时间线" width="250"> |
 
-| 我的 | 角色档案 | 人格版本 |
+| 我的 | 小客厅 | 陪伴 · 夜间 |
 | --- | --- | --- |
-| <img src="docs/screenshots/10-profile.png" alt="我的陪伴空间" width="250"> | <img src="docs/screenshots/07-character-profile.png" alt="四步角色档案" width="250"> | <img src="docs/screenshots/11-persona-versions.png" alt="人格变化与反馈" width="250"> |
-
-| 回忆 | 语音通话（本地 Mock） | 站内通知 |
-| --- | --- | --- |
-| <img src="docs/screenshots/06-timeline.png" alt="回忆空状态" width="250"> | <img src="docs/screenshots/15-voice-call.png" alt="实际通话组件的本机合成演示" width="250"> | <img src="docs/screenshots/13-notifications.png" alt="站内通知" width="250"> |
-
-| 陪伴选项 | 主动消息与静默时间 | 数据与隐私 |
-| --- | --- | --- |
-| <img src="docs/screenshots/12-chat-menu.png" alt="修复后的三点菜单" width="250"> | <img src="docs/screenshots/14-proactive.png" alt="主动消息设置" width="250"> | <img src="docs/screenshots/08-data-center.png" alt="账户与数据" width="250"> |
+| <img src="docs/screenshots/morning-album/profile.png" alt="角色与陪伴设置" width="250"> | <img src="docs/screenshots/morning-album/room.png" alt="与两位角色在小客厅聊天" width="250"> | <img src="docs/screenshots/morning-album/chat-night.png" alt="夜间主题对话" width="250"> |
 
 ## 当前能力
 
 - 角色与人格：单选模板、角色形象、四步档案、偏好、变化记录、反馈；历史回退从服务端快照创建新生效版本，保留历史与乐观锁。
 - 陪伴：文字/SSE、语音转写回填、消息朗读、受控实时语音、情境图片链路；可用性由服务端配置和账户权限决定。
+- 小客厅支持多角色文字聊天、逐条朗读与房间语音通话。七天完整体验期间，角色语音、语音输入与语音通话按试用权益提供。
 - 关系连续性：候选记忆由用户确认后才生效；可查看来源、纠正、撤销；生活事件、许可内跟进、共同计划和成果卡片受确定性权限控制。
 - 用户控制：站内通知、静默时间、暂停、数据导出、保留周期、删除与注销；数据权利不依附订阅权益。
 
@@ -74,7 +67,7 @@ node scripts/capture-product-screenshots.js
 | [PRD](栖语PRD_v1.3.md) / [技术设计](栖语技术设计文档_v1.md) | 产品目标、当前封测增量、公开 V1 门禁与系统约束 |
 | [API](apps/api/README.md) / [Web](apps/web/README.md) / [OpenAPI](contracts/openapi.yaml) | 运行、同源接口、真实状态边界 |
 | [数据库](infra/postgres/README.md) / [部署](deploy/README.md) / [运维](development/OPERATIONS_RUNBOOK.md) | 迁移、RLS、备份与回滚、故障排查 |
-| [评测](development/eval/EVAL_BASELINE.md) / [本轮验证](development/eval/github-sync-2026-10-22.md) | 命令、实跑结果、跳过项与未验证项 |
+| [评测](development/eval/EVAL_BASELINE.md) / [历史验证（10 月）](development/eval/github-sync-2026-10-22.md) | 命令、实跑结果、跳过项与未验证项 |
 | [设计规范](DESIGN.md) / [视觉 QA](design-qa.md) | 当前设计规则、页面归属与全状态检查 |
 
 ## 贡献与发布边界
