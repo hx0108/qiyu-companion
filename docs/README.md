@@ -2,6 +2,8 @@
 
 [项目首页](../README.md) · [产品文档中心](product/README.md) · [关键决策](product/decisions.md) · [版本状态](../development/CURRENT_PRODUCT_STATUS.md) · [中英阿图集](screenshots/README.md)
 
+[个人决策与失败复盘](product/retrospective.md) · [沙特策略评测](ai-evaluation/samarna.md) · [记忆排序反例](ai-evaluation/recall.md) · [月卡测算](business/month-card.md) · [操作实录](screenshots/README.md#操作实录)
+
 ## 按工作内容查找
 
 | 工作内容 | 入口 | 适用范围 |

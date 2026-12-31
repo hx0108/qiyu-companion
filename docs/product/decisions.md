@@ -1,6 +1,6 @@
 # 同一个角色，哪些事可以留到明天？
 
-[项目首页](../../README.md) · [产品文档中心](README.md) · [完整图集](../screenshots/README.md)
+[项目首页](../../README.md) · [个人决策与失败复盘](retrospective.md) · [产品文档中心](README.md) · [完整图集](../screenshots/README.md)
 
 用户在试聊时说“我喜欢咖啡”，在日常聊天中约好周六看落日，又在《雨夜书店》拿到一张明天出发的车票。第二天，角色能不能问“你赶上车了吗”？
 

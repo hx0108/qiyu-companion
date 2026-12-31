@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-30",
+  "scope": "Two separate local checks. No production deployment or real transactions.",
+  "huawei_browser_synthetic_ui_retest": {
+    "passed": 9,
+    "failed": 0,
+    "skipped": 0,
+    "synthetic": true,
+    "heartbeats": 1,
+    "blockedRequests": 0
+  },
+  "alipay_h5_sandbox": {
+    "sandbox_orders": 1,
+    "amount_fen": 1990,
+    "user_reported_cancel_then_purchase": true,
+    "public_notification_tested": false,
+    "public_return_tested": false,
+    "grant": {
+      "grants": 1,
+      "days": 30,
+      "text": 100,
+      "voiceSeconds": 1200,
+      "autoRenew": false
+    },
+    "phone_readback": {
+      "order": "PAID",
+      "tier": "MEMBER"
+    }
+  }
+}

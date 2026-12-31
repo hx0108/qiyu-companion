@@ -6,12 +6,14 @@
 
 | 我关心的问题 | 案例与依据 |
 | --- | --- |
+| 哪些方案由我确认，哪些失败改变了验收方式？ | [个人决策与失败复盘](retrospective.md) · [71 秒操作视频](../screenshots/tour.mp4?raw=1) |
 | 为什么从长期角色切入，怎样划分两个市场的需求？ | [定位、竞品研究与我的分工](../strategy/README.md) |
 | 试聊、日常对话和故事各自能留下什么？ | [角色与记忆的使用边界](decisions.md) |
 | 阿语和英语欢迎页，怎样才算加载完成？ | [Samarna 首屏复盘](samarna.md) · [四条计时记录](samarna-timing.csv) |
+| 新策略多过三题，却有哪些地方退步了？ | [沙特 AI 策略对照](../ai-evaluation/samarna.md) · [记忆评测反例](../ai-evaluation/recall.md) |
 | 模型答应模仿第三人，自动检查为什么给了通过？ | [误判复盘、记忆流程与评测方法](../ai-evaluation/README.md) |
 | 回访是否来自更好的连续性，应该把谁算进分母？ | [研究任务、D30 口径与合成回放](../research/README.md) |
-| 国内月卡怎样配额，何时才值得扩大收费？ | [价格假设、成本与复购](../business/README.md) |
+| 国内月卡怎样配额，何时才值得扩大收费？ | [配额与复购](../business/README.md) · [19.90 元压力测算](../business/month-card.md) |
 
 ## 产品与实现
 
