@@ -16,3 +16,7 @@ apps/api/test/fixtures/email-143/** -text
 deploy/email-pilot/chat-attachments.css -text whitespace=cr-at-eol
 *.webp binary
 *.jpeg binary
+
+# The single-file prototype bundles images. The album is a design reference.
+designs/qiyu-apricot-gradient/栖语_杏桃微光渐变_完整交互原型.html linguist-generated
+designs/qiyu-memory-me/晨光相簿.html linguist-documentation
