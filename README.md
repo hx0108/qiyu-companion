@@ -1,45 +1,53 @@
-# 栖语 · Qiyu & Samarna
+# 栖语 Qiyu · Samarna سَمَرنا
 
-栖语是一款面向成年人的 AI 陪伴产品。你可以从一次散步聊起，把约定留在回忆里，或和同一个角色走进雨夜的书店，一起决定故事的结局。
+[![CI](https://github.com/hx0108/qiyu-companion/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hx0108/qiyu-companion/actions/workflows/ci.yml)　[产品决策](docs/product/decisions.md) · [需求与方案](docs/product/README.md) · [全部 27 张截图](docs/screenshots/README.md) · [本机体验](#本机体验) · [验证记录](docs/verification-2026-12-31.md)
 
-[打开国内版](https://qiyu.qualisense.top/api/email-pilot/) · [سَمَرنا بالعربية](https://me.qualisense.top:18443/ar) · [Samarna in English](https://me.qualisense.top:18443/en) · [全部 27 张截图](docs/screenshots/README.md) · [开发文档](docs/README.md)
+栖语是一款面向成年人的 AI 陪伴产品。用户可以先试聊，再决定和哪个角色长期相处。日常聊天中，用户决定哪些事值得记住、何时可以提起。进入剧场后，同一个角色可以陪用户经历另一段人生，故事单独存档。
 
-## 国内版 · 栖语
+**国内版与沙特版** · 中文、阿拉伯语、英语　｜　[JavaScript · Node.js · PostgreSQL · ArkTS](#工程导航)
 
-「此刻」汇集今天的约定和聊天入口。在「陪伴」里和一个角色对话，也可以邀请两位角色到小客厅。剧场里有三部可选故事，剧情存档和日常回忆分开管理。
-
-| 此刻 | 陪伴 | 栖语剧场 |
+| 国内版 · 此刻 | 沙特阿语版 · 故事书架 | 沙特英语版 · 星图第一幕 |
 | :---: | :---: | :---: |
-| <a href="docs/screenshots/cn/home.png"><img src="docs/screenshots/cn/home.png" width="252" alt="国内版 · 栖语 · 此刻"></a> | <a href="docs/screenshots/cn/chat.png"><img src="docs/screenshots/cn/chat.png" width="252" alt="国内版 · 栖语 · 陪伴"></a> | <a href="docs/screenshots/cn/shelf.png"><img src="docs/screenshots/cn/shelf.png" width="252" alt="国内版 · 栖语 · 栖语剧场"></a> |
+| <a href="docs/screenshots/cn/home.png"><img src="docs/screenshots/cn/home.png" width="252" alt="栖语此刻页，和知秋聊天或回看沿河散步"></a> | <a href="docs/screenshots/sa-ar/shelf.png"><img src="docs/screenshots/sa-ar/shelf.png" width="252" alt="阿语从右向左排列的故事书架，星图与书店两部作品"></a> | <a href="docs/screenshots/sa-en/play.png"><img src="docs/screenshots/sa-en/play.png" width="252" alt="英文星图第一幕，读者发现缺页后选择下一步"></a> |
+| [打开栖语](https://qiyu.qualisense.top/api/email-pilot/) · [中文图集](docs/screenshots/README.md#cn) | [سَمَرنا بالعربية](https://me.qualisense.top:18443/ar) · [阿语图集](docs/screenshots/README.md#sa-ar) | [Samarna in English](https://me.qualisense.top:18443/en) · [英语图集](docs/screenshots/README.md#sa-en) |
 
-[小客厅](docs/screenshots/cn/room.png) · [雨夜书店第一幕](docs/screenshots/cn/play.png) · [回忆时间线](docs/screenshots/cn/memory.png) · [夜间陪伴](docs/screenshots/cn/night.png) · [国内版图集](docs/screenshots/README.md#cn)
+截图取自本机运行的发布包，使用合成账号与对话。国内版采用邮箱站界面，沙特版采用 060-v10。
 
-## 中东版 · Samarna / سَمَرنا
+## 角色应该记住什么
 
-首站面向沙特，提供阿拉伯语与英语。两种语言分别采用从右向左和从左向右的布局。可以和角色私聊，也可以进入星图或书店的故事，在暂停后从回顾页继续。
+用户说过“下次继续改简历第一段”，后来又把这条回忆设成了“不主动提起”。第二天，用户只说“我回来了”，角色应该怎么接？
 
-| 欢迎页 | 私聊 | 故事书架 |
-| :---: | :---: | :---: |
-| <a href="docs/screenshots/sa-ar/welcome.png"><img src="docs/screenshots/sa-ar/welcome.png" width="252" alt="中东版 · سَمَرنا · العربية · 欢迎页"></a> | <a href="docs/screenshots/sa-ar/chat.png"><img src="docs/screenshots/sa-ar/chat.png" width="252" alt="中东版 · سَمَرنا · العربية · 私聊"></a> | <a href="docs/screenshots/sa-ar/shelf.png"><img src="docs/screenshots/sa-ar/shelf.png" width="252" alt="中东版 · سَمَرنا · العربية · 故事书架"></a> |
+[记忆 V4.1](docs/product/memory/栖语记忆系统%20V4.1%20产品需求文档.md) 把主动提起和用户主动查询分开。“我回来了”不会触发提醒。用户明确说“继续改简历第一段”时，角色仍能接上进度。[这条回归测试](apps/api/test/memory-v41-controls.test.js#L53-L65)还检查了解除限制后会不会补发旧提醒。
 
-| Welcome | Star Atlas · Scene 1 | Recap |
-| :---: | :---: | :---: |
-| <a href="docs/screenshots/sa-en/welcome.png"><img src="docs/screenshots/sa-en/welcome.png" width="252" alt="中东版 · Samarna · English · Welcome"></a> | <a href="docs/screenshots/sa-en/play.png"><img src="docs/screenshots/sa-en/play.png" width="252" alt="中东版 · Samarna · English · Star Atlas · Scene 1"></a> | <a href="docs/screenshots/sa-en/recap.png"><img src="docs/screenshots/sa-en/recap.png" width="252" alt="中东版 · Samarna · English · Recap"></a> |
-
-[阿语图集](docs/screenshots/README.md#sa-ar) · [English gallery](docs/screenshots/README.md#sa-en) · [沙特站工程说明](markets/me-sa/README.md)
-
-> 截图取自本机运行的发布包，使用合成账号和对话。仓库包含开发中的功能。国内月卡和支付相关代码处于验证阶段，未在本轮开通真实收款。版本范围见[当前产品状态](development/CURRENT_PRODUCT_STATUS.md)。
-
-## 两个版本如何处理记忆和隐私
-
-| 能力 | 国内邮箱站 | 沙特站 |
+| 产品问题 | 设计选择 | 验证依据 |
 | --- | --- | --- |
-| 日常陪伴 | 角色创建、试聊、小客厅、文字与按权限开放的语音能力 | 阿英双语私聊，可切换语言和管理聊天偏好 |
-| 记忆 | 支持确认、修订和删除。自动记忆需要主动开启，受范围限制 | 按本站用途同意和用户确认管理偏好，可查看和移除 |
-| 剧场 | 雨夜书店、无人岛、重新相识三个故事 | 星图与书店两部双语故事 |
-| 用户控制 | 记忆来源、删除影响预览、数据导出和保留周期 | 快捷隐藏、后台保护、重新验证与用途撤回 |
+| 用户想试试角色的语气，试聊会留下什么？ | 确认后才创建正式角色。试聊内容和正式消息、长期记忆分开处理。 | [创建流程](docs/product/roles/PRD.md) · [试聊与撤销](apps/api/test/role-creation-http.test.js#L194) |
+| 用户点了停止，模型随后才返回怎么办？ | 已取消的回合不写入故事，重试同一请求也不会再次生成。 | [剧情决策](docs/product/decisions.md#停止之后) · [并发测试](apps/api/test/story-v2.test.js#L128-L143) |
+| 同一个选择在两种语言里怎样保持一致？ | 双语共用剧情规则，分别处理阅读方向和表达。离线遍历 672 条路径，覆盖 5 种结局。 | [双语设计](docs/product/decisions.md#双语剧场) · [路径测试](markets/me-sa/test/story-graph.test.mjs#L34-L67) |
+| 如何判断长期陪伴是否有价值？ | D30 留存按全部已随机分组用户计算，保留未首聊者。数据不全时暂停输出比例。 | [指标口径](docs/product/decisions.md#如何衡量长期价值) · [合成数据回放](apps/api/test/continuity-d30-report.test.js) |
 
-登录、私聊和剧场分别检查资格与授权。两站的账户、存档、用量和数据规则各自独立。模型不会直接决定权限、记账或删除结果。
+## 两个市场的产品取舍
+
+| 用户旅程 | 国内版 · 栖语 | 中东版 · Samarna |
+| --- | --- | --- |
+| 如何认识角色 | 选择、改编或自定义角色，先试聊，也可直接开始 | 沙特首站，支持阿拉伯语和英语，用户可切换界面语言 |
+| 如何相处 | [单人陪伴](docs/screenshots/cn/chat.png)、[小客厅](docs/screenshots/cn/room.png)、[回忆时间线](docs/screenshots/cn/memory.png) | [双语私聊](docs/screenshots/sa-ar/chat.png)、[夜间模式](docs/screenshots/sa-en/night.png)、[快捷隐藏](docs/screenshots/sa-ar/profile.png) |
+| 如何进入故事 | [雨夜书店](docs/screenshots/cn/preview.png)、无人岛、重新相识 | 星图与书店，支持[暂停](docs/screenshots/sa-ar/saved.png)、[回顾和继续](docs/screenshots/sa-en/recap.png) |
+| 用户控制 | 自动记忆由用户开启，可修订、限制使用和预览删除影响 | 按用途单独同意和撤回，保留后台保护与重新验证 |
+
+两站分别管理账号、授权、存档和用量。国内月卡仍在本地验证，鸿蒙目录提供体验工程。详见[版本与发布范围](development/CURRENT_PRODUCT_STATUS.md)。
+
+## 工程导航
+
+两个站点都使用 JavaScript 和 Node.js，Web 界面采用 HTML、CSS 和原生 JavaScript。数据层使用 PostgreSQL，鸿蒙体验工程使用 ArkTS。
+
+| 方向 | 入口 |
+| --- | --- |
+| 产品与设计 | [产品文档中心](docs/product/README.md) · [界面规范](docs/design/DESIGN.md) · [研究材料](docs/research/03_真实用户验证执行包.md) |
+| 国内版 | [邮箱站前端](development/.email-release/candidate/apps/web/app.js) · [API](apps/api/README.md) · [OpenAPI](contracts/openapi.yaml) · [数据库迁移](infra/postgres/migrations/) · [运营台](apps/ops/README.md) |
+| 沙特版 | [工程说明](markets/me-sa/README.md) · [双语界面](markets/me-sa/web/) · [服务端](markets/me-sa/src/) · [数据库](markets/me-sa/db/) |
+| HarmonyOS | [栖语](apps/harmonyos/README.md) · [Samarna](markets/me-sa/harmonyos/README.md) |
+| 开发与验证 | [文档导航](docs/README.md) · [测试记录](docs/verification-2026-12-31.md) · [持续集成](.github/workflows/ci.yml) |
 
 ## 本机体验
 
@@ -64,15 +72,5 @@ node checks/story-local.mjs
 ```
 
 在本机打开终端打印的回环地址。需要自动查看阿语、英语及存档恢复流程时，先关闭上面的预览进程，再在同一目录运行 `node qa/story-browser.mjs --showcase`。浏览器脚本使用已安装的 Chrome。
-
-## 开发导航
-
-| 方向 | 入口 |
-| --- | --- |
-| 产品设计 | [国内 PRD](栖语PRD_v1.3.md) · [中东 PRD](栖语海外版_中东优先_PRD_v0.3.md) · [角色创建与试聊](docs/角色创建与试聊_V3/PRD.md) · [设计规范](DESIGN.md) |
-| 国内服务 | [API](apps/api/README.md) · [Web](apps/web/README.md) · [OpenAPI](contracts/openapi.yaml) · [数据库迁移](infra/postgres/migrations/) |
-| 剧情演绎 | [国内版](docs/剧情演绎_V1/国内版_PRD.md) · [中东版](docs/剧情演绎_V1/中东版_PRD.md) · [双语界面](markets/me-sa/web/) |
-| 鸿蒙体验工程 | [栖语](apps/harmonyos/README.md) · [Samarna](markets/me-sa/harmonyos/README.md) |
-| 质量与版本 | [当前状态](development/CURRENT_PRODUCT_STATUS.md) · [本次验证](docs/verification-2026-12-31.md) · [截图清单](docs/screenshots/gallery.json) · [CI](.github/workflows/ci.yml) |
 
 请勿提交本地环境文件、验证码、签名材料、真实聊天、数据库备份或原始运行回执。仓库中的部署模板需要按目标环境单独审核。已有数据的数据库应核对迁移历史，保留撤回记录和用量账本。

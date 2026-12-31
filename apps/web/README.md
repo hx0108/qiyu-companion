@@ -2,7 +2,7 @@
 
 2026-12-31 · 这里包含本地邀请演示和共用前端模块。国内邮箱站从[邮箱入口](../../development/.email-release/candidate/apps/web/app.js)组合共用模块，实际界面见[最新图集](../../docs/screenshots/README.md#cn)。以下为历史版本说明。
 
-更新：2026-10-22。当前为无框架 ES Module 前端，向同源 `/api/v1` 读取服务端事实。[设计规范](../../DESIGN.md) · [产品状态](../../development/CURRENT_PRODUCT_STATUS.md) · [截图](../../docs/screenshots/README.md)
+更新：2026-10-22。当前为无框架 ES Module 前端，向同源 `/api/v1` 读取服务端事实。[设计规范](../../docs/design/DESIGN.md) · [产品状态](../../development/CURRENT_PRODUCT_STATUS.md) · [截图](../../docs/screenshots/README.md)
 
 ## 本地启动
 
@@ -25,7 +25,7 @@ npm start
 - 回忆：候选确认、已确认关系资产/事件、来源、修订与删除。
 - 我的：四步角色档案、独立人格版本、主动消息/静默、权益、数据、帮助与计划。
 - 角色档案各步骤/形象选择只保留当前编辑会话草稿，刷新不保证恢复未提交内容。人格恢复从服务端历史快照创建新版本；不在本地伪造成功。
-- 通知返回实际入口；数据与隐私位于我的。二级页统一标题、卡片、返回图标，详见 DESIGN.md。
+- 通知返回实际入口；数据与隐私位于我的。二级页统一标题、卡片、返回图标，详见[设计规范](../../docs/design/DESIGN.md)。
 
 ## 代码与缓存
 

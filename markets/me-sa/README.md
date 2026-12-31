@@ -26,7 +26,7 @@ node qa/story-browser.mjs --showcase
 | --- | --- |
 | 注册、会话与用途同意 | [会员入口](src/sa-application.mjs) · [双语告知](src/pilot-disclosure.mjs) · [同意版本](src/consent.mjs) |
 | 界面与恢复 | [登录与私聊](web/member.mjs) · [剧场](web/story.mjs) · [背景和双向布局](web/story.css) |
-| 剧情与数据 | [剧情服务](src/story/service.mjs) · [数据库](db/) · [技术方案](../../docs/剧情演绎_V1/中东版_技术实施方案.md) |
+| 剧情与数据 | [剧情服务](src/story/service.mjs) · [数据库](db/) · [技术方案](../../docs/product/theatre/中东版_技术实施方案.md) |
 | 工程边界 | [测试](test/) · [隔离检查](checks/) · [发布工具](release/) |
 
 截图依据 060-v10 归档。源码另含剧情额度不足的提示和小屏处理。站内品牌采用文字，应用图标只用于系统和浏览器入口。发布工具涉及真实外部环境，执行前应单独核实目标、权限及恢复方案。请勿用首次开通脚本覆盖已有会员数据库。

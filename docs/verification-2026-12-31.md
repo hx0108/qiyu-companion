@@ -23,6 +23,14 @@
 
 [首轮 CI](https://github.com/hx0108/qiyu-companion/actions/runs/52925123226)保留音频用例的原始结果。[第二轮 CI](https://github.com/hx0108/qiyu-companion/actions/runs/52925785867)在补齐 FFmpeg 后通过国内单元测试与浏览器主流程，界面状态检查在首次切到「此刻」时超时。创建角色后聊天框可能先显示，会话忙碌期间点击会被忽略。检查改为等待会话就绪、点击底栏并核对目标路由。本机 Edge 连续两轮均通过原有 42 项检查。音频与角色评测依赖的专项复测共 25 项通过。
 
+[修复后的 CI](https://github.com/hx0108/qiyu-companion/actions/runs/52926376563) 在提交 [0abf92c](https://github.com/hx0108/qiyu-companion/commit/0abf92c) 上通过国内单元与浏览器检查、沙特站与图集、Compose 配置三组作业。后续修改见[主分支检查记录](https://github.com/hx0108/qiyu-companion/actions/workflows/ci.yml?query=branch%3Amain)。
+
+## 文档与产品案例复核
+
+[产品决策](product/decisions.md#复核这些判断)列出的 6 个测试文件共 74 项通过，0 失败，0 跳过，包含在相应市场的测试范围内。双语剧场的 672 条分支路径由一项自动化测试遍历。
+
+在语言统计配置提交 [203eec8](https://github.com/hx0108/qiyu-companion/commit/203eec8) 上，国内记忆 T40/T60/T73 的排序提示断言[首次运行失败](https://github.com/hx0108/qiyu-companion/actions/runs/52928975682/attempts/1)。本机连续运行同一文件六轮，每轮 20 项通过。[相同提交复跑](https://github.com/hx0108/qiyu-companion/actions/runs/52928975682/attempts/2)三组作业均通过。未更改用例或业务逻辑，首次失败的原因尚未定位。
+
 ## 数据与界面
 
 [截图清单](screenshots/gallery.json)记录两站前端摘要、每张图片的路径和 SHA-256。国内归档的 11 个前端文件和沙特 060-v10 的 60 个应用文件逐项匹配本机发布清单。使用本机 HTTP 服务、合成账号、内存数据与 Chrome 手机视口取图。阿语和英语分别核对阅读方向，并完成故事暂停和继续。

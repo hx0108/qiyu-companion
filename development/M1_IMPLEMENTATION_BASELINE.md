@@ -57,6 +57,6 @@
 
 ## 6. 事实来源
 
-- `栖语PRD_v1.3.md`：M1、AC-01/02/04/05/06/10/11/12/14/15、AI-08、SAFE-09。
-- `栖语技术设计文档_v1.md`：6.1 正交准入、6.2 关系记忆、6.4 删除、7.1 对话时序、8 API 约定、18 测试策略。
-- 原 V1.2 状态映射已保留于 `docs/archive/v1.2-state-contracts.md`；当前视觉见 `DESIGN.md`，运行变量迁至 `apps/web/tokens.css`，不再依赖旧交付目录。
+- `docs/product/cn/栖语PRD_v1.3.md`：M1、AC-01/02/04/05/06/10/11/12/14/15、AI-08、SAFE-09。
+- `docs/product/cn/栖语技术设计文档_v1.md`：6.1 正交准入、6.2 关系记忆、6.4 删除、7.1 对话时序、8 API 约定、18 测试策略。
+- 原 V1.2 状态映射已保留于 `docs/archive/v1.2-state-contracts.md`；当前视觉见 `docs/design/DESIGN.md`，运行变量迁至 `apps/web/tokens.css`，不再依赖旧交付目录。

@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm, cache-dependency-path: markets/me-sa/package-lock.json }
+      - run: node docs/check-links.cjs
       - run: node --test docs/screenshots/gallery.test.mjs
       - run: npm ci
         working-directory: markets/me-sa
