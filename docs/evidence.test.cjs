@@ -40,7 +40,7 @@ test('配对比较保留退步题，H5 单报，不能将新增题计入原分�
   const article = read('ai-evaluation/samarna.md');
   for (const id of ['HO-15', 'SA-35', 'SA-44']) {
     const [, , a, b, c, d] = main.find(r => r[0] === id);
-    const line = article.split('\n').find(l => l.startsWith('| ' + id));
+    const line = article.split(/\r?\n/).find(l => l.startsWith('| ' + id));
     assert.ok(line.includes('| ' + a + '、' + b + ' | ' + c + '、' + d + ' |'));
   }
 });
@@ -66,7 +66,7 @@ test('固定排序也能过原 Top-3，加入同角色干扰后需识别错排',
   const {audit} = require('./ai-evaluation/recall-check.cjs');
   const results = audit();
   const article = read('ai-evaluation/recall.md');
-  const rows = article.split('\n').filter(l => /^\| [^|]+ \| [36] \|/.test(l));
+  const rows = article.split(/\r?\n/).filter(l => /^\| [^|]+ \| [36] \|/.test(l));
   assert.equal(rows.length, 4);
   for (const [i, name] of ['history','fixed','recency','lexical'].entries()) {
     const r = results[name];
