@@ -1,6 +1,6 @@
 'use strict';
 
-import { MicPipeline, RealtimePcmPlayer, CALL_VAD_SPEAK_THRESHOLD, CALL_BARGE_IN_THRESHOLD } from './call-client.js';
+import { MicPipeline, RealtimePcmPlayer, CALL_VAD_SPEAK_THRESHOLD, CALL_BARGE_IN_THRESHOLD } from './call-client.js?v=20261112-playback-v45';
 
 const id = () => globalThis.crypto.randomUUID();
 function decode(value) {
@@ -59,6 +59,7 @@ export class RealtimeCallClient {
       this.mic = this.micFactory({ context: this.context, chunkMs: 100, rawPcm: true,
         onChunk: (bytes) => this.uploadChunk(bytes), onEnergy: (rms, now) => this.handleEnergy(rms, now) });
       await this.mic.start();
+      for (const track of this.mic.stream?.getAudioTracks?.() || []) track.enabled = !this.muted;
       if (this.closed || epoch !== this.epoch) { this.mic.stop(); return this.call; }
       this.mic.bucket = []; this.mic.setUploading(true); this.setPhase('ready');
       return this.call;
@@ -67,7 +68,7 @@ export class RealtimeCallClient {
   async openAudioSocket(result, epoch) {
     if (result.audio_socket_protocol !== 'qiyu-realtime-v1' || typeof result.audio_socket_ticket !== 'string' || !/^[A-Za-z0-9_-]{20,256}$/.test(result.audio_socket_ticket) || typeof result.audio_socket_url !== 'string' || !result.audio_socket_url.startsWith('/api/v1/realtime-calls/')) throw new Error('实时语音上传连接无效');
     const page = new URL(globalThis.location.href);
-    const url = new URL(result.audio_socket_url, page);
+    const url = new URL((this.apiBase || '/api/v1') + result.audio_socket_url.slice('/api/v1'.length), page);
     if (url.origin !== page.origin || url.search || url.hash) throw new Error('实时语音上传连接无效');
     url.protocol = page.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = this.socketFactory(url.href, ['qiyu-realtime-v1', `ticket.${result.audio_socket_ticket}`]);
@@ -99,7 +100,7 @@ export class RealtimeCallClient {
   async stream(path, epoch) {
     // Only same-origin API URLs are accepted; never forward auth to a provider URL.
     if (!path.startsWith('/api/v1/realtime-calls/') && !path.startsWith('/realtime-calls/')) throw new Error('实时通话地址无效');
-    const url = path.startsWith('/api/v1/') ? path : `${this.apiBase}${path}`;
+    const url = (this.apiBase || '/api/v1') + path.replace(/^\/api\/v1\//, '/');
     const response = await this.fetchImpl(url, { headers: this.headers(), signal: this.abort.signal });
     if (!response.ok || !response.body) throw new Error('实时通话连接失败');
     const reader = response.body.getReader(); this.reader = reader; const decoder = new TextDecoder(); let pending = '';
@@ -148,6 +149,7 @@ export class RealtimeCallClient {
       this.setPhase('recording'); return;
     }
     if (type === 'realtime.transcript') { this.emit({ type: 'text', role: data.role, text: data.text }); return; }
+    if ((type === 'realtime.text' || type === 'realtime.audio') && data.question_id && data.question_id === this.interruptedQuestion) return;
     if (type === 'realtime.text') {
       if (this.blockedReplies.has(data.reply_id)) return;
       if (!data.question_id || data.question_id !== this.questionId || !data.reply_id || !data.segment_id || typeof data.text !== 'string') throw new Error('实时字幕关联无效');
@@ -192,6 +194,13 @@ export class RealtimeCallClient {
       }
     } else this.highSince = null;
   }
+  bargeIn() {
+    if (this.closed) return;
+    this.interruptedQuestion = this.questionId;
+    if (this.replyId) this.blockedReplies.add(this.replyId);
+    this.stopPlayback(); this.segments.clear(); this.replyId = null;
+    this.setPhase('ready'); this.emit({ type: 'barge-in' });
+  }
   stopPlayback() { clearTimeout(this.playbackTimer); this.player?.stop(); if (this.context && !this.closed) this.player = this.playerFactory(this.context); this.emit({ type: 'audible', audible: false }); }
   uploadChunk(value) {
     if (this.closed) return;
@@ -201,7 +210,7 @@ export class RealtimeCallClient {
     // At 16kHz mono PCM, 96kB bounds all unacknowledged + waiting audio to 3s.
     // Never drop or replay ambiguous speech and never open an automatic paid reconnect.
     if (this.uploadBytes + this.inflightBytes + bytes.length > 96000) { this.fail(new Error('网络持续拥塞，通话已结束，请网络恢复后重新拨打')); return; }
-    this.uploadQueue.push({ bytes: bytes.slice(), queuedAt: performance.now() }); this.uploadBytes += bytes.length;
+    this.uploadQueue.push({ bytes: this.muted ? new Uint8Array(bytes.length) : bytes.slice(), queuedAt: performance.now() }); this.uploadBytes += bytes.length;
     this.flushUploads();
   }
   flushUploads() {
@@ -224,6 +233,7 @@ export class RealtimeCallClient {
     this.muted = !this.muted;
     for (const track of this.mic?.stream?.getAudioTracks?.() || []) track.enabled = !this.muted;
     if (this.mic) this.mic.bucket = [];
+    if (this.muted) for (const chunk of this.uploadQueue) chunk.bytes.fill(0);
     this.emit({ type: 'muted', muted: this.muted }); return this.muted;
   }
   setMuted(value) { if (this.muted !== Boolean(value)) this.toggleMute(); return this.muted; }

@@ -27,6 +27,18 @@ async function guardPersonaReply(reply, { text, contextPack, replyGenerator, nor
 function createPersonaStreamGuard(character, deliver, { userText } = {}) {
   let pending = '';
   let checked = '';
+  // A paragraph break can arrive in its own frame. Keep it attached to
+  // the next moderated clause. The moderator rejects whitespace-only input.
+  let spacing = '';
+  function deliverClause(part) {
+    if (!part.trim()) {
+      spacing += part;
+      return true;
+    }
+    const text = spacing + part;
+    spacing = '';
+    return deliver(text);
+  }
   function check(text) {
     const decision = detectOoc(text, character, { userText });
     if (decision.decision !== 'PASS') throw Object.assign(new Error('角色身份表达需要修复'), { code: 'OOC_STREAM_REPAIR_REQUIRED', oocCode: decision.code });
@@ -38,7 +50,7 @@ function createPersonaStreamGuard(character, deliver, { userText } = {}) {
       check(checked + part);
       checked += part;
       pending = pending.slice(part.length);
-      if (await deliver(part) === false) return false;
+      if (await deliverClause(part) === false) return false;
     }
     // Providers also flush long unpunctuated text. Keep a short suffix for
     // cross-chunk identity claims rather than holding that entire answer.
@@ -53,7 +65,7 @@ function createPersonaStreamGuard(character, deliver, { userText } = {}) {
       check(checked + part);
       checked += part;
       pending = pending.slice(length);
-      if (await deliver(part) === false) return false;
+      if (await deliverClause(part) === false) return false;
     }
     return true;
   }
@@ -63,7 +75,7 @@ function createPersonaStreamGuard(character, deliver, { userText } = {}) {
       const tail = pending;
       pending = '';
       checked += tail;
-      if (await deliver(tail) === false) throw Object.assign(new Error('终稿未通过输出门禁'), { code: 'QWEN_STREAM_INTERCEPTED' });
+      if (await deliverClause(tail) === false) throw Object.assign(new Error('终稿未通过输出门禁'), { code: 'QWEN_STREAM_INTERCEPTED' });
     }
   }
   return { push, finish };

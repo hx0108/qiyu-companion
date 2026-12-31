@@ -24,9 +24,19 @@ function rankRelationshipAssets(assets, { accountId, characterId, query, limit =
 function termsFor(value) {
   const source = String(value ?? '').toLocaleLowerCase('zh-CN');
   const terms = new Set(source.match(/[a-z0-9]+|[\u3400-\u9fff]/g) ?? []);
-  const cjk = [...source].filter((char) => /[\u3400-\u9fff]/.test(char));
-  for (let index = 0; index < cjk.length - 1; index += 1) terms.add(`${cjk[index]}${cjk[index + 1]}`);
+  for (const term of lexicalPhrases(source)) terms.add(term);
   return terms;
+}
+
+// Sliding pairs are taken inside each uninterrupted Chinese run. Pairing
+// non-overlapping chunks loses names when the question starts one char later.
+function lexicalPhrases(value) {
+  const phrases = new Set();
+  for (const run of String(value ?? '').toLowerCase().match(/[a-z0-9]+|[\u3400-\u9fff]{2,}/gu) ?? []) {
+    if (/^[a-z0-9]/u.test(run)) phrases.add(run);
+    else for (let i = 1; i < run.length; i++) phrases.add(run.slice(i - 1, i + 1));
+  }
+  return phrases;
 }
 
 function overlapScore(queryTerms, assetTerms) {
@@ -42,4 +52,4 @@ function compareNewestFirst(left, right) {
   return rightAt - leftAt;
 }
 
-module.exports = { DEFAULT_TOP_K, rankRelationshipAssets };
+module.exports = { DEFAULT_TOP_K, rankRelationshipAssets, lexicalPhrases };

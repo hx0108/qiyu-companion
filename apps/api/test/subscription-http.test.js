@@ -96,6 +96,8 @@ test('取消续费：当期权益保留、状态转为 CANCEL_AT_PERIOD_END', as
   assert.equal(cancelled.status, 200);
   assert.equal(cancelled.body.subscription.state, 'CANCEL_AT_PERIOD_END');
   assert.equal(cancelled.body.subscription.auto_renew, false);
+  const balances = await request(base, '/api/v1/entitlements');
+  assert.equal(balances.body.entitlements.find(item => item.capability === 'IMAGE_GENERATION').available_quantity, 15);
 
   const again = await request(base, `/api/v1/subscriptions/${subscriptionId}/cancel-renewal`, { method: 'POST', key: 'cancel-again' });
   assert.equal(again.status, 409);

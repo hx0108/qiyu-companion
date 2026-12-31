@@ -209,3 +209,35 @@ test('PG A2：静默时段 DEFER 顺延到静默结束；租约过期任务被�
   assert.equal(reclaimedRow.lease_owner, 'recovered');
   assert.equal(Number(reclaimedRow.attempts), 2, '重领继续累计 attempts');
 });
+
+// The baseline runner still targets pre-145 databases. This fixture runs
+// on its own fresh clone in the V4.1 migration and compatibility suite.
+if (process.env.QIYU_V41_VERIFY_FOLLOWUP==='145') {
+  test('PG 145：禁提拒绝旧跟进，解除后可取，措辞期间暂停后禁止投递', async () => {
+    const repo = new PostgresFollowupRepository({pool:sharedPool});
+    const now = new Date('2026-10-08T09:10:00Z');
+    const {jobId} = await seedFollowupJob('2026-10-08','2026-10-08T09:09:00Z');
+    await sharedPool.query('INSERT INTO memory_v41_scope(account_id) VALUES($1)',[ALICE]);
+    const rule = 'f4000000-0000-7000-8000-000000000001';
+    await sharedPool.query(`INSERT INTO memory_v41_controls(account_id,character_id,id,payload)
+      VALUES ($1,$2,$3,$4)`,[ALICE,ALICE_CHARACTER,rule,{kind:'NO_PROMPT',active:true,
+        control_id:rule,character_id:ALICE_CHARACTER,version:1}]);
+    const {rows:[proof]}=await repo.withWorkerScope(client=>client.query(`SELECT
+      has_table_privilege('memory_v41_scope','SELECT') AS direct,
+      app.v41_followup_allowed($1,gen_random_uuid(),false) AS wrong,
+      app.v41_followup_allowed(gen_random_uuid(),$2,false) AS missing,
+      app.v41_followup_allowed($1,$2,false) AS guarded`,[jobId,ALICE]));
+    assert.deepEqual(proof,{direct:false,wrong:false,missing:false,guarded:false});
+    assert.deepEqual(await repo.claimDueBatch({now}),[]);
+    await sharedPool.query(`UPDATE memory_v41_controls SET payload=payload||'{"active":false,"version":2}'::jsonb WHERE id=$1`,[rule]);
+    const lease = (await repo.claimDueBatch({now})).find(j=>j.job_id===jobId);
+    assert.ok(lease?.event_title);
+    assert.equal(lease.lease_owner,'followup-worker');
+    assert.equal((await repo.publish({...lease,attempts:lease.attempts-1},{text:'过期任务'},{now})).state,'SUPERSEDED');
+    await sharedPool.query('UPDATE memory_v41_scope SET paused=true,revision=revision+1,lock_version=lock_version+1 WHERE account_id=$1',[ALICE]);
+    const result=await repo.publish(lease,{text:'未发出',provider:'template'},{now});
+    assert.equal(result.state,'CANCELLED');
+    assert.equal(result.reason,'MEMORY_RESTRICTED');
+    assert.equal((await sharedPool.query('SELECT 1 FROM proactive_daily_slots WHERE claimed_by=$1',[jobId])).rowCount,0);
+  });
+}

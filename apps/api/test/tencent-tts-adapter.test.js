@@ -196,6 +196,16 @@ test('TTS 工厂按角色性别分派双音色：male 用男声音色，其余�
   assert.equal(fallback.voiceProfileFor('male').voice_id, 'tencent-standard-601009');
 });
 
+test('房间可以按明确授权的第三个音色 ID 分派', async () => {
+  const env={QIYU_TTS_PROVIDER:'tencent',TENCENT_SECRET_ID:'id',TENCENT_SECRET_KEY:'key',TENCENT_TTS_API_MODE:'stream',TENCENT_TTS_APP_ID:'1300123456',TENCENT_TTS_VOICE_TYPE:'601009',TENCENT_TTS_VOICE_TYPE_MALE:'601008',TENCENT_TTS_VOICE_TYPE_THIRD:'601007',TENCENT_TTS_VOICE_VERSION:'v1',TENCENT_TTS_AUTHORIZATION_RECORD_ID:'auth',TENCENT_TTS_RIGHTS_REVIEW_ID:'review'};
+  const {wsFactory,sockets}=fakeStreamServer([new Uint8Array([1]).buffer,JSON.stringify({code:0,final:1,request_id:'req'})]);
+  const generator=createTencentTtsGeneratorFromEnvironment(env,{wsFactory});
+  const dispatch=require('../src/providers/room-tts-voice-dispatch').createRoomTtsVoiceDispatch(generator);
+  await dispatch({voice_id:'tencent-standard-601007',text:'你好',sessionId:'third'});
+  assert.match(sockets[0].url,/VoiceType=601007/);
+  assert.throws(()=>dispatch({voice_id:'tencent-standard-999999'}),/ROOM_VOICE_PROVIDER_MAPPING_MISSING/);
+});
+
 test('TTS 工厂 stream 模式透出 synthesizeStream 分派（含双音色与回调），basic 模式不透出', async () => {
   const base = {
     QIYU_TTS_PROVIDER: 'tencent', TENCENT_SECRET_ID: 'id', TENCENT_SECRET_KEY: 'key', TENCENT_REGION: 'ap-guangzhou',

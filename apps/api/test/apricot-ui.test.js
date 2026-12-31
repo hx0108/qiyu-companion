@@ -148,3 +148,8 @@ test('reply text follows B3 clause rhythm without treating service text as HTML'
   assert.ok(!replyTextMarkup('我在。').endsWith('<br>'));
   assert.equal(replyTextMarkup('第一句话。\n第二句话。'), '第一句话。<br>第二句话。');
 });
+
+test('assistant paragraphs collapse blank lines without changing content or ordinary breaks', async () => {
+ const {replyTextMarkup}=await ui();
+ assert.equal(replyTextMarkup('第一句。\n\n第二句。\r\n \r\n第三句。'), '第一句。<br>第二句。<br>第三句。');
+});

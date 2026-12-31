@@ -10,15 +10,25 @@ const css = fs.readFileSync(path.join(root, 'apricot.css'), 'utf8');
 const ui = () => import(`data:text/javascript;base64,${fs.readFileSync(path.join(root, 'apricot-ui.js')).toString('base64')}`);
 
 test('notice checkbox keeps receipt identity but does not expose the English version identifier', () => {
+  const login = source.slice(source.indexOf('function emailLoginEnabled()'), source.indexOf('async function submitTrialLogin('));
   const code = source.slice(source.indexOf('function renderNotices()'), source.indexOf('function renderAge()'));
-  const html = vm.runInNewContext(code + '\nrenderNotices()', { state:{noticeChecks:new Set(),busy:false}, pendingNotices:()=>[{notice_id:'required-1',notice_version:'ai_identity_m1.0'}],escapeHtml:String,prototypeIcon:()=>'',prototypeShell:html=>html });
-  assert.match(html,/data-notice-check="required-1"/);
-  assert.ok(!html.includes('ai_identity_m1.0'));
-  assert.ok(html.includes('我已阅读并理解系统告知。'));
+  for (const authentication of ['synthetic-development-token-only', 'email-otp']) {
+    const html = vm.runInNewContext(login + code + '\nrenderNotices()', {
+      state:{noticeChecks:new Set(),busy:false,trialAccess:{story_v2:true,authentication}},
+      pendingNotices:()=>[{notice_id:'required-1',notice_version:'ai_identity_m1.0'}],
+      escapeHtml:String,prototypeIcon:()=>'',prototypeShell:html=>html
+    });
+    assert.match(html,/data-notice-check="required-1"/);
+    assert.ok(!html.includes('ai_identity_m1.0'));
+    assert.ok(html.includes('我已阅读并理解系统告知。'));
+    assert.ok(html.includes(authentication==='email-otp'?'首次使用时请如实声明是否已满 18 周岁。':'首次使用时请如实填写出生日期。'));
+    assert.ok(!html.includes('data-action="open-story"'));
+    assert.match(html,/data-action="submit-notices" disabled/);
+  }
 });
 
 test('template buttons start unselected and selecting one replaces the prior selection and all persona fields', () => {
-  const state = {personaTemplateId:null,busy:false};
+  const state = {personaTemplateId:null,busy:false,characters:[]};
   const context = vm.createContext({ state, escapeHtml:String, prototypeShell:html=>html,prototypeIcon:()=>'',selectedPortrait:()=>({src:'/fixture.png'}),personaFields:()=>'', });
   vm.runInContext(source.slice(source.indexOf('const PERSONA_TEMPLATES ='), source.indexOf('function personaFromForm(')),context);
   vm.runInContext(source.slice(source.indexOf('function renderCharacter()'),source.indexOf('function renderOcImport()')),context);
@@ -62,7 +72,7 @@ test('profile fields have an unclipped orange focus indicator without suppressin
 test('home call action prepares the current character conversation without requiring a first text message', async () => {
   const state={character:{character_id:'character-1'},route:'home'};
   let options; let prepared=0;
-  const context=vm.createContext({state,callClient:null,characterId:()=> 'character-1',conversationId:()=>null,
+  const context=vm.createContext({state,callClient:null,stopPrivateAudioPlayback(){},characterId:()=> 'character-1',conversationId:()=>null,
     realtimeCallAvailable:()=>true,setToast(){},render(){},API_BASE:'/api/v1',window:{},handleCallEvent(){},
     authenticatedHeaders:()=>new Map(),ensureConversation:async()=>{prepared++;return {conversation_id:'conversation-1',character_id:'character-1'};},
     RealtimeCallClient:class{constructor(value){options=value;}async start(){await this.prepare();}async prepare(){return options.prepareConversation();}}});

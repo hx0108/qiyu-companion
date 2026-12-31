@@ -27,3 +27,14 @@ build_pricing_notebook.py
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# Local evaluation runs, operational data and build products
+outputs/
+deploy/qiyu-login-code.txt
+*.p12
+*.pfx
+*.hap
+*.jks
+*.keystore
+*.dump
+__pycache__/

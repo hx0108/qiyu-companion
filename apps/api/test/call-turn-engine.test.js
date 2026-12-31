@@ -7,6 +7,7 @@ const { MediaEntitlementService } = require('../src/domain/media-entitlement-ser
 const { CallAudioBufferRegistry } = require('../src/domain/call-audio-buffer');
 const { createCall, createTurn, transitionTurn } = require('../src/domain/call-session');
 const { executeCallTurn, executeGreeting } = require('../src/domain/call-turn-engine');
+const { effectiveChatSource } = require('../src/domain/effective-chat-turn');
 const { balanceFor } = require('../src/domain/entitlement-ledger');
 
 const NOW = new Date('2026-09-13T12:00:00.000Z');
@@ -121,6 +122,157 @@ function eventNames(events) { return events.map((item) => item.event); }
 
 // ---- 回合主链路 ----
 
+for (const mode of ['stream', 'fallback', 'revoked', 'aborted']) {
+  test('T08 首句等待可释放账户锁，重新加载后再审核、播放和结算 ' + mode, async () => {
+    const store = fixtureStore();
+    const { events, emit } = collect();
+    const abort = new AbortController();
+    let detached = false;
+    let dispatched = 0;
+    let retries = 0;
+    let fallbackVerified = false;
+    let providerSignal;
+    const stages = [];
+    const deps = buildDeps({
+      mediaEntitlementService: entitlementServiceFor(store),
+      generateStream: async (text, context, push, signal) => {
+        dispatched++;
+        providerSignal = signal;
+        stages.push(['model', detached]);
+        if (mode === 'fallback') throw new Error('stream unavailable');
+        await push('第一句。');
+        stages.push(['continued', detached]);
+        await push('第二句。');
+        return { reply_text: '第一句。第二句。', provider: 'synthetic', ai_generated: true };
+      },
+      replyGenerator: async () => {
+        retries++;
+        assert.equal(fallbackVerified, true);
+        stages.push(['fallback', detached]);
+        return { reply_text: '在听呢。', provider: 'synthetic', ai_generated: true };
+      }
+    });
+    deps.textModerator = async ({ direction }) => {
+      stages.push([direction, detached]);
+      return { decision: 'PASS', policyVersion: 'fixture' };
+    };
+    const { call, turn } = finalizedTurn(store, deps);
+    store.runMemoryProvider = async (input, generate) => {
+      assert.equal(input.callTurnId, turn.turn_id);
+      assert.equal(input.sourceId, turn.user_message_id);
+      assert.equal(input.conversationId, call.conversation_id);
+      assert.equal(input.reservation.account_id, ACCOUNT_ID);
+      assert.equal(turn.state, 'THINKING');
+      detached = true;
+      store.verifyTurnContext = async () => { fallbackVerified = detached; };
+      await generate();
+      delete store.verifyTurnContext;
+      assert.equal(events.some(e => ['call.turn.audio', 'call.turn.text'].includes(e.event)), false);
+      assert.equal([...store.mediaJobs.values()].some(job => job.type === 'TTS'), false);
+      for (const key of ['callSessions', 'callTurns', 'conversations', 'accounts', 'messages', 'mediaJobs']) {
+        store[key] = structuredClone(store[key]);
+      }
+      detached = false;
+      store.callSessions.get(call.call_id).fresh = true;
+      if (mode === 'aborted') abort.abort();
+      if (mode === 'revoked') throw Object.assign(new Error('revoked'), { code: 'MEMORY_CONTEXT_CHANGED' });
+    };
+    const run = executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit, signal: abort.signal });
+    if (mode === 'revoked') {
+      await assert.rejects(run, { code: 'MEMORY_CONTEXT_CHANGED' });
+      assert.equal(providerSignal.aborted, true);
+    } else await run;
+    assert.equal(dispatched, 1);
+    assert.equal(retries, mode === 'fallback' ? 1 : 0);
+    assert.deepEqual(stages.slice(0, 2), [['INPUT', false], ['model', true]]);
+    assert.ok(stages.filter(([name]) => name === 'OUTPUT').every(([, released]) => !released));
+    assert.equal(store.callSessions.get(call.call_id).fresh, true);
+    assert.equal(store.callSessions.get(call.call_id).asr_seconds_used, 1);
+    assert.equal(turn.state, 'THINKING');
+    if (['aborted', 'revoked'].includes(mode)) {
+      assert.equal(events.some(e => ['call.turn.audio', 'call.turn.text', 'call.turn.completed'].includes(e.event)), false);
+      assert.equal([...store.messages.values()].some(m => m.actor === 'ASSISTANT'), false);
+      if (mode === 'aborted') assert.equal(store.callTurns.get(turn.turn_id).state, 'INTERRUPTED');
+      return;
+    }
+    assert.deepEqual(stages[2], mode === 'fallback' ? ['fallback', true] : ['OUTPUT', false]);
+    assert.equal(store.callTurns.get(turn.turn_id).state, 'COMPLETED');
+    assert.equal(events.at(-1).event, 'call.turn.completed');
+    assert.ok(events.some(e => e.event === 'call.turn.audio'));
+    assert.ok([...store.messages.values()].some(m => m.actor === 'ASSISTANT'));
+  });
+}
+
+test('T08 供应商输入用量超过预留时显式失败、释放本轮额度并保留已播内容', async () => {
+  const store = fixtureStore();
+  const { events, emit } = collect();
+  const deps = buildDeps({
+    mediaEntitlementService: entitlementServiceFor(store),
+    generateStream: async (text, context, push) => {
+      await push('已经播出的第一句。');
+      return { reply_text: '已经播出的第一句。', provider: 'synthetic', usage: { input_tokens: 1000000 } };
+    }
+  });
+  const { call, turn } = finalizedTurn(store, deps);
+  store.runMemoryProvider = async (input, generate) => {
+    await generate();
+    for (const key of ['callSessions', 'callTurns', 'conversations', 'accounts', 'messages', 'mediaJobs', 'dailyChatUsage']) {
+      store[key] = structuredClone(store[key]);
+    }
+  };
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit, signal: new AbortController().signal });
+  const fresh = store.callTurns.get(turn.turn_id);
+  assert.equal(fresh.state, 'FAILED');
+  assert.equal(fresh.failure_code, 'TOKEN_USAGE_EXCEEDS_RESERVATION');
+  assert.equal(events.at(-1).event, 'call.turn.failed');
+  assert.equal(store.messages.get(fresh.assistant_message_id).text, '已经播出的第一句。');
+  assert.equal(store.turnUnresolved, true);
+  const [usage] = store.dailyChatUsage.values();
+  assert.equal(usage.reserved_input_tokens, 0);
+  assert.equal(usage.billed_input_tokens, 0);
+  assert.equal(usage.chat_rounds, 0);
+});
+
+for (const mode of ['stream', 'fallback', 'invalid']) {
+  test('T08 普通语音只保留最终模型收到的来源，固定提示无引用 ' + mode, async () => {
+    const { createQwenReplyGenerator, createQwenStreamingReplyGenerator } = require('../src/providers/qwen-adapter');
+    const store = fixtureStore();
+    const deps = buildDeps({ mediaEntitlementService: entitlementServiceFor(store) });
+    const env = { QIYU_LLM_PROVIDER: 'qwen', QWEN_API_KEY: 'synthetic-test' };
+    const payloads = [];
+    const fetchImpl = async (_, init) => {
+      const body = JSON.parse(init.body);
+      payloads.push(body);
+      if (body.stream) {
+        if (mode !== 'stream') return { ok: false, status: 502 };
+        return { ok: true, body: [Buffer.from('data: {"choices":[{"delta":{"content":"在听呢。"}}]}\n\ndata: [DONE]\n\n')] };
+      }
+      const valid = { schema_version: 'companion_reply.v1', reply_text: '在听呢。', style_tags: ['gentle'], emotion: 'calm',
+        speech: { eligible: false, style: null }, image_suggestion: { eligible: false, scene_code: null },
+        world_state_patch_candidate: null, reality_action_candidate: null };
+      return { ok: true, json: async () => ({ choices: [{ message: { content: mode === 'invalid' ? '{}' : JSON.stringify(valid) } }] }) };
+    };
+    const live = createQwenStreamingReplyGenerator(env, { fetchImpl });
+    const sync = createQwenReplyGenerator(env, { fetchImpl });
+    const assets = ['保留内容', '排除内容'].map((display_text, i) => ({ asset_id: 'voice-' + i, version: 2, display_text }));
+    const refs = assets.map(asset => ({ kind: 'ASSET', id: asset.asset_id, version: asset.version }));
+    const trim = context => ({ ...context, confirmed_assets: assets.slice(0, 1) });
+    deps.buildContextPack = async () => ({ character: { name: '小栖' }, confirmed_assets: assets, memory_refs: refs });
+    deps.streamingReplyGenerator.generateStream = (text, ctx, ...rest) => live.generateStream(text, mode === 'stream' ? trim(ctx) : ctx, ...rest);
+    deps.replyGenerator = (text, ctx) => sync(text, trim(ctx));
+    deps.recordMessageMemoryRefs = require('../src/domain/memory-reference-service').recordMessageMemoryRefs;
+    const { call, turn } = finalizedTurn(store, deps);
+    const { emit, events } = collect();
+    await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit, signal: null });
+    assert.equal(events.at(-1).event, 'call.turn.completed');
+    assert.equal(payloads.length, mode === 'stream' ? 1 : mode === 'fallback' ? 2 : 3);
+    const prompt = payloads.at(-1).messages[0].content;
+    assert.match(prompt, /保留内容/);
+    assert.doesNotMatch(prompt, /排除内容/);
+    assert.deepEqual([...store.messageMemoryRefs.values()].map(row => row.refs_json.refs), mode === 'invalid' ? [] : [[refs[0]]]);
+  });
+}
+
 test('回合主链路：转写字幕→逐句字幕+音频段（首段带 AIGC 标识）→完成；三本账落账；用户音频不落资产', async () => {
   const store = fixtureStore();
   const service = entitlementServiceFor(store);
@@ -153,6 +305,7 @@ test('回合主链路：转写字幕→逐句字幕+音频段（首段带 AIGC �
   const messages = [...store.messages.values()].sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
   const userMessage = messages.find((item) => item.actor === 'USER');
   const assistantMessage = messages.find((item) => item.actor === 'ASSISTANT');
+  assert.equal(assistantMessage[effectiveChatSource], userMessage.message_id);
   assert.equal(userMessage.text, '今天心情怎么样？');
   assert.equal(userMessage.provider, 'tencent-asr');
   assert.equal(userMessage.call_session_id, call.call_id);
@@ -212,6 +365,7 @@ test('打断：SSE abort 即中止合成，已播出片段拼为终稿落 INTERR
   // 部分终稿：两句字幕都已过审下发，音频只完整播出第一句。
   const assistantMessage = store.messages.get(turn.assistant_message_id);
   assert.equal(assistantMessage.text, '第一句。第二句。');
+  assert.equal(assistantMessage[effectiveChatSource], undefined);
   const ttsJobs = [...store.mediaJobs.values()].filter((job) => job.type === 'TTS');
   assert.equal(ttsJobs.length, 1);
   assert.equal(ttsJobs[0].state, 'COMPLETED'); // 已合成部分保留资产供通话后回放
@@ -243,6 +397,7 @@ test('INPUT BLOCK：转写被拦截时以固定审核回复朗读收尾，不调
   assert.equal(turn.state, 'COMPLETED');
   const assistantMessage = store.messages.get(turn.assistant_message_id);
   assert.equal(assistantMessage.provider, 'content-moderation-policy');
+  assert.equal(assistantMessage[effectiveChatSource], undefined);
   assert.equal(store.dailyChatUsage.size, 0);
 });
 
@@ -343,6 +498,7 @@ test('开场问候：世界情绪选模板、同一音频事件管线、TTS job 
   const completed = events.at(-1).data;
   assert.equal(completed.greeting, true);
   const greetingMessage = store.messages.get(completed.assistant_message_id);
+  assert.equal(greetingMessage[effectiveChatSource], undefined);
   assert.equal(greetingMessage.provider, 'call-greeting');
   assert.equal(greetingMessage.call_session_id, call.call_id);
   assert.equal(greetingMessage.text, events[1].data.text); // 字幕即模板原文
@@ -488,4 +644,82 @@ test('正常通话提供服务端阶段耗时，首音频事件早于生成终�
     assert.equal(Number.isFinite(completed.data.timings_ms[key]), true, key);
     assert.ok(completed.data.timings_ms[key] >= 0);
   }
+});
+
+
+test('archive and restore during model generation cannot emit or persist the old reply', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const deps = buildDeps({ generateStream: async (_text, _context, onFragment) => {
+    character.status = 'ARCHIVED'; character.version++;
+    character.status = 'ACTIVE'; character.version++;
+    await onFragment('旧回复。');
+    return { reply_text: '旧回复。', provider: 'test' };
+  } });
+  const {call, turn} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit });
+  assert.equal(turn.state, 'FAILED');
+  assert.equal(events.at(-1).data.code, 'CHARACTER_SCOPE_CHANGED');
+  assert.equal(events.some(e => ['call.turn.text', 'call.turn.audio'].includes(e.event)), false);
+  assert.equal([...store.messages.values()].some(m => m.actor === 'ASSISTANT'), false);
+});
+
+
+test('archive-restore during queued speech suppresses audio and replay assets', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const tts = fakeTtsGenerator();
+  tts.synthesizeStream = async ({ onAudioSegment }) => {
+    character.version += 2;
+    onAudioSegment(Buffer.from('late audio'));
+    return { asset: { bytes: Buffer.from('late audio') }, providerRequestId: 'late' };
+  };
+  const deps = buildDeps({ ttsGenerator: tts }); const {call, turn} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit });
+  assert.equal(events.some(e => e.event === 'call.turn.audio'), false);
+  assert.equal([...store.mediaAssets.values()].some(a => a.state === 'AVAILABLE'), false);
+  assert.equal(turn.state, 'FAILED');
+});
+
+
+test('archive during ASR suppresses transcript publication and keeps actual ASR settlement', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const service = entitlementServiceFor(store);
+  const deps = buildDeps({ mediaEntitlementService: service, asrTranscriber: async () => {
+    character.status = 'ARCHIVED'; character.version++;
+    return { text: 'late transcript', providerRequestId: 'asr-late' };
+  } });
+  const {call, turn} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await executeCallTurn(deps, { store, account: store.account(ACCOUNT_ID), call, turn, emit });
+  assert.equal(turn.state, 'FAILED');
+  assert.equal(events.some(e => e.event === 'call.turn.transcript'), false);
+  assert.equal(store.messages.size, 0);
+  assert.equal(call.asr_seconds_used, 1);
+});
+
+test('greeting archived during speech is not committed as a completed message', async () => {
+  const store = fixtureStore(); const character = store.characters.get('chr_000001'); character.version = 1;
+  const tts = fakeTtsGenerator();
+  tts.synthesizeStream = async ({onAudioSegment}) => {
+    character.version += 2; onAudioSegment(Buffer.from('late'));
+    return { asset: { bytes: Buffer.from('late') } };
+  };
+  const deps = buildDeps({ttsGenerator: tts}); const {call} = finalizedTurn(store, deps); const {events, emit} = collect();
+  await assert.rejects(executeGreeting(deps,{store, account:store.account(ACCOUNT_ID),call,emit}),{code:'CHARACTER_SCOPE_CHANGED'});
+  assert.equal(store.messages.size,0);
+  assert.equal(events.some(e => ['call.turn.audio','call.turn.completed'].includes(e.event)),false);
+});
+test('shared grant revoked during traditional voice generation cannot emit or persist reply',async()=>{
+ const store=fixtureStore(),account=store.accounts.get(ACCOUNT_ID);
+ const {createShareGrant,revokeShareGrant,sharedSourcesFor}=require('../src/domain/companion-share-grants');
+ const {sharedDependencies}=require('../src/domain/room-shared-provenance');
+ store.characters.set('origin',{character_id:'origin',account_id:ACCOUNT_ID,status:'ACTIVE'});
+ store.conversations.set('origin-chat',{conversation_id:'origin-chat',character_id:'origin',account_id:ACCOUNT_ID});
+ store.messages.set('source',{message_id:'source',conversation_id:'origin-chat',actor:'USER',text:'private source',version:1});
+ const grant=createShareGrant(store,{accountId:ACCOUNT_ID,sourceType:'MESSAGE',sourceId:'source',expectedSourceVersion:1,targetCharacterId:'chr_000001'});
+ let retries=0;
+ const deps=buildDeps({generateStream:async(text,context,push)=>{assert.equal(context.shared_sources[0].source_id,'source');revokeShareGrant(store,{accountId:ACCOUNT_ID,grantId:grant.grant_id,expectedVersion:1});await push('不应播出。');return{reply_text:'不应播出。'};},replyGenerator:async()=>{retries++;return{reply_text:'不能重试'};}});
+ deps.buildContextPack=async()=>{const sources=sharedSourcesFor(store,{accountId:ACCOUNT_ID,targetCharacterId:'chr_000001'});return{character:{name:'小栖'},shared_sources:sources,shared_dependencies:sharedDependencies(sources)};};
+ const {call,turn}=finalizedTurn(store,deps),events=[];
+ await executeCallTurn(deps,{store,account,call,turn,emit:(type,data)=>events.push({type,data}),signal:new AbortController().signal});
+ assert.equal(retries,0);assert.equal(events.some(event=>event.type==='call.turn.text'),false);
+ assert.equal([...store.messages.values()].some(message=>message.actor==='ASSISTANT'),false);
 });

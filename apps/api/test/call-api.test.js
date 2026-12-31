@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('../src/app');
+const { DevelopmentStore } = require('../src/domain/store');
 
 // 1:1 通话路由层测试：灰度开关、受理前预检、开场问候、回合边录边传全链、
 // 挂断结算与通话记录卡片。回合编排本体（ASR/审核/LLM/TTS/打断/账本）在
@@ -96,6 +97,82 @@ async function readSse(base, streamUrl, token = 'dev-alice-token') {
   }
   return events;
 }
+
+test('T75 文字约定在普通通话明确续做，回到文字不再主动问', async t=>{
+  const s=await require('./support/memory-v41-session').session(t);
+  await s.enroll();
+  await s.send('下次继续改简历第一段');
+  const conversation=await s.open();
+  const packs=[];
+  const provider=fakeStreamingGenerator(['我们从第一段开始。']);
+  const base=await start(t,{store:s.store,voiceCallEnabled:true,ttsGenerator:fakeTts(),
+    asrTranscriber:fakeAsr('继续改简历第一段'),streamingReplyGenerator:{
+      generateStream:async(text,context,...rest)=>{
+        packs.push(context);
+        return provider.generateStream(text,context,...rest);
+      }
+    }});
+  await grantTrial(base,'memory41');
+  const call=(await startCall(base,conversation.conversation_id,'memory41-call')).body.call;
+  const route='/api/v1/calls/'+call.call_id+'/turns';
+  const turn=(await request(base,route,{method:'POST',key:'memory41-turn'})).body.turn;
+  await uploadChunk(base,call.call_id,turn.turn_id,0,'a'.repeat(64000));
+  const final=await request(base,route+'/'+turn.turn_id+'/finalize',{method:'POST',key:'memory41-final'});
+  const events=await readSse(base,final.body.stream.stream_url);
+  assert.ok(events.some(e=>e.event==='call.turn.completed'));
+  assert.equal(packs.length,1);
+  assert.equal(packs[0].automatic_assets.filter(a=>a.type==='CHAT_CONTINUATION').length,1);
+  const task=(await s.api('relationship-assets')).assets.find(a=>a.type==='CHAT_CONTINUATION');
+  assert.equal(task.task_state,'OPEN');
+  assert.equal(task.opportunity_state,'CLOSED');
+  assert.equal((await s.send('我来啦',await s.open())).memory_presentation,undefined);
+});
+
+test('ordinary voice turn records an opted-in communication preference', async (t) => {
+  let transcript = '我希望你回答直接一点';
+  const store = new DevelopmentStore();
+  const base = await start(t, { store, asrTranscriber: async (input) => fakeAsr(transcript)(input), streamingReplyGenerator: fakeStreamingGenerator(['我听到了。']), ttsGenerator: fakeTts(), voiceCallEnabled: true });
+  const conversationId = await readyConversation(base, 'auto-voice');
+  await grantTrial(base, 'auto-voice');
+  await request(base, '/api/v1/privacy/automatic-memory', { method: 'POST', key: 'auto-voice-enable', body: { enabled: true } });
+  const call = (await startCall(base, conversationId, 'auto-voice-call')).body.call;
+  const turn = (await request(base, `/api/v1/calls/${call.call_id}/turns`, { method: 'POST', key: 'auto-voice-turn' })).body.turn;
+  await uploadChunk(base, call.call_id, turn.turn_id, 0, 'a'.repeat(64000));
+  const final = await request(base, `/api/v1/calls/${call.call_id}/turns/${turn.turn_id}/finalize`, { method: 'POST', key: 'auto-voice-final' });
+  const events = await readSse(base, final.body.stream.stream_url);
+  assert.ok(events.some((item) => item.event === 'call.turn.completed'));
+  const assets = (await request(base, '/api/v1/relationship-assets')).body.assets;
+  assert.equal(assets.length, 1); assert.equal(assets[0].origin, 'AUTOMATIC');
+  transcript = '我希望你回答简洁一点';
+  const second = (await request(base, `/api/v1/calls/${call.call_id}/turns`, { method: 'POST', key: 'auto-voice-turn-2' })).body.turn;
+  await uploadChunk(base, call.call_id, second.turn_id, 0, 'a'.repeat(64000));
+  const secondFinal = await request(base, `/api/v1/calls/${call.call_id}/turns/${second.turn_id}/finalize`, { method: 'POST', key: 'auto-voice-final-2' });
+  assert.ok((await readSse(base, secondFinal.body.stream.stream_url)).some((item) => item.event === 'call.turn.completed'));
+  const candidates = (await request(base, '/api/v1/memory-candidates')).body.candidates;
+  assert.ok(candidates.some((item) => item.display_text === transcript && item.conflicts_with.length === 1));
+  const previousMode = process.env.QIYU_AUTOMATIC_MEMORY_V2;
+  process.env.QIYU_AUTOMATIC_MEMORY_V2 = 'active';
+  t.after(() => {
+    if (previousMode === undefined) delete process.env.QIYU_AUTOMATIC_MEMORY_V2;
+    else process.env.QIYU_AUTOMATIC_MEMORY_V2 = previousMode;
+  });
+  store.automaticMemoryJobs = [];
+  transcript = '我周末常去攀岩';
+  const v2 = (await request(base, `/api/v1/calls/${call.call_id}/turns`, { method: 'POST', key: 'auto-voice-turn-v2' })).body.turn;
+  await uploadChunk(base, call.call_id, v2.turn_id, 0, 'a'.repeat(64000));
+  const v2Final = await request(base, `/api/v1/calls/${call.call_id}/turns/${v2.turn_id}/finalize`, { method: 'POST', key: 'auto-voice-final-v2' });
+  assert.ok((await readSse(base, v2Final.body.stream.stream_url)).some((item) => item.event === 'call.turn.completed'));
+  assert.equal(store.automaticMemoryJobs.length, 1);
+  assert.equal(store.messages.get(store.automaticMemoryJobs[0].messageId).text, transcript);
+  await request(base, '/api/v1/privacy/automatic-memory', { method: 'POST', key: 'auto-voice-disable', body: { enabled: false } });
+  transcript = '我平时喜欢游泳';
+  const third = (await request(base, `/api/v1/calls/${call.call_id}/turns`, { method: 'POST', key: 'auto-voice-turn-3' })).body.turn;
+  await uploadChunk(base, call.call_id, third.turn_id, 0, 'a'.repeat(64000));
+  const thirdFinal = await request(base, `/api/v1/calls/${call.call_id}/turns/${third.turn_id}/finalize`, { method: 'POST', key: 'auto-voice-final-3' });
+  assert.ok((await readSse(base, thirdFinal.body.stream.stream_url)).some((item) => item.event === 'call.turn.completed'));
+  assert.equal(store.automaticMemoryJobs.length, 1);
+  assert.equal((await request(base, '/api/v1/relationship-assets')).body.assets.length, 1);
+});
 
 test('通话创建受灰度开关控制：关闭时 404 且 trial-access 不透出，开启时透出', async (t) => {
   const offBase = await start(t, { asrTranscriber: fakeAsr() });

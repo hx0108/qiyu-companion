@@ -1,6 +1,12 @@
 # 栖语 · UI/UX 规范
 
-当前四个主页以[晨光相簿定稿](designs/qiyu-memory-me/晨光相簿.html)为设计基准。参考视口为 402 × 874，当前实现见[产品截图](docs/screenshots/README.md)。
+## 2026-12-31 · 双版本界面
+
+国内邮箱站延续「晨光相簿」的暖色照片与悬浮底栏。导航依次为此刻、陪伴、剧场、回忆、我的。沙特站采用深绿与象牙白，站内仅显示 Samarna 或 سَمَرنا 文字标识，人物、聊天、剧场、故事库、我的随阅读方向镜像。两个版本均将场记板放在底栏中央。
+
+[国内截图](docs/screenshots/README.md#cn) · [阿语截图](docs/screenshots/README.md#sa-ar) · [英语截图](docs/screenshots/README.md#sa-en)。截图为手机视口下的合成示例。下方历史设计按各自版本阅读。
+
+历史四个主页以[晨光相簿定稿](designs/qiyu-memory-me/晨光相簿.html)为设计基准。参考视口为 402 × 874，当前实现见[产品截图](docs/screenshots/README.md)。
 
 ## 杏桃微光历史规范
 

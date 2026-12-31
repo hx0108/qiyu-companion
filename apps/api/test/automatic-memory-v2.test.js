@@ -8,6 +8,21 @@ function proposal(quote, topic, category = 'preference') {
   return { quote, topic, category, subject: 'self', assertion: 'explicit' };
 }
 
+test('A grounded milestone remains an event when the extractor labels it background, only with V3 evidence', () => {
+  const text = '我收到了云杉设计师面试的录用通知';
+  const item = proposal(text, '录用通知', 'background');
+  const evaluate = (input, candidate = item) => evaluateCandidates(input, [candidate], { eventSourceId: 'source' })[0];
+  const signal = evaluate(text + '。').eventSignal;
+  assert.equal(signal?.progress, 'OFFER_RECEIVED');
+  assert.deepEqual(signal, evaluate(text, { ...item, category: 'recent' }).eventSignal);
+  assert.equal(evaluateCandidates(text, [item])[0].eventSignal, undefined);
+  assert.equal(evaluate(text + '，我喜欢散步').eventSignal, undefined);
+  assert.equal(evaluate(text, { ...item, category: 'sensitive' }).eventSignal, undefined);
+  assert.equal(evaluate(text, { ...item, category: 'sensitive' }).needsConfirmation, true);
+  assert.equal(evaluate('我住在西安', proposal('我住在西安', '西安', 'background')).eventSignal, undefined);
+  assert.equal(evaluate('我朋友收到了云杉设计师面试的录用通知'), undefined);
+});
+
 test('one message can supply two grounded memories with separate expiration rules', () => {
   const result = evaluateCandidates('我喜欢清淡饮食，我最近在准备考试。', [
     proposal('我喜欢清淡饮食', '饮食'),
@@ -177,11 +192,12 @@ test('food and drink paraphrases preserve qualifiers and action boundaries', () 
 
 function jobFixture(mode) {
   const job = { account_id: 'a', message_id: 'm', preference_version: 1, revocation_epoch: 1, attempts: 1, mode };
-  const account = { account_status: 'OPEN', user_pause_state: 'ACTIVE', automatic_memory_enabled: true, automatic_memory_preference_version: 1, revocation_epoch: 1 };
+  const account = { account_status: 'OPEN', user_pause_state: 'ACTIVE', automatic_memory_enabled: true, automatic_memory_preference_source: 'USER', automatic_memory_preference_version: 1, revocation_epoch: 1 };
   const completions = [];
   const scoped = {
     account: () => account,
-    messages: new Map([['m', { message_id: 'm', actor: 'USER', conversation_id: 'c', text: '我喜欢清淡饮食' }]]),
+    messages: new Map([['m', { message_id: 'm', actor: 'USER', conversation_id: 'c', text: '我喜欢喝茶',
+      memory_turn: { source_id: 'm', completed: true, automatic_version: 1, revocation_epoch: 1 } }]]),
     conversations: new Map([['c', { account_id: 'a', status: 'ACTIVE', character_id: 'character' }]]),
     assets: new Map(),
     candidates: new Map(),
@@ -198,11 +214,65 @@ function jobFixture(mode) {
   return { store, scoped, account, completions };
 }
 
+for (const kind of ['message','conversation','history']) {
+  test('T13 V2 excludes expired '+kind+' from extraction when the application clock falls behind the database', async t => {
+    const {bindRetentionClock}=require('../src/domain/memory-validity');
+    const {store,scoped}=jobFixture('active');
+    const now=Date.parse('2026-12-25T08:00:00.715Z');
+    t.mock.method(Date,'now',()=>now-10000);
+    const message=scoped.messages.get('m');
+    message.created_at=new Date(now-60000);
+    const conversation=scoped.conversations.get('c');
+    const history={message_id:'old',conversation_id:'c',actor:'ASSISTANT',text:'喜欢喝什么茶',
+      created_at:new Date(now-120000),memory_turn:{...message.memory_turn}};
+    scoped.messages.set('old',history);
+    for (const item of [message,conversation,history]) item.retention_expires_at=new Date(now+60000);
+    ({message,conversation,history})[kind].retention_expires_at=new Date(now);
+    bindRetentionClock({...scoped,conversationSummaries:new Map()},{},new Date(now));
+    const calls=[];
+    await runAutomaticMemoryJob({store,accountId:'a',mode:'active',async extract(_text,context) {
+      calls.push(context.length);
+      return {candidates:[]};
+    }});
+    assert.deepEqual(calls,kind==='history'?[0]:[]);
+  });
+}
+
+test('T13 缺少来源授权不得发出提取请求，旧授权不能充当辅助证据', async () => {
+  for (const revoked of ['source', 'version', 'history']) {
+    const { store, scoped, account } = jobFixture('active');
+    const message = scoped.messages.get('m');
+    message.created_at = '2026-12-01T12:00:00Z';
+    if (revoked === 'source') account.automatic_memory_preference_source = 'DEFAULT';
+    if (revoked === 'version') message.memory_turn.automatic_version = 0;
+    scoped.messages.set('old', { message_id:'old', actor:'ASSISTANT', text:'喝茶吗', conversation_id:'c',
+      created_at:'2026-12-01T11:00:00Z', memory_turn:{ ...message.memory_turn, automatic_version:0 } });
+    let calls = 0;
+    await runAutomaticMemoryJob({ store, accountId:'a', mode:'active', async extract(text, context) {
+      calls++;
+      assert.deepEqual(context, []);
+      return { candidates: [] };
+    }});
+    assert.equal(calls, revoked === 'history' ? 1 : 0);
+    assert.equal(scoped.assets.size,0);
+  }
+});
+
+test('T01 白名单之外的清淡饮食只生成待确认候选', async () => {
+  const { store, scoped } = jobFixture('active');
+  scoped.messages.get('m').text = '我喜欢清淡饮食';
+  await runAutomaticMemoryJob({ store, accountId:'a', mode:'active', async extract() {
+    return { candidates:[proposal('我喜欢清淡饮食','饮食')], modelVersion:'test-model' };
+  }});
+  assert.equal(scoped.assets.size,0);
+  assert.equal(scoped.candidates.get('new-id').state,'CANDIDATE');
+});
+
 test('active jobs publish a source-linked memory and previously queued shadow jobs only observe', async () => {
   for (const queuedMode of ['active', 'shadow']) {
     const { store, scoped } = jobFixture(queuedMode);
     const result = await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() {
-      return { candidates: [proposal('我喜欢清淡饮食', '饮食')], modelVersion: 'test-model' };
+      return { candidates: [proposal('我喜欢喝茶', '茶')], modelVersion: 'test-model' };
     } });
     assert.equal(result, 'COMPLETED');
     assert.equal(scoped.assets.size, queuedMode === 'active' ? 1 : 0);
@@ -218,7 +288,7 @@ test('an opt-out while extraction is running prevents publishing the result', as
   const result = await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() {
     account.automatic_memory_enabled = false;
     account.automatic_memory_preference_version += 1;
-    return { candidates: [proposal('我喜欢清淡饮食', '饮食')] };
+    return { candidates: [proposal('我喜欢喝茶', '茶')] };
   } });
   assert.equal(result, 'CANCELLED');
   assert.deepEqual(completions, ['CANCELLED']);
@@ -246,13 +316,13 @@ test('a concurrent message does not invalidate an independent fact, but revoked 
   for (const revoke of [false, true]) {
     const { store, scoped } = jobFixture('active');
     scoped.messages.get('m').created_at = new Date('2026-11-07T10:00:00.300Z');
-    const prior = { message_id: 'q', actor: 'ASSISTANT', conversation_id: 'c', text: '聊聊饮食吧', created_at: new Date('2026-11-07T10:00:00.100Z') };
+    const prior = { message_id: 'q', memory_turn: { source_id: 'p', completed: true, automatic_version: 1, revocation_epoch: 1 }, actor: 'ASSISTANT', conversation_id: 'c', text: '聊聊饮食吧', created_at: new Date('2026-11-07T10:00:00.100Z') };
     scoped.messages.set(prior.message_id, prior);
     const state = await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract(_text, context) {
       assert.equal(context.length, 1);
       if (revoke) scoped.messages.delete(prior.message_id);
       else scoped.messages.set('later', { ...prior, message_id: 'later', text: '你平时喜欢做什么？', created_at: new Date('2026-11-07T10:00:00.200Z') });
-      return { candidates: [proposal('我喜欢清淡饮食', '饮食')] };
+      return { candidates: [proposal('我喜欢喝茶', '茶')] };
     } });
     assert.equal(state, revoke ? 'CANCELLED' : 'COMPLETED');
     assert.equal(scoped.assets.size, revoke ? 0 : 1);
@@ -278,4 +348,27 @@ test('a rollback of the rollout scope stops excluded accounts before a provider 
   await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() { calls += 1; } });
   assert.equal(calls, 0);
   assert.deepEqual(completions, ['CANCELLED']);
+});
+
+test('non-private domains never extract and changing scope in flight cannot publish', async () => {
+  for (const field of [{ domain: 'FICTION' }, { domain: 'ROOM_REAL' }, { surface: 'ACTIVITY' }, { room_id: 'r' }]) {
+    const { store, scoped } = jobFixture('active');
+    Object.assign(scoped.messages.get('m'), field);
+    let calls = 0;
+    await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() { calls++; return {}; } });
+    assert.equal(calls, 0);
+    assert.equal(scoped.assets.size, 0);
+  }
+  for (const change of ['domain', 'archive', 'archive-restore']) {
+    const { store, scoped } = jobFixture('active');
+    scoped.characters = new Map([['character', { account_id: 'a', status: 'ACTIVE', version: 1 }]]);
+    const result = await runAutomaticMemoryJob({ store, accountId: 'a', mode: 'active', async extract() {
+      if (change === 'domain') scoped.messages.get('m').domain = 'FICTION';
+      else if (change === 'archive') scoped.characters.get('character').status = 'ARCHIVED';
+      else scoped.characters.get('character').version += 2;
+      return { candidates: [proposal('我喜欢喝茶', '茶')] };
+    } });
+    assert.equal(result, 'CANCELLED');
+    assert.equal(scoped.assets.size, 0);
+  }
 });

@@ -18,8 +18,9 @@ class TencentCosPrivateImageStore {
     if (!client || typeof client.putObject !== 'function' || typeof client.getObject !== 'function' || typeof client.deleteObject !== 'function' || typeof client.getObjectUrl !== 'function') throw new TypeError('A COS client with putObject, getObject, deleteObject and getObjectUrl is required');
     if (!isBucketName(bucket)) throw new TypeError('Invalid COS bucket name');
     if (region !== 'ap-guangzhou') throw new TypeError('Private image storage must use ap-guangzhou');
-    if (objectPrefix !== IMAGE_OBJECT_PREFIX) throw new TypeError(`Private image object prefix must be ${IMAGE_OBJECT_PREFIX}`);
+    if (![IMAGE_OBJECT_PREFIX, 'qiyu/email/chat-images/'].includes(objectPrefix)) throw new TypeError(`Private image object prefix must be ${IMAGE_OBJECT_PREFIX}`);
     if (!Number.isInteger(reviewUrlExpiresSeconds) || reviewUrlExpiresSeconds < 60 || reviewUrlExpiresSeconds > 600) throw new TypeError('Review URL expiry must be between 60 and 600 seconds');
+    this.storageKind = 'COS_PRIVATE';
     this.client = client;
     this.bucket = bucket;
     this.region = region;
@@ -34,7 +35,7 @@ class TencentCosPrivateImageStore {
     const extension = IMAGE_MIME_TYPES[mimeType];
     if (!extension) throw new TypeError('Unsupported private image MIME type');
     const objectKey = `${this.objectPrefix}${assetId}.${extension}`;
-    await callCos(this.client, 'putObject', {
+    const upload = await callCos(this.client, 'putObject', {
       Bucket: this.bucket,
       Region: this.region,
       Key: objectKey,
@@ -44,6 +45,7 @@ class TencentCosPrivateImageStore {
     });
     return Object.freeze({
       objectKey,
+      ...(typeof upload?.VersionId === 'string' && upload.VersionId && upload.VersionId !== 'null' ? { objectVersion: upload.VersionId } : {}),
       checksum: createHash('sha256').update(bytes).digest('hex'),
       byteLength: bytes.length,
       mimeType
@@ -64,6 +66,24 @@ class TencentCosPrivateImageStore {
     return data.Url;
   }
 
+  async listObjectVersions(objectKey) {
+    this.assertObjectKey(objectKey);
+    const { assertVersionedBucket, listExactObjectVersions } = require('./tencent-cos-object-versions');
+    await assertVersionedBucket(this.client, { Bucket: this.bucket, Region: this.region });
+    return listExactObjectVersions(this.client, { Bucket: this.bucket, Region: this.region, Key: objectKey });
+  }
+
+  async deleteVersion(objectKey, versionId) {
+    this.assertObjectKey(objectKey);
+    if (typeof versionId !== 'string' || !versionId.trim() || versionId === 'null') throw new TypeError('Valid COS object version is required');
+    const data = await callCos(this.client, 'deleteObject', { Bucket: this.bucket, Region: this.region, Key: objectKey, VersionId: versionId });
+    const headers = data?.headers || {};
+    const returnedVersion = data?.VersionId || headers['x-cos-version-id'];
+    const requestId = data?.RequestId || headers['x-cos-request-id'];
+    if (returnedVersion !== versionId || typeof requestId !== 'string' || !requestId.trim()) throw new Error('COS_DELETE_RECEIPT_UNVERIFIED');
+    return requestId;
+  }
+
   async deleteAsset(objectKey) {
     this.assertObjectKey(objectKey);
     await callCos(this.client, 'deleteObject', { Bucket: this.bucket, Region: this.region, Key: objectKey });
@@ -82,13 +102,14 @@ class TencentCosPrivateImageStore {
   }
 }
 
-function createTencentCosPrivateImageStoreFromEnvironment(environment = process.env, { COS, client } = {}) {
+function createTencentCosPrivateImageStoreFromEnvironment(environment = process.env, { COS, client, emailUploads = false } = {}) {
   const configuration = assertImagePipelineConfiguration(environment);
   if (!configuration.enabled) return null;
   const resolvedClient = client || createCosClient(environment, COS);
   return new TencentCosPrivateImageStore({
     client: resolvedClient,
     bucket: configuration.bucket,
+    objectPrefix: emailUploads ? 'qiyu/email/chat-images/' : IMAGE_OBJECT_PREFIX,
     region: environment.TENCENT_COS_REGION,
     reviewUrlExpiresSeconds: parseReviewUrlExpiry(environment.TENCENT_IMAGE_MODERATION_URL_EXPIRES_SECONDS)
   });

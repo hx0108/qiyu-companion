@@ -14,6 +14,8 @@ class MediaEntitlementService {
     this.store = store;
     this.now = now;
     this.activeSubscriptionStates = new Set(activeSubscriptionStates);
+    this.availableSubscriptionStates = new Set(activeSubscriptionStates);
+    if (this.availableSubscriptionStates.has('ACTIVE')) this.availableSubscriptionStates.add('CANCEL_AT_PERIOD_END');
   }
 
   grantSubscriptionCycle({ subscription, product, sourceEventId }) {
@@ -48,7 +50,7 @@ class MediaEntitlementService {
   entitlementBalances(accountId, now = this.now()) {
     const entries = ledgerEntries(this.store);
     const activeEntitlements = [...this.store.subscriptions.values()]
-      .filter((subscription) => subscription.account_id === accountId && this.activeSubscriptionStates.has(subscription.state) && validTimestamp(subscription.period_end) && new Date(subscription.period_end) > now)
+      .filter((subscription) => subscription.account_id === accountId && this.availableSubscriptionStates.has(subscription.state) && validTimestamp(subscription.period_end) && new Date(subscription.period_end) > now)
       .map((subscription) => ({ entitlementId: `${subscription.subscription_id}:${subscription.period_end}`, resetsAt: subscription.period_end }))
       .sort((a, b) => (a.resetsAt < b.resetsAt ? -1 : 1));
     return SUBSCRIPTION_ENTITLEMENTS.map((definition) => {
@@ -69,11 +71,20 @@ class MediaEntitlementService {
   }
 
   reserveImage({ accountId, jobId }) { return this.reserve({ accountId, jobId, capability: 'IMAGE_GENERATION', quantity: 1 }); }
+  canReserve({ accountId, capability, quantity }) {
+    try {
+      selectEntitlement(this.store, this.availableSubscriptionStates, accountId, capability, quantity, this.now());
+      return true;
+    } catch (error) {
+      if (error.code === 'ENTITLEMENT_QUOTA_EXCEEDED') return false;
+      throw error;
+    }
+  }
   commitImage({ accountId, jobId }) { return this.commit({ accountId, jobId, capability: 'IMAGE_GENERATION', quantity: 1 }); }
   releaseImage({ accountId, jobId }) { return this.release({ accountId, jobId, capability: 'IMAGE_GENERATION' }); }
 
   reserve({ accountId, jobId, capability, quantity }) {
-    const entitlementId = selectEntitlement(this.store, this.activeSubscriptionStates, accountId, capability, quantity, this.now());
+    const entitlementId = selectEntitlement(this.store, this.availableSubscriptionStates, accountId, capability, quantity, this.now());
     const entries = ledgerEntries(this.store);
     const entry = reserve(entries, { entryId: this.store.next('ent'), accountId, entitlementId, capability, jobId, quantity, idempotencyKey: `${jobId}:RESERVE` });
     this.store.entitlementLedgers.set(entry.entitlement_ledger_id, entry);

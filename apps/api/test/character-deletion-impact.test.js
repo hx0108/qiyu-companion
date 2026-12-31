@@ -1,0 +1,21 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {characterDeletionImpact}=require('../src/domain/character-deletion-impact');
+test('deletion confirmation counts exact character scope and references without revealing private content',()=>{
+ const store={};const put=(name,rows)=>store[name]=new Map(rows.map((row,index)=>[String(index),row]));
+ store.characters=new Map([['a',{account_id:'owner',version:3,status:'ARCHIVED'}],['b',{account_id:'foreign',version:1}]]);
+ put('conversations',[{account_id:'owner',character_id:'a',conversation_id:'c'},{account_id:'owner',character_id:'b',conversation_id:'other'}]);
+ put('messages',[{message_id:'m',conversation_id:'c',text:'secret'},{message_id:'other',conversation_id:'other',text:'different'}]);
+ put('companionJournalSources',[{account_id:'owner',entry_id:'j',source_type:'MESSAGE',source_id:'m'},{account_id:'owner',entry_id:'j',source_type:'MESSAGE',source_id:'m'},{account_id:'foreign',entry_id:'foreign',source_type:'MESSAGE',source_id:'m'}]);
+ put('companionShareGrants',[{account_id:'owner',state:'ACTIVE',origin_character_id:'a'},{account_id:'owner',state:'REVOKED',origin_character_id:'a'}]);
+ const before=JSON.stringify([...store.messages.values()]);
+ const impact=characterDeletionImpact(store,{accountId:'owner',characterId:'a'});
+ assert.equal(impact.expected_version,3);assert.equal(impact.counts.messages,1);assert.equal(impact.counts.referencing_journals,1);assert.equal(impact.counts.active_share_grants,1);
+ assert.doesNotMatch(JSON.stringify(impact),/secret|different/);assert.equal(JSON.stringify([...store.messages.values()]),before);
+ assert.throws(()=>characterDeletionImpact(store,{accountId:'owner',characterId:'b'}),{code:'RESOURCE_NOT_FOUND'});
+ put('companionRoomMessages',[{account_id:'owner',message_id:'room_source',speaker_character_id:'a',state:'COMMITTED'},{account_id:'foreign',message_id:'foreign_source',speaker_character_id:'a'}]);
+ store.companionJournalSources.set('room_ref',{account_id:'owner',entry_id:'room_journal',source_type:'ROOM_MESSAGE',source_id:'room_source'});
+ const withRoom=characterDeletionImpact(store,{accountId:'owner',characterId:'a'});
+ assert.equal(withRoom.counts.room_messages,1);
+ assert.equal(withRoom.counts.referencing_journals,2,'房间发言派生手记也必须计入删除影响');
+});

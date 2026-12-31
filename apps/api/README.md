@@ -1,5 +1,7 @@
 # 栖语 API 与 Worker
 
+2026-12-31 · 本目录包含国内站 HTTP 服务、后台任务与隔离测试。请先阅读[开发入口与验证范围](../../README.md)和[当前状态](../../development/CURRENT_PRODUCT_STATUS.md)。下文保留早期说明，历史数据以当时的版本为准。
+
 更新：2026-10-22。[当前状态](../../development/CURRENT_PRODUCT_STATUS.md) · [OpenAPI](../../contracts/openapi.yaml) · [部署](../../deploy/README.md)
 
 Node.js 22+ 原生 HTTP 服务，同源托管 Web 与白名单静态资源；独立 Worker 处理摘要、向量、事件/跟进、计划及清理任务。默认使用合成账户、内存和确定性 Mock；可显式接 PostgreSQL 和供应商。开发模式线上邀请封测不等于正式 production 运行时，`PRODUCTION_RUNTIME_NOT_WIRED` 保护仍保留。

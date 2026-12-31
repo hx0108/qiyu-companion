@@ -1,22 +1,25 @@
 'use strict';
 
 const { recordOperationMetric } = require('./operation-metrics');
-const { validateLifeEventCandidateOutput } = require('./life-event-schema');
+const { validateLifeEventCandidateOutput, LIFE_EVENT_EXTRACTION_PROMPT_VERSION } = require('./life-event-schema');
 const { lifeEventDisplayText } = require('./life-event-service');
+const { validFactSource } = require('./memory-fact-controls');
+const { VERIFY_OUTBOUND } = require('./memory-reference-service');
 
 // 生活事件提取 Worker（六项能力 A1，方案 §4.1）：用户消息落库后入队，由独立
 // Worker 完成第二次模型调用与候选写入——聊天主链路只记确定性任务，提取失败
 // 不阻塞对话（三通道同语义）。结构克隆 conversation-summary-worker 三件套。
 
-const LIFE_EVENT_EXTRACTION_PROMPT_VERSION = 'life-event-extraction.v1';
 const MAX_LIFE_EVENT_JOB_ATTEMPTS = 3;
 const MAX_LIFE_EVENT_CANDIDATES = 3;
 const MAX_PROCESSING_PER_ACCOUNT = 2;
+const legacy = require('./legacy-memory-worker-scope');
+const { hasPersistedScope } = require('../persistence/memory-scope-exists');
 
 // 入队：每条用户消息最多一个提取任务（去重按 message_id），捕获当前
 // revocation_epoch 供 Worker 重验。纯 store 写，不 await 模型。
 function enqueueLifeEventExtraction({ store, account, conversation, message, now = new Date() } = {}) {
-  if (!message?.message_id) return null;
+  if (!message?.message_id || legacy.blocked(store,account.account_id) || legacy.scopedSource(message)) return null;
   const existing = [...store.lifeEventExtractionJobs.values()].find((job) => job.message_id === message.message_id && ['PENDING', 'PROCESSING'].includes(job.state));
   if (existing) return existing;
   const job = Object.freeze({
@@ -57,10 +60,18 @@ function claimableJob(store, now) {
 // 提取前置/提交时双重重验：账户注销、消息删除/过期、epoch 变化（记忆被撤销）
 // 都意味着这条消息的派生结果不该再落地——任务直接 CANCELLED，迟到结果丢弃。
 function extractionSourceValid(store, job) {
+  if (legacy.blocked(store,job.account_id)) return false;
   const account = store.accounts.get(job.account_id);
   if (!account || account.account_status !== 'OPEN' || account.revocation_epoch !== job.captured_revocation_epoch) return false;
   const message = store.messages.get(job.message_id);
-  return Boolean(message && !message.deleted_at);
+  const { memoryV31Assignment, memoryV31Enabled } = require('./memory-v31-rollout');
+  const finalOnly = memoryV31Enabled(job.account_id, 'events');
+  if (!finalOnly && (memoryV31Assignment(job.account_id).group !== 'compat' || message?.memory_turn?.rollout?.group === 'active')) return false;
+  // Use the same message and conversation deadlines as confirmation, including
+  // the database time observed before dispatch and the elapsed time in flight.
+  return Boolean(message && !legacy.scopedSource(message) && message.conversation_id === job.conversation_id &&
+    (!finalOnly || (message.memory_turn?.completed && message.memory_turn.rollout?.group !== 'control')) &&
+    validFactSource(store, { account_id: job.account_id, character_id: job.character_id, source_message_id: job.message_id }));
 }
 
 async function runNextLifeEventExtractionJob({ store, extractionGenerator, now = new Date() } = {}) {
@@ -68,22 +79,26 @@ async function runNextLifeEventExtractionJob({ store, extractionGenerator, now =
   const job = claimableJob(store, now);
   if (!job) return { state: 'IDLE' };
   store.lifeEventExtractionJobs.set(job.job_id, Object.freeze({ ...job, state: 'PROCESSING', attempt_count: job.attempt_count + 1, last_error: null }));
+  const cancel = reason => {
+    store.lifeEventExtractionJobs.set(job.job_id, Object.freeze({ ...store.lifeEventExtractionJobs.get(job.job_id),
+      state: 'CANCELLED', completed_at: now.toISOString(), last_error: reason }));
+    return { state: 'CANCELLED', job_id: job.job_id };
+  };
+  const stillAllowed=async()=>extractionSourceValid(store,job) &&
+    (!store.client || !(await hasPersistedScope(store.client,job.account_id)));
   try {
-    if (!extractionSourceValid(store, job)) {
-      store.lifeEventExtractionJobs.set(job.job_id, Object.freeze({ ...store.lifeEventExtractionJobs.get(job.job_id), state: 'CANCELLED', completed_at: now.toISOString(), last_error: 'source message revoked or account changed before extraction' }));
-      return { state: 'CANCELLED', job_id: job.job_id };
-    }
+    if (!await stillAllowed()) return cancel('source message revoked or account changed before extraction');
     const outcome = await extractionGenerator({
+      [VERIFY_OUTBOUND]: async () => {
+        if (!await stillAllowed()) throw new Error('event extraction source unavailable');
+      },
       text: store.messages.get(job.message_id)?.text,
       character: store.characters.get(job.character_id) ? { name: store.characters.get(job.character_id).name } : null,
       recentContext: [],
       timezone: null
     });
     // 提交时重验：模型调用在途期间来源可能已被撤销。
-    if (!extractionSourceValid(store, job)) {
-      store.lifeEventExtractionJobs.set(job.job_id, Object.freeze({ ...store.lifeEventExtractionJobs.get(job.job_id), state: 'CANCELLED', completed_at: now.toISOString(), last_error: 'source revoked while extraction in flight' }));
-      return { state: 'CANCELLED', job_id: job.job_id };
-    }
+    if (!await stillAllowed()) return cancel('source revoked while extraction in flight');
     const rawCandidates = Array.isArray(outcome?.candidates) ? outcome.candidates.slice(0, MAX_LIFE_EVENT_CANDIDATES) : [];
     const created = [];
     for (const raw of rawCandidates) {
@@ -118,6 +133,7 @@ async function runNextLifeEventExtractionJob({ store, extractionGenerator, now =
     }
     return { state: 'COMPLETED', job_id: job.job_id, candidate_ids: created.map((candidate) => candidate.candidate_id) };
   } catch (error) {
+    if (!await stillAllowed()) return cancel('source unavailable after extraction attempt');
     const current = store.lifeEventExtractionJobs.get(job.job_id);
     if (current.attempt_count >= MAX_LIFE_EVENT_JOB_ATTEMPTS) {
       // FAILED 留在本表（不建独立死信表，方案 §6.1）：供内部任务台查询与人工重放。

@@ -2,7 +2,6 @@
 
 const { enqueueAssetEmbedding, invalidateAssetEmbedding } = require('./asset-embedding-worker');
 const { validateLifeEventCandidateOutput, validateLifeEventRevisionFields } = require('./life-event-schema');
-const { registerDeletionTargets, completeDeletionTarget } = require('./deletion-orchestration');
 
 // 生活事件投影（六项能力 A1，方案 §4.1）的唯一写者。语义事实源仍是
 // relationship_assets 版本链（type='life_event'），life_events 只是已确认事件
@@ -10,7 +9,6 @@ const { registerDeletionTargets, completeDeletionTarget } = require('./deletion-
 
 const LIFE_EVENT_LIST_DEFAULT = 20;
 const LIFE_EVENT_LIST_MAX = 50;
-const DELETION_RECEIPT_VERSION = 'qiyu-deletion-receipt-v1';
 
 // 与 app.js 的 apiError 同语义（status/code/expose），让路由层 catch-all 直接透出。
 function httpError(status, code, message, details) {
@@ -47,10 +45,10 @@ function lifeEventDisplayText(controlled) {
   return `${prefix}：${controlled.title}${formatScheduledAt(controlled.scheduled_at, controlled.time_precision)}`;
 }
 
-// 确认候选 → 固化受控 normalized_value + 建资产 + 写投影（version=1）。
+// 确认候选时固化受控字段并建资产，事件能力开启时另写投影（version=1）。
 // editedFields 为 confirm-edited 提交的完整 body.life_event（缺字段按候选值校验）。
 // 由 resolveCandidate 在候选状态机校验后调用，此处不再重复候选状态判断。
-function confirmLifeEventFromCandidate({ store, account, candidate, editedFields = null, now = new Date() } = {}) {
+function confirmLifeEventFromCandidate({ store, account, candidate, editedFields = null, project = true, now = new Date() } = {}) {
   const base = candidateControlledValue(candidate);
   let controlled = base;
   if (editedFields !== null) {
@@ -60,6 +58,7 @@ function confirmLifeEventFromCandidate({ store, account, candidate, editedFields
       title: editedFields.title ?? base.title,
       event_kind: editedFields.event_kind ?? base.event_kind,
       domain: editedFields.domain ?? base.domain,
+      domain_change_confirmed: editedFields.domain_change_confirmed,
       scheduled_at: editedFields.scheduled_at ?? base.scheduled_at,
       timezone: editedFields.timezone ?? base.timezone,
       status: editedFields.status ?? base.status,
@@ -93,10 +92,11 @@ function confirmLifeEventFromCandidate({ store, account, candidate, editedFields
   const asset = {
     asset_id: store.next('ras'), account_id: account.account_id, character_id: candidate.character_id,
     type: 'life_event', value: normalizedValue, display_text: displayText, state: 'ACTIVE', version: 1,
-    index_state: 'PENDING', source_candidate_id: candidate.candidate_id, created_at: nowIso
+    index_state: 'PENDING', origin: 'USER_CONFIRMED', source_candidate_id: candidate.candidate_id, created_at: nowIso
   };
   store.assets.set(asset.asset_id, asset);
   enqueueAssetEmbedding({ store, asset });
+  if (!project) return { asset, event: null };
   const event = {
     event_id: store.next('levt'), account_id: account.account_id, character_id: candidate.character_id,
     current_asset_id: asset.asset_id, asset_version: asset.version, version: 1,
@@ -163,8 +163,17 @@ function reviseLifeEvent({ store, account, event, patch, expectedVersion, now = 
       status: event.status, clarification_required: event.clarification_required
     }
   });
-  if (!revision.ok) throw schemaError(revision.errors);
+  if (!revision.ok) {
+    const error = schemaError(revision.errors);
+    if (revision.domain_change_required && patch.domain === 'FICTIONAL_SHARED' && event.domain === 'REAL_LIFE') {
+      const { blockFollowupsForDomainChange } = require('./followup-service');
+      blockFollowupsForDomainChange({ store, accountId: account.account_id, eventId: event.event_id });
+      error.domainChangePending = true;
+    }
+    throw error;
+  }
   const controlled = revision.value;
+  const changingDomain = controlled.domain !== event.domain;
   const nowIso = now.toISOString();
   const previousAsset = store.assets.get(event.current_asset_id);
   if (previousAsset && previousAsset.state === 'ACTIVE') {
@@ -191,67 +200,37 @@ function reviseLifeEvent({ store, account, event, patch, expectedVersion, now = 
     status: controlled.status, clarification_required: controlled.clarification_required,
     updated_at: nowIso
   });
-  return { event: publicLifeEvent(event), asset: replacement };
+  const result = { event: publicLifeEvent(event), asset: replacement };
+  if (changingDomain) {
+    const { revokeFollowup } = require('./followup-service');
+    result.followup_invalidated = revokeFollowup({ store, accountId: account.account_id, eventId: event.event_id, now });
+  }
+  return result;
 }
 
-// 删除：镜像 deleteAsset 语义（软删资产 + revocation_epoch+1 + 向量下线 +
-// 删除账本/回执），另置空投影可见性（deleted_at）并新增 LIFE_EVENT 目标域。
-// 幂等：已删除直接返回既有回执，不重复抬 epoch。
+// 事件、资产和会话删除共用同一事务，先按事件身份撤回跟进和计划。
+function disableLifeEvent({ store, event, now }) {
+  const followup = require('./followup-service').revokeFollowupsOnDeletion({ store, event, now });
+  const cards = new Set(store.artifactCards.keys());
+  const plans = require('./plan-service').cleanupPlansOnEventDeletion({ store, event, now });
+  for (const id of cards) if (!store.artifactCards.has(id)) store.pendingHardDeletes?.artifactCards?.add(id);
+  event.deleted_at ||= now.toISOString();
+  event.updated_at = event.deleted_at;
+  if (!store.assetEmbeddingWritesDeferred) {
+    event.title = '';
+    event.scheduled_at = null;
+    event.timezone = null;
+  }
+  return { followup, plans };
+}
+
 function deleteLifeEvent({ store, account, event, now = new Date() } = {}) {
-  const existingJob = [...store.deletionJobs.values()].find((job) => job.scope === 'LIFE_EVENT' && job.event_id === event.event_id);
-  if (event.deleted_at) {
-    return { event: { ...publicLifeEvent(event), deleted: true }, deletion_job: existingJob || null, deletion_receipt: existingJob ? deletionReceiptOf(store, existingJob) : null };
-  }
-  const nowIso = now.toISOString();
-  const asset = store.assets.get(event.current_asset_id);
-  if (asset && asset.state !== 'DELETED') {
-    asset.state = 'DELETED';
-    asset.deleted_at = nowIso;
-  }
-  account.revocation_epoch += 1;
-  const embeddingCleanup = asset ? invalidateAssetEmbedding(store, asset.asset_id, 'life event deleted by user') : { deferred_to_worker: false, vector_removed: false, jobs_cancelled: 0 };
-  const vectorState = embeddingCleanup.deferred_to_worker ? 'PENDING_WORKER_CLEANUP' : (embeddingCleanup.vector_removed ? 'INVALIDATED' : 'NOT_INDEXED');
-  event.deleted_at = nowIso;
-  event.updated_at = nowIso;
-  const deletionJob = {
-    deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: asset?.asset_id ?? null,
-    event_id: event.event_id, scope: 'LIFE_EVENT', state: 'COMPLETED', revocation_epoch: account.revocation_epoch,
-    physical_cleanup_state: 'ROWS_CLEANED_INLINE', created_at: nowIso,
-    note: '生活事件已删除；关联资产软删、向量下线，事件从列表/详情/注入中即刻不可见。',
-    targets: [
-      { type: 'LIFE_EVENT', state: 'COMPLETED' },
-      { type: 'RELATIONSHIP_ASSET', state: 'COMPLETED' },
-      { type: 'VECTOR_INDEX', state: vectorState, cancelled_jobs: embeddingCleanup.jobs_cancelled }
-    ]
-  };
-  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
-  registerDeletionTargets(store, deletionJob, [
-    { target_type: 'LIFE_EVENT', target_ref: event.event_id },
-    { target_type: 'RELATIONSHIP_ASSET', target_ref: asset?.asset_id ?? 'NONE' },
-    { target_type: 'RELATIONSHIP_ASSET_EMBEDDINGS', target_ref: asset?.asset_id ?? 'NONE' }
-  ], nowIso);
-  completeDeletionTarget(store, deletionJob, 'LIFE_EVENT', event.event_id, { cleaned_inline: true, completed_at: nowIso }, nowIso);
-  completeDeletionTarget(store, deletionJob, 'RELATIONSHIP_ASSET', asset?.asset_id ?? 'NONE', { soft_deleted: true, completed_at: nowIso }, nowIso);
-  completeDeletionTarget(store, deletionJob, 'RELATIONSHIP_ASSET_EMBEDDINGS', asset?.asset_id ?? 'NONE', { vector_state: vectorState, completed_at: nowIso }, nowIso);
-  return { event: { ...publicLifeEvent(event), deleted: true }, deletion_job: deletionJob, deletion_receipt: deletionReceiptOf(store, deletionJob) };
-}
-
-function deletionReceiptOf(store, deletionJob) {
-  const targets = [...store.deletionTargets.values()]
-    .filter((target) => target.deletion_job_id === deletionJob.deletion_job_id)
-    .map(({ target_type, target_ref, state, attempts, provider_receipt, last_error_code, updated_at }) => ({ target_type, target_ref, state, attempts, provider_receipt, last_error_code, updated_at }));
-  return {
-    receipt_version: DELETION_RECEIPT_VERSION,
-    state: deletionJob.state,
-    physical_cleanup_state: deletionJob.physical_cleanup_state,
-    completed_targets: targets.filter((target) => target.state === 'COMPLETED').length,
-    failed_targets: targets.filter((target) => target.state === 'FAILED').length,
-    targets
-  };
+  const result = require('./memory-deletion').deleteMemory({ store, account, scope: 'LIFE_EVENT', id: event.event_id, now });
+  return { event: { ...publicLifeEvent(event), deleted: true }, ...result };
 }
 
 module.exports = {
   LIFE_EVENT_LIST_DEFAULT, LIFE_EVENT_LIST_MAX,
   confirmLifeEventFromCandidate, listLifeEvents, getLifeEvent, reviseLifeEvent, deleteLifeEvent,
-  publicLifeEvent, findLifeEvent, lifeEventDisplayText
+  publicLifeEvent, findLifeEvent, lifeEventDisplayText, disableLifeEvent
 };

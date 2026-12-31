@@ -16,6 +16,7 @@
 const { Pool } = require('pg');
 const { PostgresStore } = require('../src/persistence/postgres-store');
 const { replayDeletionLedger } = require('../src/domain/deletion-ledger-replay');
+const introDeletion = require('../src/domain/role-intro-deletion');
 
 function parseArgs(argv) {
   const value = (name) => argv.find((arg) => arg.startsWith(`--${name}=`))?.split('=').slice(1).join('=');
@@ -23,21 +24,41 @@ function parseArgs(argv) {
 }
 
 async function loadLedgerJobs(sourcePool) {
-  // 作用域为 CONVERSATION 的删除任务不直接携带会话 ID：从账本目标
-  // （deletion_targets.MESSAGES 的 target_ref）解析，解析不到的任务
-  // 以 SCOPE_NOT_REPLAYABLE 如实报告而不是猜。
+  // Include committed memory revocations even while individual targets remain
+  // pending. Never export user content, provider receipts or error details.
   const result = await sourcePool.query(`
     SELECT d.deletion_job_id, d.account_id, d.scope, d.state, d.asset_id,
-      (SELECT t.target_ref FROM deletion_targets t
-        WHERE t.deletion_job_id = d.deletion_job_id AND t.target_type = 'MESSAGES'
-        ORDER BY t.created_at ASC LIMIT 1) AS conversation_id
+      d.online_disabled_at, d.backup_deadline, d.revocation_epoch, d.receipt_version,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('target_type', t.target_type, 'target_ref', t.target_ref, 'state', t.state))
+        FROM deletion_targets t WHERE t.account_id = d.account_id AND t.deletion_job_id = d.deletion_job_id
+          AND t.deleted_at IS NULL AND t.target_type IN ('LIFE_EVENT','MESSAGES','RELATIONSHIP_ASSET',$1)), '[]') AS targets
     FROM deletion_jobs d
-    WHERE d.deleted_at IS NULL AND d.scope IN ('ACCOUNT', 'CONVERSATION', 'MEDIA', 'RELATIONSHIP_ASSET')
-    ORDER BY d.created_at ASC`);
-  return result.rows.map((row) => ({
-    deletion_job_id: row.deletion_job_id, account_id: row.account_id, scope: row.scope,
-    state: row.state, asset_id: row.asset_id, conversation_id: row.conversation_id || null
-  }));
+    WHERE d.deleted_at IS NULL AND (d.scope IN ('ACCOUNT','CONVERSATION','MEDIA','RELATIONSHIP_ASSET','LIFE_EVENT')
+      OR (d.scope='MESSAGE' AND d.receipt_version=$2))
+    ORDER BY d.created_at ASC, d.deletion_job_id`, [introDeletion.TARGET,introDeletion.VERSION]);
+  return result.rows.map(row => {
+    const unique = type => {
+      const matches = (row.targets || []).filter(t => t.target_type === type);
+      return matches.length === 1 ? matches[0].target_ref : null;
+    };
+    return { ...row, conversation_id: unique('MESSAGES'), event_id: unique('LIFE_EVENT') };
+  });
+}
+
+async function replayIntoStore({targetStore,ledgerJobs,apply=false}) {
+  return replayDeletionLedger({
+    ledgerJobs,apply,
+    openAccount(accountId, operation) {
+      // A normal application transaction may seed known development accounts.
+      // Preview depends only on ledger metadata and never opens that scope.
+      if (!apply) return operation();
+      return targetStore.withAccountTransaction(accountId, scoped => {
+        const account = scoped.accounts.get(accountId);
+        if (!account) throw new Error('RESTORE_ACCOUNT_NOT_FOUND');
+        return operation(scoped, account);
+      }, {lockMemory:true,memoryDeletionScope:true});
+    }
+  });
 }
 
 async function main() {
@@ -47,15 +68,7 @@ async function main() {
   const targetStore = new PostgresStore({ pool: new Pool({ connectionString: targetUrl, max: 1 }) });
   try {
     const ledgerJobs = await loadLedgerJobs(sourcePool);
-    const report = await replayDeletionLedger({
-      ledgerJobs,
-      openAccount: (accountId, operation) => targetStore.withAccountTransaction(accountId, (scoped) => {
-        const account = [...scoped.accounts.values()][0];
-        if (!account) throw new Error(`备份库中找不到账户 ${accountId}`);
-        return operation(scoped, account);
-      }),
-      apply
-    });
+    const report = await replayIntoStore({targetStore,ledgerJobs,apply});
     process.stdout.write(`${JSON.stringify({ mode: apply ? 'APPLY' : 'DRY_RUN', ...report }, null, 2)}\n`);
     if (apply && report.skipped.length > 0) process.exitCode = 1;
   } finally {
@@ -71,4 +84,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, loadLedgerJobs };
+module.exports = { main, loadLedgerJobs, replayIntoStore };

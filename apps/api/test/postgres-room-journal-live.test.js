@@ -1,0 +1,44 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),{randomUUID}=require('node:crypto');
+const {Pool}=require('pg'),fs=require('node:fs/promises'),path=require('node:path');
+const {createJournal}=require('../src/domain/interaction-journal');
+const {journalSourceResolver}=require('../src/domain/interaction-journal-sources');
+const {enqueueJournalJob}=require('../src/domain/interaction-journal-jobs');
+const {persistJournal,loadJournalState,listJournalEntries}=require('../src/persistence/postgres-journal');
+const {persistCompanionJob,loadCompanionJob}=require('../src/persistence/postgres-companion-jobs');
+const url=process.env.QIYU_JOURNAL_PG_URL;
+test('092 room journal PG scope, job reload, RLS, CAS and physical source deletion redaction',{skip:!url&&'dedicated PG URL absent'},async()=>{
+ assert.match(new URL(url).pathname,/^\/qiyu_activities_test_journal/);const pool=new Pool({connectionString:url}),c=await pool.connect();
+ try{
+ for(const name of ['091_interaction_retention.sql','092_room_journal.sql','093_room_real_domain.sql'])if(!(await c.query('SELECT 1 FROM schema_migrations WHERE migration_id=$1',[name])).rows.length)await c.query(await fs.readFile(path.resolve(__dirname,'../../../infra/postgres/migrations',name),'utf8'));
+ const a=randomUUID(),other=randomUUID(),ch=randomUUID(),r=randomUUID(),m=randomUUID();
+ await c.query('INSERT INTO accounts(account_id) VALUES($1),($2)',[a,other]);await c.query('INSERT INTO characters(character_id,account_id) VALUES($1,$2)',[ch,a]);
+ await c.query('INSERT INTO account_interaction_controls(account_id) VALUES($1)',[a]);
+ await c.query("INSERT INTO required_notices(account_id,type,notice_version,displayed_at) VALUES($1,'AI_IDENTITY','test',now())",[a]);
+ const room={room_id:r,account_id:a,domain:'ROOM_REAL',state:'ACTIVE',epoch:1,version:1,participant_ids:[ch]};
+ const message={message_id:m,account_id:a,room_id:r,domain:'ROOM_REAL',state:'COMMITTED',actor:'USER',text:'合成散步记录',version:1,created_at:new Date().toISOString(),retention_expires_at:new Date(Date.now()+600000).toISOString()};
+ await c.query("INSERT INTO companion_rooms(room_id,account_id,domain,state,epoch,version,payload_json) VALUES($1,$2,'ROOM_REAL','ACTIVE',1,1,$3)",[r,a,room]);
+ await c.query("INSERT INTO companion_room_messages(message_id,room_id,account_id,seq,domain,payload_json) VALUES($1,$2,$3,1,'ROOM_REAL',$4)",[m,r,a,message]);
+ const store={accounts:new Map([[a,{revocation_epoch:0}]]),characters:new Map([[ch,{account_id:a,status:'ACTIVE',version:1}]]),companionRooms:new Map([[r,room]]),companionRoomMessages:new Map([[m,message]]),companionJournalEntries:new Map(),companionJournalSources:new Map(),companionJobs:new Map()};
+ const args={accountId:a,roomId:r,domain:'ROOM_REAL',sources:[{source_type:'ROOM_MESSAGE',source_id:m,version:1}],paragraphs:[{kind:'FACT',text:message.text,source_keys:[`ROOM_MESSAGE:${m}`]}],sourceResolver:journalSourceResolver(store,{accountId:a,roomId:r,domain:'ROOM_REAL'})};
+ const entry=createJournal(store,args),job=enqueueJournalJob(store,args);
+ const begin=async account=>{await c.query('BEGIN');await c.query('SET LOCAL ROLE qiyu_app');await c.query("SELECT set_config('app.account_id',$1,true)",[account]);};
+ await begin(a);await persistJournal(c,entry);await persistCompanionJob(c,store.companionJobs.get(job.job_id));await c.query('COMMIT');
+ const foreignRoom=randomUUID(),foreignMessage=randomUUID();
+ await c.query("INSERT INTO companion_rooms(room_id,account_id,domain,state,epoch,version,payload_json) VALUES($1,$2,'ROOM_REAL','ACTIVE',1,1,$3)",[foreignRoom,a,{...room,room_id:foreignRoom}]);
+ await c.query("INSERT INTO companion_room_messages(message_id,room_id,account_id,seq,domain,payload_json) VALUES($1,$2,$3,1,'ROOM_REAL',$4)",[foreignMessage,foreignRoom,a,{...message,message_id:foreignMessage,room_id:foreignRoom}]);
+ await begin(a);await assert.rejects(persistJournal(c,{...entry,entry_id:randomUUID(),sources:[{source_type:'ROOM_MESSAGE',source_id:foreignMessage,version:1}],paragraphs:[{...entry.paragraphs[0],source_keys:[`ROOM_MESSAGE:${foreignMessage}`]}]}),{code:'23503'});await c.query('ROLLBACK');
+ await begin(other);assert.equal((await listJournalEntries(c,other,{roomId:r})).length,0);assert.equal((await c.query('SELECT * FROM companion_journal_sources WHERE room_id=$1',[r])).rowCount,0);await c.query('ROLLBACK');
+ await begin(a);await assert.rejects(persistJournal(c,{...entry,version:3},{...entry,version:2}),{code:'VERSION_CONFLICT'});await c.query('ROLLBACK');
+ const fresh={...store,companionRooms:new Map(),companionRoomMessages:new Map(),companionJournalEntries:new Map(),companionJournalSources:new Map(),companionJobs:new Map()};
+ await begin(a);await loadCompanionJob(c,fresh,a,{jobId:job.job_id});assert.equal(fresh.companionRoomMessages.get(m).text,message.text);await loadJournalState(c,fresh,a,{entryId:entry.entry_id});assert.equal(fresh.companionJournalEntries.get(entry.entry_id).room_id,r);assert.equal((await listJournalEntries(c,a,{roomId:r}))[0].payload_json,undefined);await c.query('COMMIT');
+ const {PostgresStore}=require('../src/persistence/postgres-store');
+ const pgStore=new PostgresStore({pool});
+ await pgStore.withAccountTransaction(a,scoped=>{assert.equal(journalSourceResolver(scoped,{accountId:a,roomId:r,domain:'ROOM_REAL'})('ROOM_MESSAGE',m).text,message.text);},{roomJournalSourceScope:{roomId:r,sourceRefs:args.sources}});
+ const {executeJournalJob}=require('../src/domain/interaction-journal-runner');
+ const generated=await executeJournalJob({store:pgStore,accountId:a,jobId:job.job_id,generator:async()=>{await c.query('BEGIN');await c.query('SELECT account_id FROM accounts WHERE account_id=$1 FOR UPDATE NOWAIT',[a]);await c.query('ROLLBACK');return {paragraphs:args.paragraphs,usage:{input_tokens:1}};},moderator:async()=>({allowed:true})});
+ assert.equal(generated.job.state,'COMPLETED');assert.equal(generated.entry.room_id,r);
+ await begin(a);await c.query('DELETE FROM companion_room_messages WHERE message_id=$1',[m]);await c.query('COMMIT');
+ const deleted=(await c.query('SELECT payload_json,version FROM companion_journal_entries WHERE entry_id=$1',[entry.entry_id])).rows[0];assert.equal(deleted.payload_json.paragraphs[0].text,null);assert.equal(deleted.payload_json.state,'NEEDS_REVIEW');assert.equal(Number(deleted.version),2);assert.equal((await c.query('SELECT * FROM companion_journal_sources WHERE entry_id=$1',[entry.entry_id])).rowCount,0);
+ }finally{await c.query('ROLLBACK');c.release();await pool.end();}
+});

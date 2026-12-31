@@ -1,0 +1,46 @@
+# Operator-started only. Never start a daemon on behalf of this unit.
+[Unit]
+Description=Qiyu SA member existing PostgreSQL volume supervisor
+Requisite=docker.service
+After=docker.service
+AssertPathExists=/run/docker.sock
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B -u /opt/qiyu-sa-admin/v0.3.46/member-pg-service.py --serve
+UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH LD_DEBUG LD_DEBUG_OUTPUT GCONV_PATH GLIBC_TUNABLES LOCPATH DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG
+Restart=no
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStartSec=300s
+TimeoutStopSec=300s
+
+# Only the supervisor's lock and socket tree are writable on the host.
+# Preserve the tree on failure so a live lock/socket is never removed by PID 1.
+RuntimeDirectory=qiyu-sa-member
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/qiyu-sa-member /opt/qiyu-sa-admin
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_READ_SEARCH CAP_FOWNER
+AmbientCapabilities=
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+LimitCORE=0

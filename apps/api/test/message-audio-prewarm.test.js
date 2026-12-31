@@ -62,8 +62,43 @@ test('leaving chat or changing voice version invalidates in-flight warmup', asyn
   }
 });
 test('prewarm starts only from persisted final reply paths; history and render never synthesize automatically', () => {
-  assert.match(source, /state\.messages\[index\] = finalMessage;\s*prewarmLatestMessageAudio\(finalMessage\)/);
-  assert.match(source, /prewarmLatestMessageAudio\(assistant\)/);
-  const render = source.slice(source.indexOf('function render()'), source.indexOf('function render()') + 300);
-  assert.doesNotMatch(render, /prewarmLatestMessageAudio|prepareMessageAudio\(/);
+  for (const app of [source, emailSource]) {
+    assert.match(app, /state\.messages\[index\] = finalMessage;\s*if \(!state\.memoryV41 \|\| !memory41\.unavailable\(finalMessage\)\) \{\s*displayedReply = finalMessage;\s*prewarmLatestMessageAudio\(finalMessage\);\s*\}/);
+    assert.match(app, /prewarmLatestMessageAudio\(assistant\)/);
+    assert.equal((app.match(/prewarmLatestMessageAudio\(/g) || []).length, 3, 'only two call sites and the declaration');
+    const renderStart = app.indexOf('function render()');
+    assert.ok(renderStart > 0);
+    const render = app.slice(renderStart, app.indexOf('\n}', renderStart) + 2);
+    assert.ok(render.length >= 300);
+    assert.doesNotMatch(render, /prewarmLatestMessageAudio|prepareMessageAudio\(/);
+  }
+});
+
+const emailSource = fs.readFileSync(path.resolve(__dirname, '../../../development/.email-release/candidate/apps/web/app.js'), 'utf8');
+test('unavailable or revoked replies never prewarm; the email app waits for a tap even on an eligible final reply', () => {
+  for (const app of [source, emailSource]) {
+    const start = app.indexOf('function prewarmLatestMessageAudio(message)');
+    const end = app.indexOf('\n}', start);
+    assert.ok(start > 0 && end > start);
+    const calls = [];
+    const message = { actor: 'ASSISTANT', message_id: 'final', text: '测试。' };
+    const run = vm.runInNewContext('let lastAutomaticAudioKey; (' + app.slice(start, end + 2) + ')', {
+      state: {route:'chat', memoryV41:true, messages:[message]}, emailMount:app === emailSource,
+      memory41:{unavailable:m=>m.hidden}, messageId:m=>m.message_id, messageAudioKey:m=>m.message_id,
+      prepareMessageAudio:m=>calls.push(m.message_id)
+    });
+    run({...message,hidden:true});
+    run({...message,memory_revoked_at:'2026-12-30'});
+    assert.deepEqual(calls, []);
+    run(message);
+    assert.deepEqual(calls, app === emailSource ? [] : ['final']);
+  }
+});
+
+test('stream failure retains the server reason instead of becoming TTS_NOT_DELIVERED', async () => {
+  const h = harness(); const task = h.prepareMessageAudio(h.message); await tick();
+  h.requests[0].send('message.failed', { code: 'TTS_OUTPUT_REVIEW_REQUIRED' });
+  await task.completion;
+  assert.equal(task.error.payload.error.code, 'TTS_OUTPUT_REVIEW_REQUIRED');
+  assert.equal(h.state.audioUrls.size, 0);
 });

@@ -37,6 +37,7 @@ function validateFollowupGrantRequest(raw, { event, now = new Date() } = {}) {
   if (!event || typeof event !== 'object') {
     return { ok: false, errors: [{ field: 'event', reason: '事件不存在' }], value: null };
   }
+  if (event.domain !== undefined && event.domain !== 'REAL_LIFE') errors.push({ field: 'domain', reason: '只有现实事件可开启提醒' });
   if (!event.timezone) errors.push({ field: 'timezone', reason: '事件未确认时区，不调度跟进' });
   if (event.clarification_required === true) errors.push({ field: 'scheduled_at', reason: '事件时间待确认，先补全时间再开启提醒' });
   if (event.status === 'CANCELLED') errors.push({ field: 'status', reason: '已取消的事件不能开启提醒' });

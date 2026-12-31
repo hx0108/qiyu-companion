@@ -9,6 +9,20 @@ const {
 
 const bucket = 'qiyu-1250000000';
 
+test('邮箱私聊和原有媒体使用同一私有桶时不能跨目录读写删除', async () => {
+  const client=callbackClient([]);
+  const email=new TencentCosPrivateMediaStore({client,bucket,emailPrivateReading:true});
+  const original=new TencentCosPrivateMediaStore({client,bucket});
+  const params={assetId:'synthetic',jobId:'job',bytes:Buffer.from('fixture'),mimeType:'audio/mpeg'};
+  const scoped=await email.putAudio(params);
+  const legacy=await original.putAudio(params);
+  assert.equal(scoped.objectKey,'qiyu/email/private-reading/tts/synthetic.mp3');
+  for(const [store,key] of [[email,legacy.objectKey],[original,scoped.objectKey]]) {
+    await assert.rejects(store.readTtsAudio(key),/object key/);
+    await assert.rejects(store.deleteAsset(key),/object key/);
+  }
+});
+
 test('私有 COS 媒体存储将 TTS、ASR 和无正文任务清单隔离到固定前缀', async () => {
   const calls = [];
   const store = new TencentCosPrivateMediaStore({ client: callbackClient(calls), bucket });
@@ -59,3 +73,23 @@ function callbackClient(calls) {
     deleteObject(params, callback) { calls.push({ method: 'deleteObject', params }); callback(null, {}); }
   };
 }
+
+test('COS upload exposes the returned object version when present', async () => {
+ const client = { putObject(_params, callback) { callback(null, { VersionId: 'cos-v1' }); }, getObject() {}, deleteObject() {} };
+ const store = new TencentCosPrivateMediaStore({ client, bucket });
+ const saved = await store.putAudio({ assetId: 'med_1', jobId: 'job_1', bytes: Buffer.from('x'), mimeType: 'audio/mpeg' });
+ assert.equal(saved.objectVersion, 'cos-v1');
+});
+
+test('versioned deletion requires a matching COS version and request receipt', async () => {
+ let response = { VersionId: 'v1', RequestId: 'req1' }, sent;
+ const client = { putObject() {}, getObject() {}, deleteObject(params, callback) { sent = params; callback(null, response); } };
+ const store = new TencentCosPrivateMediaStore({ client, bucket });
+ assert.equal(await store.deleteVersion('qiyu/media/tts/med_1.mp3', 'v1'), 'req1');
+ assert.equal(sent.VersionId, 'v1');
+ response = { VersionId: 'v1' };
+ await assert.rejects(() => store.deleteVersion('qiyu/media/tts/med_1.mp3', 'v1'), /RECEIPT_UNVERIFIED/);
+ response = { VersionId: 'v2', RequestId: 'req2' };
+ await assert.rejects(() => store.deleteVersion('qiyu/media/tts/med_1.mp3', 'v1'), /RECEIPT_UNVERIFIED/);
+ await assert.rejects(() => store.deleteVersion('qiyu/media/tts/med_1.mp3', 'null'), /version/);
+});

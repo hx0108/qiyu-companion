@@ -9,6 +9,32 @@ const { parseDevFlags } = require('../src/development/dev-flags');
 
 const CONTRACT_PATH = path.join(__dirname, '..', '..', '..', 'contracts', 'openapi.yaml');
 
+test('国内会员订单、额度、人工发放及撤销的错误与权限在契约中可识别', () => {
+  const yaml = fs.readFileSync(CONTRACT_PATH, 'utf8');
+  const error = yaml.split(/\r?\n    Error:\r?\n/)[1]?.split(/\r?\n    \S/)[0];
+  const codes = error.match(/code: \{ type: string, enum: \[([^\]]+)\]/)[1].split(/,\s*/);
+  for (const code of ['CN_CHECKOUT_INVALID','CN_PURCHASE_UNAVAILABLE','CN_RECHECK_REQUIRED','CN_ORDER_NOT_FOUND',
+    'CN_PAYMENT_CONFLICT','CN_PAYMENT_DISABLED','CN_QUERY_FAILED','CN_MEMBERSHIP_UNAVAILABLE',
+    'CN_MEMBERSHIP_QUOTA_EXCEEDED','TRIAL_UNAVAILABLE','REVIEWER_AUTH_REQUIRED','PERMISSION_DENIED','DUAL_APPROVAL_REQUIRED']) {
+    assert.ok(codes.includes(code),code);
+  }
+  for (const suffix of ['manual-grant','{subscriptionId}/revoke']) {
+    const route=yaml.split('  /internal/subscriptions/'+suffix+':')[1].split(/\r?\n  \//)[0];
+    assert.match(route,/reviewerBearer/);
+    for (const status of [400,401,403,404,409]) assert.ok(route.includes("'"+status+"':"));
+  }
+});
+
+test('undo-reject exposes the 409 expiry code in its referenced error schema', () => {
+  const yaml = fs.readFileSync(CONTRACT_PATH, 'utf8');
+  const route = yaml.split('  /api/v1/memory-candidates/{candidateId}/undo-reject:')[1]?.split(/\r?\n  \//)[0];
+  assert.ok(route?.includes("409 MEMORY_REJECTION_UNDO_EXPIRED"));
+  assert.ok(route.includes("'409': { $ref: '#/components/responses/Error' }"));
+  const error = yaml.split(/\r?\n    Error:\r?\n/)[1]?.split(/\r?\n    \S/)[0];
+  const codes = error?.match(/code: \{ type: string, enum: \[([^\]]+)\]/)?.[1].split(/,\s*/);
+  assert.ok(codes?.includes('MEMORY_REJECTION_UNDO_EXPIRED'), '409 expiry must be a valid Error.code');
+});
+
 // 零依赖提取 yaml paths 顶层路径键（两空格缩进、以 / 开头）。本合同测试只需要
 // path 清单与每路径的 method 集合，不需要完整 schema 树。
 function documentedPathMethods() {

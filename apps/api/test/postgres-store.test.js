@@ -26,7 +26,7 @@ function fakePool({ rejectConcurrentQueries = false, loadActiveTrial = false, lo
         if (String(sql).endsWith('AS scoped_snapshot')) {
           const notice = { notice_id: '00000000-0000-7000-8000-0000000000a3', account_id: DEVELOPMENT_DATABASE_ACCOUNT_IDS.acct_dev_alice,
             type: 'AI_IDENTITY', notice_version: 'ai_identity_m1.0', state: 'PENDING', displayed_at: null };
-          return { rows: [{ scoped_snapshot: [[notice], ...Array.from({ length: 15 }, () => [])] }] };
+          return { rows: [{ scoped_snapshot: [[notice], ...Array.from({ length: 25 }, () => [])] }] };
         }
         if (String(sql).includes('FROM accounts a JOIN account_interaction_controls')) {
           return { rows: [{
@@ -101,6 +101,22 @@ function fakePool({ rejectConcurrentQueries = false, loadActiveTrial = false, lo
   return { calls, async connect() { return client; } };
 }
 
+test('an in-flight request rolls back if an age review or account closure changed the loaded status', async () => {
+  const pool = fakePool();
+  const client = await pool.connect();
+  const query = client.query.bind(client);
+  client.query = (sql, values) => sql.startsWith('UPDATE accounts SET age_status')
+    ? Promise.resolve({ rowCount: 0, rows: [] })
+    : query(sql, values);
+  const store = new PostgresStore({ pool });
+  const accountId = store.resolveAccountId('acct_dev_alice');
+  await assert.rejects(store.withAccountTransaction(accountId, scoped => {
+    scoped.account(accountId).age_status = 'AGE_PASS';
+  }), { status: 409, code: 'ACCOUNT_STATE_CHANGED' });
+  assert.ok(pool.calls.some(call => call.sql === 'ROLLBACK'));
+  assert.ok(!pool.calls.some(call => call.sql === 'COMMIT'));
+});
+
 test('PostgresStore scopes every request with a local RLS transaction and persists an M1 account transition', async () => {
   const pool = fakePool();
   const store = new PostgresStore({ pool });
@@ -119,10 +135,11 @@ test('PostgresStore scopes every request with a local RLS transaction and persis
   assert.deepEqual(scope.values, [accountId]);
   assert.ok(pool.calls.some((call) => call.sql.startsWith('INSERT INTO accounts')));
   const update = pool.calls.find((call) => call.sql.startsWith('UPDATE accounts SET age_status'));
-  assert.deepEqual(update.values, [accountId, 'AGE_PASS', 'RETENTION_90D', 0, 'OPEN', '{"enabled":true,"quiet_start_hour":23,"quiet_end_hour":8,"timezone_offset_minutes":0}']);
+  assert.deepEqual(update.values, [accountId, 'AGE_PASS', 'RETENTION_90D', 0, 'OPEN', '{"enabled":true,"quiet_start_hour":23,"quiet_end_hour":8,"timezone_offset_minutes":0}', 'AGE_UNVERIFIED', 'OPEN']);
+  assert.match(update.sql, /WHERE account_id = \$1 AND age_status = \$7 AND account_status = \$8/);
   assert.ok(!pool.calls.some((call) => /^UPDATE accounts SET .*automatic_memory_enabled/i.test(call.sql)));
   const controlsUpdate = pool.calls.find((call) => call.sql.startsWith('UPDATE account_interaction_controls SET safety_mode'));
-  assert.deepEqual(controlsUpdate.values, [accountId, 'R0_NORMAL']);
+  assert.deepEqual(controlsUpdate.values, [accountId, 'R0_NORMAL', 'ACTIVE']);
   assert.equal(pool.calls.at(-2).sql, 'COMMIT');
   assert.equal(pool.calls.at(-1).sql, 'RELEASE');
 });
@@ -396,7 +413,7 @@ test('PostgresStore persists scoped TTS job and private-media metadata without e
       job_id: '00000000-0000-7000-8000-0000000000f1', account_id: accountId, character_id: '00000000-0000-7000-8000-0000000000f2', conversation_id: '00000000-0000-7000-8000-0000000000f3', source_message_id: '00000000-0000-7000-8000-0000000000f4', type: 'TTS', state: 'COMPLETED', attempts: 1, provider: 'tencent-tts', provider_request_id: 'tts_req_1', voice_id: 'tencent-standard-101001', voice_version: 'provider-catalog-2026-09', voice_gender: 'female', authorization_record_id: 'tencent-service-entitlement-2026', rights_review_id: 'rights-review-voice-001', rights_review_state: 'APPROVED', tts_text: '一句清洗后的台词。', emotion_category: 'happy', emotion_intensity: 110, emotion_source: 'world_state_mood', tts_speed: 0.2, created_at: '2026-09-03T00:00:00.000Z'
     });
     scoped.mediaAssets.set('00000000-0000-7000-8000-0000000000f5', {
-      asset_id: '00000000-0000-7000-8000-0000000000f5', account_id: accountId, character_id: '00000000-0000-7000-8000-0000000000f2', job_id: '00000000-0000-7000-8000-0000000000f1', type: 'TTS_AUDIO', state: 'AVAILABLE', media_type: 'AUDIO', mime_type: 'audio/mpeg', byte_length: 42, checksum: 'a'.repeat(64), object_key: 'tts/00000000-0000-7000-8000-0000000000f5.mp3', provider: 'tencent-tts', provider_request_id: 'tts_req_1', ai_generated: true, aigc_mark_version: 'not-implemented-development', created_at: '2026-09-03T00:00:00.000Z'
+      asset_id: '00000000-0000-7000-8000-0000000000f5', account_id: accountId, character_id: '00000000-0000-7000-8000-0000000000f2', job_id: '00000000-0000-7000-8000-0000000000f1', type: 'TTS_AUDIO', state: 'AVAILABLE', media_type: 'AUDIO', mime_type: 'audio/mpeg', byte_length: 42, checksum: 'a'.repeat(64), object_key: 'tts/00000000-0000-7000-8000-0000000000f5.mp3', object_version: 'cos-version-1', provider: 'tencent-tts', provider_request_id: 'tts_req_1', ai_generated: true, aigc_mark_version: 'not-implemented-development', created_at: '2026-09-03T00:00:00.000Z'
     });
   });
   const jobInsert = pool.calls.find((call) => call.sql.startsWith('INSERT INTO media_jobs'));
@@ -406,9 +423,9 @@ test('PostgresStore persists scoped TTS job and private-media metadata without e
   assert.deepEqual(jobInsert.values.slice(23, 29), ['tencent-standard-101001', 'provider-catalog-2026-09', 'female', 'tencent-service-entitlement-2026', 'rights-review-voice-001', 'APPROVED']);
   assert.deepEqual(jobInsert.values.slice(29, 34), ['一句清洗后的台词。', 'happy', 110, 'world_state_mood', 0.2]);
   const assetParameters = [...new Set([...assetInsert.sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])))].sort((a, b) => a - b);
-  assert.deepEqual(assetParameters, Array.from({ length: 25 }, (_, index) => index + 1));
-  assert.equal(assetInsert.values.length, 25);
-  assert.deepEqual(assetInsert.values.slice(20), [null, null, null, null, null]);
+  assert.deepEqual(assetParameters, Array.from({ length: 26 }, (_, index) => index + 1));
+  assert.equal(assetInsert.values.length, 26);
+  assert.deepEqual(assetInsert.values.slice(20), [null, null, null, null, null, 'cos-version-1']);
   assert.equal(assetInsert.values.includes('https://'), false);
   assert.equal(assetInsert.values.includes('tts/00000000-0000-7000-8000-0000000000f5.mp3'), true);
 });
@@ -423,12 +440,15 @@ test('PostgresStore updates an existing TTS job with contiguous PostgreSQL param
     job.state = 'RUNNING';
     job.attempts = 1;
     job.entitlement_id = 'trial-entitlement';
+    assert.equal(job.character_version, null);
+    job.character_version = 7;
   });
   const update = pool.calls.find((call) => call.sql.startsWith('UPDATE media_jobs SET'));
   assert.ok(update);
   const parameters = [...new Set([...update.sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])))].sort((a, b) => a - b);
-  assert.deepEqual(parameters, Array.from({ length: 32 }, (_, index) => index + 1));
-  assert.equal(update.values.length, 32);
+  assert.deepEqual(parameters, Array.from({ length: 33 }, (_, index) => index + 1));
+  assert.equal(update.values.length, 33);
+  assert.equal(update.values[32], 7);
   assert.equal(update.values[6], 'trial-entitlement');
   assert.equal(update.values[23], 'female'); // voice_gender 落进 UPDATE（此前缺失即回放复用失效）
 });
@@ -1036,4 +1056,29 @@ test('a valid local development payment callback enters the signed account Postg
   assert.equal(response.status, 200);
   const scope = pool.calls.find((call) => call.sql.includes("set_config('app.account_id'"));
   assert.deepEqual(scope.values, [accountId]);
+});
+
+
+test('transaction rollback compensates external objects and exposes cleanup failure', async () => {
+  const pool = fakePool(); const store = new PostgresStore({ pool });
+  const accountId = store.resolveAccountId('acct_dev_alice'); let cleaned = 0;
+  await assert.rejects(store.withAccountTransaction(accountId, scoped => {
+    scoped.onRollback(() => { cleaned++; });
+    throw Object.assign(new Error('revoked'), { code: 'CHARACTER_SCOPE_CHANGED' });
+  }), { code: 'CHARACTER_SCOPE_CHANGED' });
+  assert.equal(cleaned, 1);
+  await store.withAccountTransaction(accountId, scoped => scoped.onRollback(() => { cleaned++; }));
+  assert.equal(cleaned, 1);
+  await assert.rejects(store.withAccountTransaction(accountId, scoped => {
+    scoped.onRollback(() => { throw new Error('storage unavailable'); });
+    throw Object.assign(new Error('revoked'), { code: 'CHARACTER_SCOPE_CHANGED' });
+  }), { code: 'CHARACTER_SCOPE_CHANGED', rollback_cleanup_failed: true });
+});
+
+
+test('committed callbacks run after releasing the account transaction and never on rollback', async () => {
+ const pool=fakePool(); const store=new PostgresStore({pool}); const id=store.resolveAccountId('acct_dev_alice'); let ran=0;
+ await store.withAccountTransaction(id,s=>s.onCommit(()=>{assert.equal(pool.calls.at(-1).sql,'RELEASE'); assert.equal(pool.calls.at(-2).sql,'COMMIT');ran++;}));
+ await assert.rejects(store.withAccountTransaction(id,s=>{s.onCommit(()=>{ran++;});throw new Error('rollback');}),/rollback/);
+ assert.equal(ran,1);
 });

@@ -19,6 +19,9 @@ test('真实PG原生PCM窄授权：RLS、撤销、年龄、告知、暂停、角
   await pool.query("INSERT INTO characters(character_id,account_id,display_name) VALUES ($1,$2,'原生合成测试')", [characterId, accountId]);
   await pool.query("INSERT INTO conversations(conversation_id,account_id,character_id,retention_expires_at) VALUES ($1,$2,$3,CURRENT_TIMESTAMP+interval '1 day')", [conversationId, accountId, characterId]);
   const snapshot = { accountId, conversationId, characterId, revocationEpoch: 0, characterVersion: 1 };
+  // A timestamp on an obsolete notice must not authorize the microphone.
+  await assert.rejects(store.checkRealtimeAccess(snapshot), {code:'REQUIRED_NOTICE_PENDING'});
+  await pool.query("UPDATE required_notices SET notice_version='ai_identity_m1.0' WHERE notice_id=$1",[noticeId]);
   assert.equal(await store.checkRealtimeAccess(snapshot), true);
   await assert.rejects(store.checkRealtimeAccess({ ...snapshot, accountId: bobId }), { code: 'RESOURCE_NOT_FOUND' });
   const cases = [
@@ -45,4 +48,38 @@ test('真实PG原生PCM窄授权：RLS、撤销、年龄、告知、暂停、角
   samples.sort((a, b) => a - b);
   t.diagnostic(JSON.stringify({ source: 'local-isolated-postgres-not-network-SLA', samples: samples.length, p50_ms: +samples[49].toFixed(2), p95_ms: +samples[94].toFixed(2), max_ms: +samples[99].toFixed(2) }));
   assert.ok(samples.every(Number.isFinite));
+
+  // A second connection changes only a source. No account revocation
+  // epoch or character version changes, and rollback must emit nothing.
+  const notices = [];
+  const unsubscribe = store.subscribeRealtimeRevocations(id => notices.push(id));
+  t.after(unsubscribe);
+  const wait = async condition => {
+    for (let i=0; i<100 && !condition(); i++) await new Promise(resolve => setTimeout(resolve,20));
+    assert.ok(condition());
+  };
+  await wait(() => store.memoryListenerReady);
+  const current = await store.withAccountTransaction(accountId,s => s.account(accountId).realtime_context_version);
+  const stamped = {...snapshot,realtimeContextVersion:current};
+  assert.equal(await store.checkRealtimeAccess(stamped),true);
+  const messageId = randomUUID();
+  await pool.query(`INSERT INTO messages(message_id,conversation_id,actor,content_ciphertext,retention_expires_at)
+    VALUES ($1,$2,'USER',convert_to('合成','UTF8'),now()+interval '1 day')`,[messageId,conversationId]);
+  const writer = await pool.connect();
+  try {
+    await writer.query('BEGIN');
+    await writer.query('UPDATE messages SET memory_revoked_at=now() WHERE message_id=$1',[messageId]);
+    await writer.query('ROLLBACK');
+    assert.equal(await store.checkRealtimeAccess(stamped),true);
+    assert.deepEqual(notices,[]);
+    await writer.query('UPDATE messages SET memory_revoked_at=now() WHERE message_id=$1',[messageId]);
+    await wait(() => notices.length>0);
+    assert.deepEqual(notices,[accountId]);
+    await assert.rejects(store.checkRealtimeAccess(stamped),{code:'REALTIME_CONTEXT_CHANGED'});
+  } finally {writer.release();}
+  await pool.query("INSERT INTO required_notices(account_id,type,notice_version,state,displayed_at) VALUES ($1,'AI_IDENTITY','ai_identity_m1.0','DISPLAYED',now())",[bobId]);
+  await store.withAccountTransaction(bobId,async scoped => {
+    const rows = await scoped.client.query('SELECT 1 FROM memory_context_versions WHERE account_id=$1',[accountId]);
+    assert.equal(rows.rowCount,0);
+  });
 });

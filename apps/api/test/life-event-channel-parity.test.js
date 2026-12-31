@@ -92,12 +92,22 @@ test('三通道提取一致性：channel-replay 10 条剧本逐条奇偶（canon
   for (let i = 0; i < 30; i += 1) {
     const outcome = await runNextLifeEventExtractionJob({ store, extractionGenerator: mockLifeEventExtractor });
     assert.notEqual(outcome.state, 'FAILED', `提取任务失败：${outcome.last_error ?? ''}`);
-    if (outcome.state === 'COMPLETED') candidatesByJob.set(outcome.job_id, (outcome.candidates ?? []).map(canonical));
+    if (outcome.state === 'COMPLETED') {
+      const job = store.lifeEventExtractionJobs.get(outcome.job_id);
+      const rows = outcome.candidate_ids.map(id => {
+        const item = store.candidates.get(id);
+        assert.equal(item.source_message_id, job.message_id);
+        assert.equal(item.type, 'life_event');
+        return canonical(item.normalized_value);
+      });
+      candidatesByJob.set(outcome.job_id, rows);
+    }
     else if (outcome.state === 'CANCELLED') candidatesByJob.set(outcome.job_id, []);
     else break;
   }
   // 30 个任务分属 10 个剧本（同一剧本三通道的消息在 store 顺序相邻）。
-  const jobsByChannelOrder = [...store.lifeEventExtractionJobs.values()].sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.job_id < b.job_id ? -1 : 1));
+  const jobsByChannelOrder = [...store.lifeEventExtractionJobs.values()];
+  assert.equal(candidatesByJob.size, 30);
   // 按入队顺序每 3 个为一组（plain/sse/call），组内两两比较。
   for (let caseIndex = 0; caseIndex < REPLAY_CASES.length; caseIndex += 1) {
     const group = jobsByChannelOrder.slice(caseIndex * 3, caseIndex * 3 + 3);
@@ -107,6 +117,8 @@ test('三通道提取一致性：channel-replay 10 条剧本逐条奇偶（canon
     const sse = candidatesByJob.get(group.find((job) => channelOfJob.get(job.job_id) === 'sse').job_id);
     const call = candidatesByJob.get(group.find((job) => channelOfJob.get(job.job_id) === 'call').job_id);
     const caseId = REPLAY_CASES[caseIndex].case_id;
+    const expected = mockLifeEventExtractor({text: REPLAY_CASES[caseIndex].turns[0]}).candidates.length;
+    assert.equal(plain.length, expected, `${caseId} 实际入库数量应与确定性提取器一致`);
     assert.equal(plain.length, sse.length, `${caseId} 非流式与 SSE 候选数一致`);
     assert.equal(plain.length, call.length, `${caseId} 非流式与通话候选数一致`);
     for (let i = 0; i < plain.length; i += 1) {
@@ -114,4 +126,5 @@ test('三通道提取一致性：channel-replay 10 条剧本逐条奇偶（canon
       assert.equal(plain[i], call[i], `${caseId} 第 ${i + 1} 个候选非流式=通话`);
     }
   }
+  assert.ok([...candidatesByJob.values()].some(rows => rows.length > 0), '剧本须包含实际生成候选的正例');
 });

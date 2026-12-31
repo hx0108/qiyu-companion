@@ -1,5 +1,7 @@
 # Design QA — 杏桃微光
 
+2026-12-31 · [双站图集](docs/screenshots/README.md)记录中文、阿语和英语三组场景。下文按原版本保留，新的验证范围见[本次验证](docs/verification-2026-12-31.md)。
+
 ## 当前入口（2026-10-22）
 
 当前视觉规范见 [DESIGN.md](DESIGN.md)，实现为 `apps/web` v32。旧记录中的“当前/本轮”仅指其当时日期，不再覆盖后续用户确认的文案、四步档案、通知归属、设置排版和三点菜单修复。
@@ -65,7 +67,7 @@ final result: passed for measured local reference fidelity; full-device and acce
 
 ## 历史记录 — 栖语一体化底部导航与图标
 
-- Source visual truth: `C:\Users\ASUS\AppData\Local\Temp\codex-clipboard-8e4b7375-cf4c-4e31-8c39-a0853ad477cf.jpg`（Today AI 参考）与 `C:\Users\ASUS\AppData\Local\Temp\codex-clipboard-a9009c99-e682-49a6-bdb6-ddf5858be1c0.jpg`（栖语改造前界面）。
+历史参考为 Today AI 和改造前的栖语界面，原始图片保留在本机。
 - Implementation: `http://127.0.0.1:3000/`。
 - Implementation screenshot: Codex in-app Browser tab 1 current-turn capture（已在验收界面显示；浏览器通道未提供磁盘导出路径）。
 - Viewport: browser 639 × 668 CSS px，device shell 393 × 668 CSS px，app screen 393 × 640 CSS px，devicePixelRatio 1.25。

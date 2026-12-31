@@ -1,0 +1,6 @@
+.attachment-strip{display:flex;gap:8px;overflow-x:auto;max-width:100%;padding:8px;border-radius:18px;background:var(--surface,#fffaf5)}
+.attachment-tile,.attachment-sent{position:relative;display:inline-block;flex:none}
+.attachment-tile img{width:64px;height:64px;display:block;object-fit:cover;border-radius:12px}
+.attachment-cross{position:absolute;top:0;right:0;width:44px;height:44px;display:flex;align-items:flex-start;justify-content:flex-end;padding:2px 4px;background:transparent;border:0;color:transparent;cursor:pointer}
+.attachment-cross::after{content:"×";position:absolute;top:2px;right:2px;width:22px;height:22px;border-radius:50%;background:#352a25;color:white;font:18px/22px sans-serif;text-align:center}
+.night .attachment-strip{background:#332c29}

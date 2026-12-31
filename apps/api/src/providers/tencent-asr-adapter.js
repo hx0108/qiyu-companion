@@ -22,14 +22,14 @@ class TencentAsrAdapter {
     this.engineModelType = engineModelType;
   }
 
-  async transcribe({ bytes, mimeType } = {}) {
+  async transcribe({ bytes, mimeType, signal } = {}) {
     if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_ASR_AUDIO_BYTES) {
       throw new TencentProviderError('TENCENT_ASR_AUDIO_INVALID', `语音文件必须为 1-${MAX_ASR_AUDIO_BYTES} 字节`, 400);
     }
     const voiceFormat = VOICE_FORMATS[mimeType];
     if (!voiceFormat) throw new TencentProviderError('TENCENT_ASR_AUDIO_FORMAT_INVALID', '语音文件格式不受支持', 400);
     const response = await this.client.request({
-      service: 'asr', action: 'SentenceRecognition', version: ASR_VERSION,
+      service: 'asr', action: 'SentenceRecognition', version: ASR_VERSION, signal,
       body: {
         EngSerViceType: this.engineModelType, SourceType: 1, VoiceFormat: voiceFormat,
         Data: bytes.toString('base64'), DataLen: bytes.length, WordInfo: 0,
@@ -39,7 +39,11 @@ class TencentAsrAdapter {
     if (!nonBlank(response.Result) || !nonBlank(response.RequestId)) {
       throw new TencentProviderError('TENCENT_ASR_RESPONSE_INVALID', '腾讯云 ASR 未返回可用转写', 502);
     }
-    return assertAdapterResult('ASR', { text: response.Result.trim(), providerRequestId: response.RequestId });
+    const result = { text: response.Result.trim(), providerRequestId: response.RequestId };
+    if (Number.isSafeInteger(response.AudioDuration) && response.AudioDuration > 0) {
+      result.duration_seconds = response.AudioDuration / 1000;
+    }
+    return assertAdapterResult('ASR', result);
   }
 }
 

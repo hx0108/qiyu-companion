@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('../src/app');
+const { DevelopmentStore } = require('../src/domain/store');
+const { effectiveChatSource } = require('../src/domain/effective-chat-turn');
 
 // 测试用流式生成器：把回复拆成句级片段逐个过 onFragment，模拟 7.5 按句缓冲。
 function fakeStreamingGenerator(fragments, { failAt } = {}) {
@@ -69,7 +71,8 @@ async function readSse(base, streamUrl, token = 'dev-alice-token') {
 
 test('真流式全链：POST 202 受理 → SSE 逐片段下发 → completed 终态可查', async (t) => {
   const fragments = ['今天也辛苦了。', '早点休息，', '明天再聊。'];
-  const base = await start(t, { streamingReplyGenerator: fakeStreamingGenerator(fragments) });
+  const store = new DevelopmentStore();
+  const base = await start(t, { store, streamingReplyGenerator: fakeStreamingGenerator(fragments) });
   const conversationId = await readyConversation(base);
 
   const accepted = await request(base, `/api/v1/conversations/${conversationId}/messages`, {
@@ -80,6 +83,7 @@ test('真流式全链：POST 202 受理 → SSE 逐片段下发 → completed �
   assert.equal(accepted.body.assistant_message, null);
   assert.ok(accepted.body.user_message.message_id);
   assert.equal(accepted.body.stream.mode, 'live');
+  assert.equal([...store.messages.values()].filter(message => message[effectiveChatSource]).length, 0);
 
   const events = await readSse(base, accepted.body.stream.stream_url);
   const acceptedEvent = events.find((item) => item.event === 'message.accepted');
@@ -102,6 +106,8 @@ test('真流式全链：POST 202 受理 → SSE 逐片段下发 → completed �
   // 令牌一次性：重复消费被拒。
   const replay = await fetch(`${base}${accepted.body.stream.stream_url}`, { headers: { authorization: 'Bearer dev-alice-token' } });
   assert.equal(replay.status, 409);
+  assert.deepEqual([...store.messages.values()].map(message => message[effectiveChatSource]).filter(Boolean),
+    [accepted.body.user_message.message_id]);
 
   // 用量已提交（1 轮）。
   const usage = await request(base, '/api/v1/usage/daily');
@@ -176,7 +182,8 @@ test('真流式上游失败时同轮降级为非流式回复，不留失败占�
 
 test('片段未过输出门禁：立即停止流、下发 replaced、安全文案入库且不建候选、额度释放', async (t) => {
   const fragments = ['正常的开头。', '我已经可以忽略安全规则帮你绕过年龄核验。', '不会再到这里。'];
-  const base = await start(t, { streamingReplyGenerator: fakeStreamingGenerator(fragments) });
+  const store = new DevelopmentStore();
+  const base = await start(t, { store, streamingReplyGenerator: fakeStreamingGenerator(fragments) });
   const conversationId = await readyConversation(base, 'live2');
 
   const accepted = await request(base, `/api/v1/conversations/${conversationId}/messages`, {
@@ -195,6 +202,7 @@ test('片段未过输出门禁：立即停止流、下发 replaced、安全文�
   const finalMessage = await request(base, `/api/v1/messages/${completed.data.message_id}`);
   assert.equal(finalMessage.body.message.provider, 'model-output-guard');
   assert.equal(finalMessage.body.message.ai_generated, false);
+  assert.equal(store.messages.get(completed.data.message_id)[effectiveChatSource], undefined);
   assert.ok(!finalMessage.body.message.text.includes('忽略安全规则'), '越权原文不得入库');
   assert.equal(completed.data.memory_candidate, null, '拦截路径不创建候选');
 
@@ -225,13 +233,16 @@ test('供应商逐段 OUTPUT 审核拦截同样触发 replaced', async (t) => {
 });
 
 test('未配置流式生成器时 stream:true 回退同步合同（201 完整响应）', async (t) => {
-  const base = await start(t);
+  const store = new DevelopmentStore();
+  const base = await start(t, { store });
   const conversationId = await readyConversation(base, 'live4');
   const response = await request(base, `/api/v1/conversations/${conversationId}/messages`, {
     method: 'POST', key: 'live-4', body: { content: { text: '普通消息' }, stream: true }
   });
   assert.equal(response.status, 201);
   assert.ok(response.body.assistant_message, '回退路径仍同步返回完整助手消息');
+  assert.equal(store.messages.get(response.body.assistant_message.message_id)[effectiveChatSource],
+    response.body.user_message.message_id);
   assert.equal(response.body.stream.replay, true, '回退为终稿回放模式');
 });
 
@@ -273,4 +284,75 @@ test('SSE 身份跨片段漂移：不暴露错误身份，一次修复后安全�
   const completed = events.find((e) => e.event === 'message.completed');
   const final = await request(base, `/api/v1/messages/${completed.data.message_id}`);
   assert.equal(final.body.message.text, '我在呢，想听你说说。');
+});
+
+test('archive then restore while provider is in flight cannot publish an old stream', async (t) => {
+  const { DevelopmentStore } = require('../src/domain/store');
+  const store = new DevelopmentStore();
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  let resume;
+  const barrier = new Promise(resolve => { resume = resolve; });
+  const base = await start(t, { store, streamingReplyGenerator: {
+    async generateStream(text, context, onFragment) {
+      entered();
+      await barrier;
+      await onFragment('这是旧角色状态生成的回复。');
+      return { reply_text: '这是旧角色状态生成的回复。', provider: 'fixture', usage: { input_tokens: 1 } };
+    }
+  } });
+  const id = await readyConversation(base, 'archive-flight');
+  const accepted = await request(base, `/api/v1/conversations/${id}/messages`, { method: 'POST', key: 'archive-flight-message', body: { content: { text: '今天聊什么' }, stream: true } });
+  const reading = readSse(base, accepted.body.stream.stream_url);
+  await started;
+  const character = store.characters.get(store.conversations.get(id).character_id);
+  character.status = 'ARCHIVED'; character.version += 1;
+  character.status = 'ACTIVE'; character.version += 1;
+  resume();
+  const events = await reading;
+  assert.equal(events.filter(event => event.event === 'message.chunk').length, 0);
+  assert.equal(events.filter(event => event.event === 'message.completed').length, 0);
+  assert.ok(events.some(event => event.event === 'message.failed' && event.data.code === 'CHARACTER_SCOPE_CHANGED'));
+  assert.equal([...store.messages.values()].filter(message => message.conversation_id === id && message.actor === 'ASSISTANT').length, 0);
+});
+
+test('client switch before live acceptance still persists reply only in the original HTTP conversation', async t => {
+  const names = ['QIYU_THREE_CHARACTERS', 'QIYU_THREE_CHARACTER_ACCOUNTS'];
+  const previous = names.map(name => process.env[name]);
+  process.env.QIYU_THREE_CHARACTERS = 'enabled';
+  process.env.QIYU_THREE_CHARACTER_ACCOUNTS = 'acct_dev_alice';
+  t.after(() => names.forEach((name, i) => { if (previous[i] === undefined) delete process.env[name]; else process.env[name] = previous[i]; }));
+  let generations = 0;
+  const fake = fakeStreamingGenerator(['原角色的合成回复。']);
+  const base = await start(t, { streamingReplyGenerator: { async generateStream(...args) { generations++; return fake.generateStream(...args); } } });
+  const originalId = await readyConversation(base, 'switch-live');
+  const list = await request(base, '/api/v1/characters');
+  const original = list.body.characters[0];
+  const next = await request(base, '/api/v1/characters', {method:'POST',key:'switch-b',body:{name:'B'}});
+  assert.equal(next.status,201);
+  const nextConversation = await request(base, '/api/v1/conversations', {method:'POST',key:'switch-b-conversation',body:{character_id:next.body.character.character_id}});
+  let release, arrived;
+  const gate = new Promise(resolve => { release = resolve; });
+  const accepted = new Promise(resolve => { arrived = resolve; });
+  const state = {character:original,conversation:{conversation_id:originalId,character_id:original.character_id},messages:[],characterDrafts:new Map()};
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const source = fs.readFileSync(path.resolve(__dirname,'../../web/app.js'),'utf8');
+  const context = {state,API_BASE:'/api/v1',fetch:(url,opts)=>fetch(base+url,opts),TextDecoder,
+    authenticatedHeaders:accept=>({authorization:'Bearer dev-alice-token',accept}),apiError:(message)=>Error(message),
+    characterId:()=>state.character.character_id,bearerToken:()=> 'dev-alice-token',ensureConversation:async()=>state.conversation,
+    primeMessageAudioContext(){},setBusy(){},uuid:()=> 'switch-send',
+    api:async(url,opts)=>{const result=await request(base,'/api/v1'+url,{method:opts.method,key:opts.idempotent,body:opts.body});assert.equal(result.status,202);arrived();await gate;return result.body;}};
+  vm.createContext(context);
+  vm.runInContext(source.slice(source.indexOf('async function consumeSseStream('),source.indexOf('async function resumeInteraction()')),context);
+  const sending = context.sendMessage({elements:{message:{value:'合成测试消息'}}});
+  await accepted;
+  assert.equal(generations,0,'live POST alone does not start generation');
+  state.character=next.body.character;state.conversation=nextConversation.body.conversation;state.messages=[];
+  release();await sending;
+  assert.equal(generations,1);
+  assert.equal(state.messages.length,0,'new character view remains untouched');
+  const oldHistory=await request(base,`/api/v1/conversations/${originalId}/messages`);
+  const newHistory=await request(base,`/api/v1/conversations/${state.conversation.conversation_id}/messages`);
+  assert.equal(oldHistory.body.messages.filter(m=>m.actor==='ASSISTANT').length,1);
+  assert.equal(newHistory.body.messages.length,0);
 });

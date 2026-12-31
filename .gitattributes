@@ -4,6 +4,15 @@
 *.sh text eol=lf
 *.sql text eol=lf
 *.ps1 text eol=crlf
+*.cmd text eol=crlf
 *.png binary
 *.jpg binary
 *.ipynb binary
+
+# The offline builder verifies these inputs byte-for-byte.
+apps/api/src/domain/story-v2/*.mjs text eol=lf
+apps/api/src/providers/email-story-provider.mjs text eol=lf
+apps/api/test/fixtures/email-143/** -text
+deploy/email-pilot/chat-attachments.css -text whitespace=cr-at-eol
+*.webp binary
+*.jpeg binary

@@ -163,7 +163,7 @@ test('A1 HTTP：confirm 幂等重放（同 idempotency-key 返回同一结果，
   assert.equal(list.events.length, 1);
 });
 
-test('A1 HTTP：跨账户 404（bob 看不到 alice 的事件），memory-references 关闭即不存在', async (t) => {
+test('A1 HTTP：跨账户事件和回复均为 404，本人未注入事件的回复返回空引用', async (t) => {
   const server = await startServer();
   t.after(() => new Promise((resolve) => { server.app.closeAllConnections(); server.app.close(resolve); }));
   const candidate = await sendAndExtract(server);
@@ -177,10 +177,14 @@ test('A1 HTTP：跨账户 404（bob 看不到 alice 的事件），memory-refere
   assert.equal(crossAccount.status, 404);
   assert.equal((await crossAccount.json()).error.code, 'RESOURCE_NOT_FOUND');
 
-  // 事件尚未注入过消息 → memory-references 查无记录（404），这是正常态。
+  // 当前事件不能倒填到旧回复里。
   const assistantMessages = [...server.store.messages.values()].filter((message) => message.actor === 'ASSISTANT' && message.provider === 'mock');
   const refResponse = await fetch(`${server.base}/api/v1/messages/${assistantMessages[0].message_id}/memory-references`, { headers: server.headers });
-  assert.equal(refResponse.status, 404);
+  assert.equal(refResponse.status, 200);
+  assert.deepEqual((await refResponse.json()).references, []);
+  const denied = await fetch(refResponse.url, { headers: { authorization: 'Bearer dev-bob-token' } });
+  assert.equal(denied.status,404);
+  assert.equal((await denied.json()).error.code,'RESOURCE_NOT_FOUND');
 });
 
 test('A1 HTTP：MEMORY_REFERENCES 单独关闭时 life-events 路由仍可用，引用路由不存在', async (t) => {

@@ -10,7 +10,8 @@ const SERVICES = Object.freeze({
   hunyuan: 'hunyuan.tencentcloudapi.com',
   // 混元生图 3.0（产品 1668）：旧 hunyuan:SubmitHunyuanImageJob 已于 2026-06-22 下线。
   aiart: 'aiart.tencentcloudapi.com',
-  sms: 'sms.tencentcloudapi.com'
+  sms: 'sms.tencentcloudapi.com',
+  ses: 'ses.tencentcloudapi.com'
 });
 
 class TencentProviderError extends Error {
@@ -38,7 +39,7 @@ class TencentTc3Client {
     this.now = now;
   }
 
-  async request({ service, action, version, body }) {
+  async request({ service, action, version, body, signal }) {
     const host = SERVICES[service];
     if (!host) throw new TencentProviderError('TENCENT_SERVICE_NOT_ALLOWED', '腾讯云服务未在本适配器中允许', 500);
     if (!nonBlank(action) || !nonBlank(version) || !body || typeof body !== 'object' || Array.isArray(body)) {
@@ -49,6 +50,9 @@ class TencentTc3Client {
     const payload = JSON.stringify(body);
     const signed = signature({ secretId: this.secretId, secretKey: this.secretKey, host, service, action, version, region: this.region, timestamp, date, payload });
     const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (signal?.aborted) throw new TencentProviderError('TENCENT_ABORTED', '请求已取消', 499, {}, false);
+    signal?.addEventListener('abort', cancel, { once: true });
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const response = await this.fetchImpl(`https://${host}`, {
@@ -72,10 +76,14 @@ class TencentTc3Client {
       return result;
     } catch (error) {
       if (error instanceof TencentProviderError) throw error;
-      if (error && error.name === 'AbortError') throw new TencentProviderError('TENCENT_TIMEOUT', '腾讯云服务响应超时', 502, {}, true);
+      if (error && error.name === 'AbortError') {
+        if (signal?.aborted) throw new TencentProviderError('TENCENT_ABORTED', '请求已取消', 499, {}, false);
+        throw new TencentProviderError('TENCENT_TIMEOUT', '腾讯云服务响应超时', 502, {}, true);
+      }
       throw new TencentProviderError('TENCENT_NETWORK_ERROR', '腾讯云服务网络请求失败，请稍后重试', 502, {}, true);
     } finally {
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', cancel);
     }
   }
 }

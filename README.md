@@ -1,75 +1,78 @@
-# 栖语 · AI 陪伴
+# 栖语 · Qiyu & Samarna
 
-一段由用户掌控、可以查看、修正和延续的角色关系。
+栖语是一款面向成年人的 AI 陪伴产品。你可以从一次散步聊起，把约定留在回忆里，或和同一个角色走进雨夜的书店，一起决定故事的结局。
 
-栖语面向成年用户，支持单角色陪伴和小客厅多人聊天，提供文字交流、语音陪伴、确认式关系记忆、人格版本与数据控制。界面采用已定版的「晨光相簿」：温暖、安静、克制，四个入口为「此刻、陪伴、回忆、我的」。
+[打开国内版](https://qiyu.qualisense.top/api/email-pilot/) · [سَمَرنا بالعربية](https://me.qualisense.top:18443/ar) · [Samarna in English](https://me.qualisense.top:18443/en) · [全部 27 张截图](docs/screenshots/README.md) · [开发文档](docs/README.md)
 
-[打开栖语](https://qiyu.qualisense.top/api/email-pilot/app/) · [当前状态](development/CURRENT_PRODUCT_STATUS.md) · [文档导航](docs/README.md) · [设计规范](DESIGN.md)
+## 国内版 · 栖语
 
-> 当前处于测试阶段，不是正式公开运营。线上邮箱入口与本地邀请演示分别运行；本仓库不提供可用凭据。不接真实支付或第三方增强年龄核验，不以工程测试代替法律意见、长期用户效果或全设备验收。
+「此刻」汇集今天的约定和聊天入口。在「陪伴」里和一个角色对话，也可以邀请两位角色到小客厅。剧场里有三部可选故事，剧情存档和日常回忆分开管理。
 
-## 产品界面
+| 此刻 | 陪伴 | 栖语剧场 |
+| :---: | :---: | :---: |
+| <a href="docs/screenshots/cn/home.png"><img src="docs/screenshots/cn/home.png" width="252" alt="国内版 · 栖语 · 此刻"></a> | <a href="docs/screenshots/cn/chat.png"><img src="docs/screenshots/cn/chat.png" width="252" alt="国内版 · 栖语 · 陪伴"></a> | <a href="docs/screenshots/cn/shelf.png"><img src="docs/screenshots/cn/shelf.png" width="252" alt="国内版 · 栖语 · 栖语剧场"></a> |
 
-以下六张图来自「晨光相簿」前端的本地渲染，使用合成角色与对话。[截图说明](docs/screenshots/README.md)
+[小客厅](docs/screenshots/cn/room.png) · [雨夜书店第一幕](docs/screenshots/cn/play.png) · [回忆时间线](docs/screenshots/cn/memory.png) · [夜间陪伴](docs/screenshots/cn/night.png) · [国内版图集](docs/screenshots/README.md#cn)
 
-| 此刻 | 陪伴 | 回忆 |
+## 中东版 · Samarna / سَمَرنا
+
+首站面向沙特，提供阿拉伯语与英语。两种语言分别采用从右向左和从左向右的布局。可以和角色私聊，也可以进入星图或书店的故事，在暂停后从回顾页继续。
+
+| 欢迎页 | 私聊 | 故事书架 |
+| :---: | :---: | :---: |
+| <a href="docs/screenshots/sa-ar/welcome.png"><img src="docs/screenshots/sa-ar/welcome.png" width="252" alt="中东版 · سَمَرنا · العربية · 欢迎页"></a> | <a href="docs/screenshots/sa-ar/chat.png"><img src="docs/screenshots/sa-ar/chat.png" width="252" alt="中东版 · سَمَرنا · العربية · 私聊"></a> | <a href="docs/screenshots/sa-ar/shelf.png"><img src="docs/screenshots/sa-ar/shelf.png" width="252" alt="中东版 · سَمَرنا · العربية · 故事书架"></a> |
+
+| Welcome | Star Atlas · Scene 1 | Recap |
+| :---: | :---: | :---: |
+| <a href="docs/screenshots/sa-en/welcome.png"><img src="docs/screenshots/sa-en/welcome.png" width="252" alt="中东版 · Samarna · English · Welcome"></a> | <a href="docs/screenshots/sa-en/play.png"><img src="docs/screenshots/sa-en/play.png" width="252" alt="中东版 · Samarna · English · Star Atlas · Scene 1"></a> | <a href="docs/screenshots/sa-en/recap.png"><img src="docs/screenshots/sa-en/recap.png" width="252" alt="中东版 · Samarna · English · Recap"></a> |
+
+[阿语图集](docs/screenshots/README.md#sa-ar) · [English gallery](docs/screenshots/README.md#sa-en) · [沙特站工程说明](markets/me-sa/README.md)
+
+> 截图取自本机运行的发布包，使用合成账号和对话。仓库包含开发中的功能。国内月卡和支付相关代码处于验证阶段，未在本轮开通真实收款。版本范围见[当前产品状态](development/CURRENT_PRODUCT_STATUS.md)。
+
+## 两个版本如何处理记忆和隐私
+
+| 能力 | 国内邮箱站 | 沙特站 |
 | --- | --- | --- |
-| <img src="docs/screenshots/morning-album/home.png" alt="此刻的约定与四个快捷入口" width="250"> | <img src="docs/screenshots/morning-album/chat.png" alt="知秋的陪伴对话" width="250"> | <img src="docs/screenshots/morning-album/memory.png" alt="约定与回忆时间线" width="250"> |
+| 日常陪伴 | 角色创建、试聊、小客厅、文字与按权限开放的语音能力 | 阿英双语私聊，可切换语言和管理聊天偏好 |
+| 记忆 | 支持确认、修订和删除。自动记忆需要主动开启，受范围限制 | 按本站用途同意和用户确认管理偏好，可查看和移除 |
+| 剧场 | 雨夜书店、无人岛、重新相识三个故事 | 星图与书店两部双语故事 |
+| 用户控制 | 记忆来源、删除影响预览、数据导出和保留周期 | 快捷隐藏、后台保护、重新验证与用途撤回 |
 
-| 我的 | 小客厅 | 陪伴 · 夜间 |
-| --- | --- | --- |
-| <img src="docs/screenshots/morning-album/profile.png" alt="角色与陪伴设置" width="250"> | <img src="docs/screenshots/morning-album/room.png" alt="与两位角色在小客厅聊天" width="250"> | <img src="docs/screenshots/morning-album/chat-night.png" alt="夜间主题对话" width="250"> |
+登录、私聊和剧场分别检查资格与授权。两站的账户、存档、用量和数据规则各自独立。模型不会直接决定权限、记账或删除结果。
 
-## 当前能力
+## 本机体验
 
-- 角色与人格：单选模板、角色形象、四步档案、偏好、变化记录、反馈；历史回退从服务端快照创建新生效版本，保留历史与乐观锁。
-- 陪伴：文字/SSE、语音转写回填、消息朗读、受控实时语音、情境图片链路；可用性由服务端配置和账户权限决定。
-- 小客厅支持多角色文字聊天、逐条朗读与房间语音通话。七天完整体验期间，角色语音、语音输入与语音通话按试用权益提供。
-- 关系连续性：候选记忆由用户确认后才生效；可查看来源、纠正、撤销；生活事件、许可内跟进、共同计划和成果卡片受确定性权限控制。
-- 用户控制：站内通知、静默时间、暂停、数据导出、保留周期、删除与注销；数据权利不依附订阅权益。
+需要 Node.js 22.16 或更高版本。在仓库根目录选择一组命令执行。两条路径均使用本机合成数据，无需配置供应商密钥。
 
-默认本地运行使用内存与 Mock。显式配置可接 PostgreSQL、Qwen、腾讯云媒体/审核与火山实时语音适配器；有代码不等于供应商、效果、运营或合规门禁已经通过。详细范围见[当前状态](development/CURRENT_PRODUCT_STATUS.md)。
-
-## 本地运行
-
-需要 Node.js 22+；首次安装依赖：
+### 国内邀请演示
 
 ```powershell
 cd apps/api
 npm ci
-npm start
+node scripts/start-apricot-preview.js
 ```
 
-打开 `http://127.0.0.1:3000/`，按告知、年龄声明、角色创建进入产品。默认没有真实模型、语音外呼或支付。
+打开 [127.0.0.1:4314](http://127.0.0.1:4314/)。演示会创建一次性角色，退出后内存数据重置。浏览器里的国内邮箱站使用[独立入口](development/.email-release/candidate/apps/web/app.js)，两者的页面和登录流程有差异。
 
-直接查看已创建合成角色的杏桃界面：
+### Samarna 双语剧场
 
 ```powershell
-node apps/api/scripts/start-apricot-preview.js
+cd markets/me-sa
+npm ci
+node checks/story-local.mjs
 ```
 
-打开 `http://127.0.0.1:4314/`。它需要进程持续运行；内存数据在退出后重置。`127.0.0.1` 只指访问设备本机，不是可对外分享的线上地址。
+在本机打开终端打印的回环地址。需要自动查看阿语、英语及存档恢复流程时，先关闭上面的预览进程，再在同一目录运行 `node qa/story-browser.mjs --showcase`。浏览器脚本使用已安装的 Chrome。
 
-## 开发、验证与部署
+## 开发导航
 
-```powershell
-cd apps/api
-npm test
-npm run test:e2e-browser
-node scripts/verify-chat-menu-layout.js
-node scripts/capture-product-screenshots.js
-```
-
-浏览器脚本使用隔离的 Microsoft Edge 和本地合成服务。PostgreSQL 回归需专属测试库；缺少环境会明确跳过，不算通过。截图默认输出到 Git 忽略的 `output/playwright/`；检查后加 `--publish` 更新仓库截图。
-
-| 入口 | 内容 |
+| 方向 | 入口 |
 | --- | --- |
-| [PRD](栖语PRD_v1.3.md) / [技术设计](栖语技术设计文档_v1.md) | 产品目标、当前封测增量、公开 V1 门禁与系统约束 |
-| [API](apps/api/README.md) / [Web](apps/web/README.md) / [OpenAPI](contracts/openapi.yaml) | 运行、同源接口、真实状态边界 |
-| [数据库](infra/postgres/README.md) / [部署](deploy/README.md) / [运维](development/OPERATIONS_RUNBOOK.md) | 迁移、RLS、备份与回滚、故障排查 |
-| [评测](development/eval/EVAL_BASELINE.md) / [历史验证（10 月）](development/eval/github-sync-2026-10-22.md) | 命令、实跑结果、跳过项与未验证项 |
-| [设计规范](DESIGN.md) / [视觉 QA](design-qa.md) | 当前设计规则、页面归属与全状态检查 |
+| 产品设计 | [国内 PRD](栖语PRD_v1.3.md) · [中东 PRD](栖语海外版_中东优先_PRD_v0.3.md) · [角色创建与试聊](docs/角色创建与试聊_V3/PRD.md) · [设计规范](DESIGN.md) |
+| 国内服务 | [API](apps/api/README.md) · [Web](apps/web/README.md) · [OpenAPI](contracts/openapi.yaml) · [数据库迁移](infra/postgres/migrations/) |
+| 剧情演绎 | [国内版](docs/剧情演绎_V1/国内版_PRD.md) · [中东版](docs/剧情演绎_V1/中东版_PRD.md) · [双语界面](markets/me-sa/web/) |
+| 鸿蒙体验工程 | [栖语](apps/harmonyos/README.md) · [Samarna](markets/me-sa/harmonyos/README.md) |
+| 质量与版本 | [当前状态](development/CURRENT_PRODUCT_STATUS.md) · [本次验证](docs/verification-2026-12-31.md) · [截图清单](docs/screenshots/gallery.json) · [CI](.github/workflows/ci.yml) |
 
-## 贡献与发布边界
-
-不提交 `.env`、邀请码、会话令牌、供应商密钥、真实用户数据、数据库备份或原始调试输出。历史原型和按日期命名的报告保留其原始证据范围，不作为当前视觉或运行状态。正式生产启动保护仍保留，不能通过关闭审核或修改环境名来冒充验收完成。
+请勿提交本地环境文件、验证码、签名材料、真实聊天、数据库备份或原始运行回执。仓库中的部署模板需要按目标环境单独审核。已有数据的数据库应核对迁移历史，保留撤回记录和用量账本。

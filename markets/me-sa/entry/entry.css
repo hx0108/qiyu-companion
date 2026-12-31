@@ -1,0 +1,52 @@
+*{box-sizing:border-box}
+:root{color:#123e37;background:#fff0d8;font:17px/1.55 Georgia,"Times New Roman",serif}
+:lang(ar){font-family:"Traditional Arabic","Times New Roman",serif}
+body,h1,p,figure{margin:0}
+main{position:relative;isolation:isolate;display:flex;min-height:100vh;min-height:100svh;flex-direction:column;overflow:hidden;background:linear-gradient(#fff1db 3%,#ffdfb3 38%,#ca8960 68%,#153b31 90%)}
+main:before,main:after{position:absolute;content:"";inset:0;z-index:-1;pointer-events:none}
+main:before{background:url(/entry-oasis.webp) 50% 82%/cover no-repeat;mask-image:linear-gradient(transparent 18%,#0009 42%,#000 73%)}
+main:after{background:linear-gradient(transparent 48%,#482b1912 60%,#0a312cde 89%,#072e29 100%)}
+header{display:flex;justify-content:space-between;align-items:center;padding:max(14px,env(safe-area-inset-top)) 5vw 6px;width:min(100%,1320px);margin:auto auto 0}
+strong img{border-radius:23%}
+strong:lang(ar){letter-spacing:normal}
+strong{display:flex;align-items:center;color:#005e58;font:bold 30px/1 Georgia,serif;letter-spacing:-1.5px;gap:8px}
+header a{display:flex;align-items:center;min-height:44px;border:1px solid #724a243d;padding:6px 15px;border-radius:30px;gap:8px;text-decoration:none;color:inherit;background:#fff6e53d;font-size:16px}
+a:hover{background:#fff8ed}a:focus-visible,summary:focus-visible{outline:3px solid #a7622f;outline-offset:4px}
+section{display:flex;flex:1;flex-direction:column;justify-content:center;align-items:center;padding:30px 0 50px;gap:clamp(40px,8svh,88px)}
+.intro{text-align:center;padding:0 16px;max-width:550px}
+.intro svg{color:#ac572a}
+h1{font-size:clamp(34px,9vw,56px);line-height:1.25;font-weight:500;text-wrap:balance}
+:lang(en) h1{font-size:clamp(32px,9vw,52px);line-height:1.04;letter-spacing:-.045em}
+.intro p{margin-top:12px;text-wrap:balance;font-size:clamp(17px,4.7vw,23px)}
+:lang(en) .intro p{font-size:clamp(16px,4vw,20px)}
+.prints{width:min(88vw,55svh,528px);display:flex;align-items:center;justify-content:center}
+figure{flex:none;width:58%;padding:2.5% 2.5% 3.5%;background:#fffaf0;box-shadow:0 16px 32px #57301833,0 2px 4px #57301822;border-radius:12px;color:#163d33;transform:rotate(-7deg);z-index:1;text-align:center}
+figure div{border-radius:6px;aspect-ratio: .78;background:url(/entry-scenes.webp) left center/auto 100% no-repeat}
+figure+figure{width:52%;transform:rotate(7deg) translateY(3%);margin-left:-10%;z-index:0}
+figure+figure div{background-position:96% center}
+figure+figure figcaption{padding-left:22%}
+figcaption{font-size:clamp(18px,5vw,27px);margin-top:6px}
+figcaption:lang(en){font-size:clamp(14px,4vw,21px);font-style:italic}
+footer{color:#fffaf1;text-align:center;padding:14px 18px max(20px,env(safe-area-inset-bottom));display:grid;justify-items:center;gap:8px}
+.status{font-size:19px;font-weight:bold;line-height:1.4;display:flex;align-items:center;justify-content:center;gap:10px}
+.status span{background:#ffcf88;height:8px;width:8px;border-radius:50%;box-shadow:0 0 0 4px #ffcf8823}
+.status:lang(en){font-size:clamp(16px,4.4vw,20px)}
+footer p{font:15px/1.55 system-ui,sans-serif;text-wrap:balance}
+footer p:lang(ar){font-size:17px}
+details{max-width:540px}
+summary{cursor:pointer;min-height:44px;align-content:center;text-decoration:underline;text-underline-offset:4px;font-size:16px;color:#ffedc8}
+.notice{background:#fff7e9;padding:20px;border-radius:16px;color:#183e34;text-align:start;display:grid;gap:10px;overflow-wrap:anywhere}
+@media(min-width:900px) and (min-height:550px){
+section{flex-direction:row;align-items:center;justify-content:space-around;gap:6vw;width:min(89vw,1200px);margin:auto;padding:60px 0 100px}
+.prints{width:min(39vw,61vh,470px);flex:none}
+.intro{padding:0}.intro h1{font-size:clamp(48px,5.6vw,76px)}.intro p{font-size:clamp(20px,2.2vw,29px)}
+main:after{background:linear-gradient(#fff0d800 20%,#ffebc996 51%,#0b342fa6 75%,#082f2cfa 95%)}
+}
+@media(max-height:720px) and (max-width:899px){
+section{padding:15px 0 28px;gap:34px}
+.prints{width:min(85vw,49svh)}
+footer{gap:4px;padding-bottom:12px}
+}
+@media(max-height:485px){.prints{width:230px}main:after{background:linear-gradient(transparent 40%,#0a312cf7 75%)}}
+@media(max-width:365px){.prints{width:85vw}.intro p{margin-top:7px}header{padding-top:8px}}
+@media(max-height:680px) and (max-width:365px){section{gap:22px;padding:6px 0 17px}footer{padding-top:8px}footer p:lang(en){font-size:14px}}

@@ -19,6 +19,19 @@ test('native PCM authorization uses a scoped narrow read without loading message
   assert.equal(f.queries.some((item) => /daily_chat_usage|media_jobs|FROM messages|FOR UPDATE/.test(item.sql)), false);
 });
 
+test('email voice sessions stop on withdrawn or replaced grants without an extra PCM round trip', async () => {
+  const approved = { ...snapshot, voiceGrant: '116' };
+  for (const voice_grant of [undefined, null, '117', '116']) {
+    const f = fixture({voice_grant});
+    const check = f.store.checkRealtimeAccess(approved);
+    if (voice_grant === '116') assert.equal(await check, true);
+    else await assert.rejects(check, {code:'REALTIME_CONTEXT_CHANGED'});
+    assert.equal(f.queries.length,5);
+    assert.match(f.queries[3].sql,/companion_feature_access/);
+    assert.equal(f.queries[3].params[3],'volcengine-tencent-v1');
+  }
+});
+
 test('native PCM authorization revokes on epoch, persona, age, pause, notice and expiry changes', async () => {
   for (const [change, code] of [
     [{ revocation_epoch: 3 }, 'REALTIME_CONTEXT_CHANGED'], [{ character_version: 4 }, 'REALTIME_CONTEXT_CHANGED'],

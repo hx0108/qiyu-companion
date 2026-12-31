@@ -221,3 +221,20 @@ test('plan-service: ensureArtifactCard 幂等（一源一卡）；无事件草�
   assert.equal(noEvent.plan.character_id, CHARACTER, '无事件草案落 ACTIVE 角色上');
   assert.equal(listPlans({ store, accountId: ACCOUNT, now: NOW }).length, 1, '本 store 只有无事件草案一个计划');
 });
+
+test('draft scope is explicit with multiple characters and rejects mismatch before cancelling prior drafts', () => {
+  const store = freshStore();
+  store.characters.set('char_2', { character_id: 'char_2', account_id: ACCOUNT, status: 'ACTIVE' });
+  const args = { store, account: store.account(ACCOUNT), validated: draftRequest(), proposal: PROPOSAL, now: NOW };
+  assert.throws(() => createPlanDraft(args), { code: 'CHARACTER_SCOPE_REQUIRED' });
+  const selected = createPlanDraft({ ...args, characterId: 'char_2' });
+  assert.equal(selected.plan.character_id, 'char_2');
+  assert.equal(selected.card.character_id, 'char_2');
+  const existing = createPlanDraft({ ...args, event: EVENT });
+  assert.throws(() => createPlanDraft({ ...args, event: EVENT, characterId: 'char_2' }), { code: 'CHARACTER_SCOPE_MISMATCH' });
+  assert.equal(store.companionPlans.get(existing.plan.plan_id).state, 'DRAFT');
+  assert.throws(() => createPlanDraft({ ...args, event: { ...EVENT, account_id: 'foreign' } }), { code: 'RESOURCE_NOT_FOUND' });
+  store.characters.set(CHARACTER, { ...store.characters.get(CHARACTER), status: 'ARCHIVED' });
+  assert.throws(() => createPlanDraft({ ...args, event: EVENT }), { code: 'CHARACTER_NOT_ACTIVE' });
+  assert.equal(store.companionPlans.get(existing.plan.plan_id).state, 'DRAFT');
+});

@@ -1,0 +1,211 @@
+{
+  "date": "2026-12-31",
+  "browser": "Chrome",
+  "viewport": {
+    "width": 402,
+    "height": 874
+  },
+  "deviceScaleFactor": 2,
+  "synthetic": true,
+  "source": {
+    "cn": {
+      "build": "email-frames",
+      "web": {
+        "story-f23be4462b77346b.webp": "f23be4462b77346b870cab7d2c2ba761b3b6732d632d56e673c10283922ea747",
+        "portrait-original-bea6129654587b9c.webp": "bea6129654587b9c4d854fe207026d7387d043d6e46d7f230bae6c61a383bcc1",
+        "portrait-male-01-22f8bdc6bb099e2b.webp": "22f8bdc6bb099e2be0c55f0705afee0621dbd5409cef2470c8ee659b0ee1e5bb",
+        "portrait-male-02-af2e648a30b22b8d.webp": "af2e648a30b22b8d10eacfe5b1eda6a43e49cb80e94c848adeccf9a384622b0e",
+        "portrait-male-03-0e233799d701885f.webp": "0e233799d701885fd3867d37ce5873669e535106726de3560840b03911872cd6",
+        "portrait-female-01-0ff8a884251bd3ae.webp": "0ff8a884251bd3aeb5db5645fa3920269dc0d4acf566ebdce7213b9bc2e228f1",
+        "portrait-female-02-1b5fb90cf857aafb.webp": "1b5fb90cf857aafbde2087e311a2cfb1642c5a98fb5587fe56c3fa9b80aa0130",
+        "portrait-female-03-35fb017c4a01e749.webp": "35fb017c4a01e749bb364212c062152e81f60ef36ee9595a1f44af08f545b22e",
+        "home-33a475defa682cb2.js": "33a475defa682cb2a862beb71b05b429f0628ddb3b2c6f64a35c8d744fab4922",
+        "morning-album-cb855799abeec509.css": "cb855799abeec509d4f998fe590cb04fd945f3c0d7ee1e8cb2f25696e4bf009c",
+        "index.html": "e8d57e81dff383ab4f8658ffca67c2196a08befcbf26265347476f0e0fcb6653"
+      }
+    },
+    "sa": {
+      "build": "060-v10",
+      "web": {
+        "member.css": "c36deae7edbeeb7ab776c5048b92e41335073db3e2c9fde7961abf63f8042ff3",
+        "member.html": "9c1dd8bb43ff87bc49dffb5c763168f48597ce15bd1f5527264afd2e26b4f7e8",
+        "member.mjs": "2e8cbbc64c695638ba5f42a3687eda6f96a8febc37e5544e40698ad954ead2a1",
+        "oasis.webp": "d26083fb064a6bbc4d7f7c2dd1234478d5b75f57eafe335e4c5c26b14339880c",
+        "samarna.png": "2f781f07139cb1eb5d09ae87a5aa55d297bc42bb1314d2b8e109d7c08a931b2a",
+        "scenes.webp": "94e1e1a8a6b41fb6bb6c6af3fa75286f5f9856d6cf2175bfa2746e360bf6b082",
+        "story-art-small.webp": "f9414ca656efd04e82bc22425e4237a29ae44cf8800de51be69699f337c77a2b",
+        "story-faces-small.webp": "1b552bbbd047560cc79e1e7dc1990c78e2791f76af67a6b12cf7b4a7aee8e7ba",
+        "story-faces.webp": "6b66f4666b7745000bfdc1de845326d66d1872cc6d17ede5dc7fb729ffcda9d6",
+        "story.css": "a095897e9422ff654737d505385f0d6621bf338fecadc52ddb04413d9e0f0a33",
+        "story.mjs": "b72fa14cf87e660d4f4930d18c50266d322143fd733571072fa140da9c0f8cbd",
+        "story.png": "209a13a436e7e2e19fc2a7b9a09f16fe5d0abc1497c19f0953d0ff43fce517a6",
+        "welcome-oasis.webp": "d49b391389ae5f0de0927211825d6eb82c48c10c4f78e2c1963410907db9b2a0",
+        "welcome-scenes.webp": "6562246a59db513a6f507df53219b261b851ba05875583e64690ac7022784caa"
+      }
+    }
+  },
+  "images": [
+    {
+      "file": "cn/home.png",
+      "label": "此刻",
+      "sha256": "bb9eb7aec863fc4f07546cbdfbe9558aadeb0d83f663e2262fa1ba8f5791234d",
+      "bytes": 1275155
+    },
+    {
+      "file": "cn/chat.png",
+      "label": "陪伴",
+      "sha256": "b5ccdec3609bbaa331179a1af80fc726b5a8db69ca36780ada8b7e22af00d493",
+      "bytes": 1167971
+    },
+    {
+      "file": "cn/shelf.png",
+      "label": "栖语剧场",
+      "sha256": "dca8f47a7055696f7e182aa70d27d690f3f38affd287f69b0e4ba7e378c43ba3",
+      "bytes": 1130442
+    },
+    {
+      "file": "cn/room.png",
+      "label": "小客厅",
+      "sha256": "0a040edcec0c05e116bbd2aea4e5cf052b93442b766fa1be7bf9101758b0b8c9",
+      "bytes": 702773
+    },
+    {
+      "file": "cn/preview.png",
+      "label": "雨夜书店 · 预览",
+      "sha256": "490c6edfce3fad3fcf323a03e901435da10ba973f1721994e5dba29f3265a204",
+      "bytes": 720569
+    },
+    {
+      "file": "cn/play.png",
+      "label": "第一幕 · 雨落书页",
+      "sha256": "cbb38ec22dffa7e3df2db42211628acc375af517ada7e30b68933f8438acc3f9",
+      "bytes": 1064139
+    },
+    {
+      "file": "cn/memory.png",
+      "label": "回忆时间线",
+      "sha256": "62af1750baaaa6ee7eab565dabc40796fec3d4a3325659d2b6c825b29cbc7b7c",
+      "bytes": 499485
+    },
+    {
+      "file": "cn/profile.png",
+      "label": "我的",
+      "sha256": "dec2800156fab8f2e7bc920a4d6611975aed3738ecc2eef37739b28c0acd0d66",
+      "bytes": 143807
+    },
+    {
+      "file": "cn/night.png",
+      "label": "夜间陪伴",
+      "sha256": "b10f1c5bcdf205a13650566509c3202a62bd2b48480168d4dd1966f6a856cfd1",
+      "bytes": 1169603
+    },
+    {
+      "file": "sa-ar/welcome.png",
+      "label": "欢迎页",
+      "sha256": "bcd74a0ae2063f83e2f09aa48b57fa8e7c8efa611e030d4c6e401f9eae60341c",
+      "bytes": 644448
+    },
+    {
+      "file": "sa-ar/chat.png",
+      "label": "私聊",
+      "sha256": "e64ede5e58c4f45b53d92a1da9c76276063daef529584dca0d4d45295e643fe4",
+      "bytes": 941680
+    },
+    {
+      "file": "sa-ar/shelf.png",
+      "label": "故事书架",
+      "sha256": "d7baedb41587402bdb7167c9227762a298d983cf37f540e4a156ee640e7f63d0",
+      "bytes": 1215605
+    },
+    {
+      "file": "sa-ar/play.png",
+      "label": "星图 · 第一幕",
+      "sha256": "0ff71c21bf4b246e329ed663f7fe6b9cc6b9ee2e30a1463585aa14227d340881",
+      "bytes": 1075066
+    },
+    {
+      "file": "sa-ar/saved.png",
+      "label": "暂停存档",
+      "sha256": "8bb580b7cab9feb93de29893381415d8e09d26b98d20123b5ea6cbed294b2019",
+      "bytes": 1237457
+    },
+    {
+      "file": "sa-ar/recap.png",
+      "label": "剧情回顾",
+      "sha256": "4b200d43a33b5f052c531dff9bc62362e64dbbf6063ca99e4412bf1e903dd828",
+      "bytes": 828275
+    },
+    {
+      "file": "sa-ar/people.png",
+      "label": "角色列表",
+      "sha256": "928c49884648386d577bd69cc2980aa11cb30a9b6b1b8a82e40182b509760540",
+      "bytes": 486631
+    },
+    {
+      "file": "sa-ar/profile.png",
+      "label": "我的",
+      "sha256": "46f6da4e1f4f1ab47e0a4a6559bf3ebffe38ba3c940b090f2d34bba9dbbae216",
+      "bytes": 453340
+    },
+    {
+      "file": "sa-ar/night.png",
+      "label": "夜间私聊",
+      "sha256": "9d296acd6e829fb0aa85a329fc6ca5b0be4b8991c676e1daea66a56d9926d426",
+      "bytes": 941627
+    },
+    {
+      "file": "sa-en/welcome.png",
+      "label": "Welcome",
+      "sha256": "1e4620720261d40795d526fa3e927abe95ec79c8ed9c553ef479c5520afd7814",
+      "bytes": 665690
+    },
+    {
+      "file": "sa-en/chat.png",
+      "label": "Private chat",
+      "sha256": "8966b783fa85e9cfe4e1db0d84b27f883911e8680eccc8e91774e5b1824d55b2",
+      "bytes": 1047042
+    },
+    {
+      "file": "sa-en/shelf.png",
+      "label": "Stories",
+      "sha256": "58ee3e1c70ea88fc3b1a183acc005650c3f077bc070d20d85c7ee167daf4d90e",
+      "bytes": 1217937
+    },
+    {
+      "file": "sa-en/play.png",
+      "label": "Star Atlas · Scene 1",
+      "sha256": "bf695ff4ffa9992d86a701aa5762e88939c04201acf625462123475f40fe9457",
+      "bytes": 1148361
+    },
+    {
+      "file": "sa-en/saved.png",
+      "label": "Saved story",
+      "sha256": "c7494b92339968b26697740e2d6bb1ec79cde2e57081e0552813ce8c37ad5983",
+      "bytes": 1218385
+    },
+    {
+      "file": "sa-en/recap.png",
+      "label": "Recap",
+      "sha256": "3b0172d401b00b08b7d445766b84cf543e1fc5a325bc2270be2edc84f00b1be9",
+      "bytes": 848369
+    },
+    {
+      "file": "sa-en/people.png",
+      "label": "People",
+      "sha256": "cc6f1d79f1dc02aabcd9ca7f83610440b4e68ee4d2d0138f8260099722f191e4",
+      "bytes": 513067
+    },
+    {
+      "file": "sa-en/profile.png",
+      "label": "Me",
+      "sha256": "a1dd99d9171a93d39a618070f2487c5e16bfcf3eba395f18854697e8fbb517ed",
+      "bytes": 488012
+    },
+    {
+      "file": "sa-en/night.png",
+      "label": "Dark mode",
+      "sha256": "64e5221bc6a077375189563ef1e9c0e9eaae1c21351a5caed11a6d3d74809adb",
+      "bytes": 1047317
+    }
+  ]
+}

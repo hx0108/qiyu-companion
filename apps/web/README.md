@@ -1,5 +1,7 @@
 # 栖语 Web · 杏桃微光
 
+2026-12-31 · 这里包含本地邀请演示和共用前端模块。国内邮箱站从[邮箱入口](../../development/.email-release/candidate/apps/web/app.js)组合共用模块，实际界面见[最新图集](../../docs/screenshots/README.md#cn)。以下为历史版本说明。
+
 更新：2026-10-22。当前为无框架 ES Module 前端，向同源 `/api/v1` 读取服务端事实。[设计规范](../../DESIGN.md) · [产品状态](../../development/CURRENT_PRODUCT_STATUS.md) · [截图](../../docs/screenshots/README.md)
 
 ## 本地启动

@@ -118,7 +118,7 @@ async function main() {
       scoped.deletionJobs.set(job.deletion_job_id, job);
       registerAccountDeletionTargets(scoped, account, job);
       await runAccountDeletionCleanup(scoped, account, job, { now: new Date() });
-    });
+    }, {lockMemory:true,memoryDeletionScope:true});
     const afterPrimary = await domainCounts(primaryPool);
     const receiptCount = Object.values(afterPrimary).every((n) => n === 0);
     reportLines.push(`## ②③ 注销清理后（主库九域应为零）`, '', '```json', JSON.stringify(afterPrimary), '```', '', `清理回执：${receiptCount ? '九域全零' : '存在残留（异常）'}`, '');

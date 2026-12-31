@@ -16,6 +16,14 @@ const {
 
 const NOW = new Date('2026-09-04T12:00:00.000Z');
 
+test('usage date is recomputed for each instant across Shanghai midnight and a clock rollback', () => {
+  const instant = new Date('2026-12-31T15:59:59.999Z');
+  assert.equal(usageDate(instant), '2026-12-31');
+  assert.equal(usageDate(instant.getTime()+1), '2027-01-01');
+  assert.equal(usageDate(instant.toISOString()), '2026-12-31');
+  assert.throws(() => usageDate('invalid'), { code:'VALIDATION_ERROR' });
+});
+
 test('普通对话预留后只在成功时结算实际输入 Token，失败释放轮次和 Token 预留', () => {
   const store = new DevelopmentStore();
   const reservation = reserveDailyChatUsage(store, { accountId: 'acct_dev_alice', now: NOW, estimatedInputTokens: 3200 });

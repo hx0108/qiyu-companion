@@ -80,3 +80,81 @@ test('derived index-state progress does not create a new relationship-memory ver
   assert.match(migration, /DROP TRIGGER IF EXISTS relationship_assets_touch_version/);
   assert.match(migration, /NOT EXISTS \(\s*SELECT 1 FROM relationship_asset_embeddings/);
 });
+
+const authorized={role:'qiyu_asset_embedding_worker',embedding_guard:true};
+function controlledQueue({metadata=authorized,allowed=()=>true,written=true}={}){
+  const job={job_id:'fixture-job',account_id:'legacy',character_id:'role',asset_id:'asset',
+    asset_version:1,asset_version_current:1,asset_state:'ACTIVE',attempt_count:2,display_text:'fixture'};
+  const pool=poolFor(({sql,values})=>{
+    if(sql.includes("to_regclass('public.memory_v41_scope')"))return {rows:metadata?[metadata]:[]};
+    if(sql.startsWith('WITH candidate'))return {rows:[job]};
+    if(sql.startsWith('SELECT app.v41_legacy_embedding_allowed')){
+      assert.deepEqual(values,[job.job_id,job.account_id,job.attempt_count]);
+      assert.match(sql,/attempt_count\s*=\s*\$3/);
+      return {rows:[{allowed:allowed()}]};
+    }
+    if(sql.startsWith('SELECT job_id, account_id, asset_id, attempt_count'))return {rows:[job]};
+    if(sql.startsWith('INSERT INTO relationship_asset_embeddings'))return {rows:written?[{asset_id:job.asset_id}]:[]};
+    return {rows:[]};
+  });
+  const repository=new PostgresAssetEmbeddingRepository({pool});
+  return {calls:pool.calls,run:embeddingProvider=>repository.runOnce({modelVersion:'offline',expectedDimensions:2,embeddingProvider})};
+}
+
+test('T44 pre-145 queue never invokes a missing guard, while 145 filters the head before taking its lease',async()=>{
+  for(const metadata of [null,authorized]){
+    const q=controlledQueue({metadata});
+    assert.equal((await q.run(async()=>[1,0])).state,'COMPLETED');
+    const claim=q.calls.find(c=>c.sql.startsWith('WITH candidate')).sql;
+    const insert=q.calls.find(c=>c.sql.startsWith('INSERT INTO relationship_asset_embeddings')).sql;
+    const check='app.v41_legacy_embedding_allowed(';
+    assert.equal(claim.split('FOR UPDATE SKIP LOCKED')[0].includes(check),!!metadata);
+    assert.equal(insert.includes(check),!!metadata);
+    if(!metadata)assert.ok(!q.calls.some(c=>c.sql.startsWith('SELECT '+check)));
+  }
+});
+
+test('T81 scope table without a proven dedicated permission never claims or sends legacy embedding material',async()=>{
+  for(const metadata of [{...authorized,embedding_guard:false},{...authorized,role:'qiyu_app'},{}]){
+    const q=controlledQueue({metadata});
+    let sent=0;
+    await q.run(async()=>{sent++;return [1,0];});
+    assert.equal(sent,0);
+    assert.ok(!q.calls.some(c=>c.sql.startsWith('WITH candidate')));
+  }
+});
+
+test('T44 legacy commit rejection removes revoked vectors without deleting a newer valid result',async()=>{
+  for(const metadata of [null,authorized]){
+    const q=controlledQueue({metadata,written:false});
+    assert.equal((await q.run(async()=>[1,0])).state,'CANCELLED');
+    const cleanup=q.calls.find(c=>c.sql.startsWith('DELETE FROM relationship_asset_embeddings'));
+    assert.ok(cleanup);
+    assert.deepEqual(cleanup.values,['asset','legacy']);
+    assert.match(cleanup.sql,/asset\.version <> embedding\.version/);
+    assert.match(cleanup.sql,/asset\.deleted_at IS NOT NULL/);
+    assert.ok(!q.calls.some(c=>c.sql.includes("SET index_state = 'READY'")));
+    if(metadata){
+      const check=q.calls.find(c=>c.sql.startsWith('SELECT app.v41_legacy_embedding_allowed'));
+      assert.match(check.sql,/asset\.version = asset_embedding_jobs\.asset_version/);
+      assert.match(check.sql,/asset\.deleted_at IS NULL/);
+    }
+  }
+});
+
+for(const change of ['before-dispatch','before-commit','before-retry'])test('T44/T81 recheck PG embedding scope '+change,async()=>{
+  let allowed=change!=='before-dispatch',sent=0;
+  const q=controlledQueue({allowed:()=>allowed});
+  const result=await q.run(async()=>{
+    sent++;
+    allowed=false;
+    if(change==='before-retry')throw Object.assign(Error('untrusted-details'),{code:'QWEN_TIMEOUT'});
+    return [1,0];
+  });
+  assert.equal(result.state,'CANCELLED');
+  assert.equal(sent,change==='before-dispatch'?0:1);
+  assert.ok(!q.calls.some(c=>/INSERT INTO relationship_asset_embeddings|SET index_state = 'READY'|SET state = 'PENDING'/.test(c.sql)));
+  const cancelled=q.calls.find(c=>c.sql.includes("SET state = 'CANCELLED'")&&c.sql.includes('attempt_count'));
+  assert.ok(cancelled);
+  assert.doesNotMatch(JSON.stringify(cancelled.values),/untrusted-details/);
+});

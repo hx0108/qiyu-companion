@@ -4,6 +4,7 @@
 // HTTP 修订（PATCH/confirm-edited）都要过这里——模型只是候选生产者，字段
 // 合法性由确定性代码裁决（技术设计"模型不持有执行权"）。
 
+const LIFE_EVENT_EXTRACTION_PROMPT_VERSION = 'life-event-extraction.v2';
 const LIFE_EVENT_DOMAINS = Object.freeze(['REAL_LIFE', 'FICTIONAL_SHARED']);
 const LIFE_EVENT_KINDS = Object.freeze(['INTERVIEW', 'READING', 'CREATION', 'OTHER']);
 const LIFE_EVENT_STATUSES = Object.freeze(['PLANNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']);
@@ -183,6 +184,7 @@ function validateLifeEventRevisionFields(patch, { current = {} } = {}) {
 }
 
 module.exports = {
+  LIFE_EVENT_EXTRACTION_PROMPT_VERSION,
   LIFE_EVENT_DOMAINS, LIFE_EVENT_KINDS, LIFE_EVENT_STATUSES, LIFE_EVENT_TIME_PRECISIONS,
   LIFE_EVENT_TITLE_MAX, LIFE_EVENT_REVISION_FIELDS, ORGANIZATION_NAME_PATTERN,
   isValidIanaTimezone, resolveTimePrecision, sanitizeLifeEventTitle,

@@ -1,9 +1,16 @@
 'use strict';
+const { SENT_MEMORY_REFS, VERIFY_OUTBOUND, buildMemoryRefs } = require('./memory-reference-service');
 
 function generateReply(text, context = {}) {
+  const verification = context[VERIFY_OUTBOUND]?.();
+  return verification ? verification.then(() => localReply(text, context)) : localReply(text, context);
+}
+
+function localReply(text, context) {
   const trimmed = text.trim();
   const imageCount = Array.isArray(context.context_images) ? context.context_images.length : 0;
   return {
+    ...(context.memory_refs ? { [SENT_MEMORY_REFS]: buildMemoryRefs(context) } : {}),
     provider: 'mock',
     model_version: 'deterministic-m1-v1',
     reply_text: imageCount ? `开发 Mock 已收到 ${imageCount} 张已审核图片和文字：“${trimmed}”。` : `开发 Mock 已收到：“${trimmed}”。`,

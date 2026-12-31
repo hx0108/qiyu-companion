@@ -173,16 +173,44 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
     modelVersion: 'test-model',
     candidates: [{ category: 'preference', subject: 'self', assertion: 'explicit', quote, topic: '咖啡' }]
   });
-  async function coffeeAssets(text) {
+  // V3.1 D01 only auto-activates the deterministic whitelist. Exercise
+  // review + explicit, versioned replacement through the real API.
+  async function confirmSuggestion(text, prior = null) {
+    const pending = (await f.request('/memory-candidates')).candidates;
+    const row = pending.find(item => item.display_text === text || item.normalized_value?.text === text);
+    assert.ok(row, 'missing reviewable suggestion: ' + text);
+    assert.equal(row.state, 'CANDIDATE');
+    if (row.normalized_value.extraction_policy) {
+      assert.equal(row.normalized_value.extraction_policy, 'v2');
+      assert.equal(row.normalized_value.source_id,row.source_message_id);
+    } else {
+      // An exact first-person statement can also produce a synchronous
+      // suggestion. It must still be bound to this turn and this text.
+      assert.equal(row.normalized_value.text,text);
+      assert.ok(row.source_message_id);
+    }
+    const before = (await f.request('/relationship-assets')).assets;
+    assert.ok(!before.some(item => item.source_candidate_id === row.candidate_id));
+    if (prior) assert.ok(before.some(item => item.asset_id === prior.asset_id && item.version === prior.version));
+    const saved = await f.request('/memory-candidates/' + row.candidate_id + '/confirm', 'POST', {
+      expected_version: row.version,
+      ...(prior ? { accept_revision:true, replace_asset_id:prior.asset_id, expected_asset_version:prior.version } : {})
+    });
+    assert.equal(saved.asset.origin, 'USER_CONFIRMED');
+    assert.equal(saved.asset.source_candidate_id,row.candidate_id);
+    return saved.asset;
+  }
+  async function coffeeAssets(text, prior) {
     await f.send(text);
     assert.equal(await runAutomaticMemoryJob({ store, accountId, extract, mode: 'active' }), 'COMPLETED');
+    if (text !== '我偏爱咖啡') await confirmSuggestion(text,prior);
     return (await f.request('/relationship-assets')).assets.filter((asset) => asset.value?.fact_key === 'user.preference.drink:coffee');
   }
   const [firstCoffee] = await coffeeAssets('我爱喝咖啡');
   assert.equal(firstCoffee.value.fact_value, 'like');
   const [duplicate] = await coffeeAssets('我偏爱咖啡');
   assert.equal(duplicate.asset_id, firstCoffee.asset_id);
-  const revisedCoffee = await coffeeAssets('现在我不喜欢喝咖啡');
+  const revisedCoffee = await coffeeAssets('现在我不喜欢喝咖啡', firstCoffee);
   assert.equal(revisedCoffee.length, 1);
   assert.equal(revisedCoffee[0].value.fact_value, 'dislike');
   const oldCoffee = (await pool.query('SELECT state, superseded_by FROM relationship_assets WHERE asset_id = $1', [firstCoffee.asset_id])).rows[0];
@@ -202,14 +230,19 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
     assert.equal(await runAutomaticMemoryJob({ store, accountId, mode: 'active', async extract(quote) {
       return { modelVersion: 'test-model', candidates: [{ category: 'recent', subject: 'self', assertion: 'explicit', quote, topic: '陶艺考试' }] };
     } }), 'COMPLETED');
+    await confirmSuggestion(`我计划${date}参加陶艺考试`);
     const exams = (await f.request('/relationship-assets')).assets.filter((asset) => asset.value?.fact_key === 'v2:recent:陶艺考试');
     assert.equal(exams.length, 1);
     assert.ok(exams[0].display_text.includes(date));
     assert.equal(exams[0].valid_until, expiresAt);
     if (previousExam) {
       const { rows: [oldExam] } = await pool.query('SELECT state, superseded_by FROM relationship_assets WHERE asset_id = $1', [previousExam.asset_id]);
-      assert.equal(oldExam.state, 'SUPERSEDED');
-      assert.equal(oldExam.superseded_by, exams[0].asset_id);
+      // An expired USER-confirmed observation is no longer a replacement
+      // target. The old deadline stays in force and history remains distinct.
+      assert.deepEqual(oldExam, {state:'ACTIVE',superseded_by:null});
+      assert.notEqual(exams[0].asset_id, previousExam.asset_id);
+      const past = await pool.query('SELECT valid_until < NOW() AS expired FROM relationship_assets WHERE asset_id=$1',[previousExam.asset_id]);
+      assert.equal(past.rows[0].expired,true);
     }
     previousExam = exams[0];
   }
@@ -220,28 +253,30 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
   } }), 'COMPLETED');
   assert.ok((await f.request('/memory-candidates')).candidates.some((candidate) => candidate.display_text === ambiguous));
   assert.ok(!(await f.request('/relationship-assets')).assets.some((asset) => asset.display_text === ambiguous));
-  async function jazzAssets(text) {
+  async function jazzAssets(text,prior) {
     await f.send(text);
     assert.equal(await runAutomaticMemoryJob({ store, accountId, mode: 'active', async extract(quote) {
       return { modelVersion: 'test-model', candidates: [{ category: 'interest', subject: 'self', assertion: 'explicit', quote, topic: '爵士乐' }] };
     } }), 'COMPLETED');
+    if (text !== '我偏爱爵士乐') await confirmSuggestion(text,prior);
     return (await f.request('/relationship-assets')).assets.filter((asset) => asset.value?.fact_key === 'v2:preference:爵士乐');
   }
   const [firstJazz] = await jazzAssets('我很爱听爵士乐');
   assert.equal(firstJazz.value.fact_value, 'like');
   const [sameJazz] = await jazzAssets('我偏爱爵士乐');
   assert.equal(sameJazz.asset_id, firstJazz.asset_id);
-  const changedJazz = await jazzAssets('现在我不喜欢听爵士乐');
+  const changedJazz = await jazzAssets('现在我不喜欢听爵士乐', firstJazz);
   assert.equal(changedJazz.length, 1);
   assert.equal(changedJazz[0].value.fact_value, 'dislike');
   const { rows: [oldJazz] } = await pool.query('SELECT state, superseded_by FROM relationship_assets WHERE asset_id = $1', [firstJazz.asset_id]);
   assert.equal(oldJazz.state, 'SUPERSEDED');
   assert.equal(oldJazz.superseded_by, changedJazz[0].asset_id);
-  async function yogurtAssets(text) {
+  async function yogurtAssets(text,prior) {
     await f.send(text);
     assert.equal(await runAutomaticMemoryJob({ store, accountId, mode: 'active', async extract(quote) {
       return { modelVersion: 'test-model', candidates: [{ category: 'preference', subject: 'self', assertion: 'explicit', quote, topic: '无糖酸奶' }] };
     } }), 'COMPLETED');
+    if (text !== '我偏爱无糖酸奶') await confirmSuggestion(text,prior);
     return (await f.request('/relationship-assets')).assets.filter((asset) =>
       ['v2:preference:无糖酸奶', 'v2:preference:吃无糖酸奶'].includes(asset.value?.fact_key));
   }
@@ -252,7 +287,7 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
     [firstYogurt.asset_id, 'v2:preference:吃无糖酸奶']);
   const sameYogurt = await yogurtAssets('我偏爱无糖酸奶');
   assert.deepEqual(sameYogurt.map(({ asset_id }) => asset_id), [firstYogurt.asset_id]);
-  const changedYogurt = await yogurtAssets('现在我不喜欢吃无糖酸奶');
+  const changedYogurt = await yogurtAssets('现在我不喜欢吃无糖酸奶', sameYogurt[0]);
   assert.equal(changedYogurt.length, 1);
   assert.equal(changedYogurt[0].value.fact_key, 'v2:preference:无糖酸奶');
   assert.equal(changedYogurt[0].value.fact_value, 'dislike');
@@ -267,9 +302,12 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
     assert.equal(context.at(-1).text, '你平时喜欢做什么？');
     return { modelVersion: 'test-model', candidates: [{ category: 'interest', subject: 'self', assertion: 'explicit', quote, topic: '陶艺' }] };
   } }), 'COMPLETED');
+  const hobbyCandidate = (await f.request('/memory-candidates')).candidates.find(c => c.source_message_id === answer.user_message.message_id);
+  await confirmSuggestion(hobbyCandidate.display_text);
   const hobby = (await f.request('/relationship-assets')).assets.find((asset) => asset.value?.fact_key === 'v2:preference:陶艺');
   assert.equal(hobby.value.context_message_id, question.assistant_message.message_id);
-  assert.equal(hobby.automatic_source_message_id, answer.user_message.message_id);
+  assert.equal(hobby.value.source_id, answer.user_message.message_id);
+  assert.equal(hobby.source_candidate_id,hobbyCandidate.candidate_id);
   const earlier = '我爱做折纸';
   const later = '现在我不喜欢折纸';
   await f.send(earlier);
@@ -290,6 +328,8 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
   clearTimeout(releaseTimeout);
   assert.deepEqual(finished, [later, earlier], 'model completion may be out of order without duplicate calls');
   assert.deepEqual([...firstWorker, ...secondWorker], ['COMPLETED', 'COMPLETED']);
+  assert.ok(!(await f.request('/memory-candidates')).candidates.some(item => item.display_text === earlier));
+  await confirmSuggestion(later);
   const paper = (await f.request('/relationship-assets')).assets.filter((asset) => asset.value?.fact_key === 'v2:preference:折纸');
   assert.equal(paper.length, 1);
   assert.equal(paper[0].value.fact_value, 'dislike', 'the later message must win despite finishing extraction first');
@@ -301,6 +341,8 @@ test('PostgreSQL persists automatic memories and settings across scoped requests
     return { modelVersion: 'test-model', candidates: [{ category: 'interest', subject: 'self', assertion: 'explicit', quote, topic: '烘焙' }] };
   } }), ['COMPLETED', 'COMPLETED']);
   assert.equal(olderAttempts, 2);
+  assert.ok(!(await f.request('/memory-candidates')).candidates.some(item => item.display_text === '我喜欢烘焙'));
+  await confirmSuggestion('现在我不喜欢做烘焙');
   const baking = (await f.request('/relationship-assets')).assets.filter((asset) => asset.value?.fact_key === 'v2:preference:烘焙');
   assert.equal(baking.length, 1);
   assert.equal(baking[0].value.fact_value, 'dislike', 'the older retry must not overtake the later revision');

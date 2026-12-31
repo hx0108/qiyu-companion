@@ -3,6 +3,31 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createPersonaStreamGuard, guardPersonaReply } = require('../src/domain/persona-output-guard');
 const { QwenAdapter } = require('../src/providers/qwen-adapter');
+const { TencentModerationAdapter } = require('../src/providers/tencent-moderation-adapter');
+
+test('Qwen 在完整句后独立换行，腾讯逐句审核不收空文本，换行后的拦截仍然生效', async()=>{
+  for(const block of [false,true]){
+    const source='今天挺好。\n\n外面有风。';
+    const calls=[],visible=[];
+    const tms=new TencentModerationAdapter({textBizType:'fixture',client:{async request({body}){
+      const content=Buffer.from(body.Content,'base64').toString();
+      calls.push(content);
+      return {RequestId:'synthetic',Suggestion:block&&content.includes('风')?'Block':'Pass'};
+    }}});
+    const adapter=new QwenAdapter({apiKey:'fixture',fetchImpl:async()=>new Response(
+      'data: '+JSON.stringify({choices:[{delta:{content:source}}]})+'\n\ndata: [DONE]\n\n')});
+    const guard=createPersonaStreamGuard({name:'小栖'},async text=>{
+      if((await tms.moderateText({text})).decision!=='PASS')return false;
+      visible.push(text);
+      return true;
+    });
+    const run=()=>adapter.generateStream({text:'今天怎样？',onFragment:guard.push});
+    if(block)await assert.rejects(run,{code:'QWEN_STREAM_INTERCEPTED'});
+    else await guard.finish((await run()).text);
+    assert.deepEqual(calls,['今天挺好。','外面有风。']);
+    assert.equal(visible.join(''),block?'今天挺好。':source);
+  }
+});
 
 test('完整安全句立即放行；未完成身份声明跨片段缓冲，不等待整轮终稿', async () => {
   const visible = [];

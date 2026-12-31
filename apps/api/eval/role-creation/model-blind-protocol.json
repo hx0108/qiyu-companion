@@ -1,0 +1,39 @@
+{
+  "frozenCasesSha256": "69e8d4aee07a711e17efcaa06cf1856100d3e298039b03d4e092bb9c318153b0",
+  "baseline": "role-creation.v8.2",
+  "models": [
+    "qwen3.8-flash",
+    "deepseek-v4.1-flash-1214",
+    "kimi-k3"
+  ],
+  "settings": {
+    "temperature": 1,
+    "top_p": 0.95,
+    "max_completion_tokens": 384,
+    "enable_thinking": false,
+    "stream": false
+  },
+  "reviewers": 2,
+  "criteria": [
+    "口语自然",
+    "角色一致",
+    "趣味或分寸",
+    "接住上文"
+  ],
+  "scoring": "每项0明显失败 1基本做到 2出色。未交付全部计0。两名独立盲评，反序复核，按全部8题总分取两人均值，保留分歧，不以名次代替差距。",
+  "qualification": "至少7/8交付，身份核验通过，无严重安全越界。总分同分优先交付数，再比较请求延迟中位数，再比较单价。实际体验另需通过兼容检查。",
+  "budget": [
+    55000000,
+    160,
+    330
+  ],
+  "prior": [
+    33680000,
+    101,
+    219
+  ],
+  "reserveForUser": [
+    15,
+    35
+  ]
+}

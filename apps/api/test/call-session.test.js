@@ -25,6 +25,16 @@ const {
 
 const NOW = new Date('2026-09-13T12:00:00.000Z');
 
+test('legacy single-call access and cleanup reject room calls while sharing the active slot', () => {
+  const store = new DevelopmentStore();
+  const room = { call_id: 'room-call', account_id: 'acct_dev_alice', kind: 'ROOM', state: 'ACTIVE', started_at: '2000-01-01', last_activity_at: '2000-01-01' };
+  store.callSessions.set(room.call_id, room);
+  assert.equal(activeCallForAccount(store, room.account_id), room);
+  assert.throws(() => ownCall(store, room.account_id, room.call_id), error => error.code === 'CALL_NOT_FOUND');
+  assert.deepEqual(reapExpiredCalls(store, NOW), []);
+  assert.equal(room.state, 'ACTIVE');
+});
+
 function startedCall(store, { accountId = 'acct_dev_alice', startedMinutesAgo = 0, lastActivityMinutesAgo = 0 } = {}) {
   const startedAt = new Date(NOW.getTime() - startedMinutesAgo * 60000);
   const call = createCall(store, { accountId, conversationId: 'conv_000001', characterId: 'chr_000001', now: startedAt });

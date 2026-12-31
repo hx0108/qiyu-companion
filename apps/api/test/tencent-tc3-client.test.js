@@ -4,6 +4,23 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { TencentTc3Client, TencentProviderError } = require('../src/providers/tencent-tc3-client');
 
+test('external cancellation prevents dispatch and aborts an in-flight request', async () => {
+  let calls = 0;
+  const client = new TencentTc3Client({ secretId: 'id', secretKey: 'key', fetchImpl: async (_url, options) => {
+    calls++;
+    return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
+  }});
+  const request = { service: 'asr', action: 'SentenceRecognition', version: '2019-06-14', body: {} };
+  const before = new AbortController(); before.abort();
+  await assert.rejects(() => client.request({ ...request, signal: before.signal }), { code: 'TENCENT_ABORTED' });
+  assert.equal(calls, 0);
+  const during = new AbortController();
+  const pending = client.request({ ...request, signal: during.signal });
+  during.abort();
+  await assert.rejects(pending, { code: 'TENCENT_ABORTED' });
+  assert.equal(calls, 1);
+});
+
 test('TC3 客户端仅请求允许的腾讯云主机，并按 TC3 头签名', async () => {
   let captured;
   const client = new TencentTc3Client({

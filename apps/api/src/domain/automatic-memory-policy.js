@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeFact, sameFact } = require('./memory-fact-controls');
+
 // Automatic writes are restricted to a small set of exact, first-person
 // low-risk statements. Free-form preferences may contain sensitive information or a
 // quoted third party, and therefore remain in the confirmation flow.
@@ -39,16 +41,20 @@ function decideAutomaticMemory({ text, enabled, assets, candidates, accountId, c
   if (enabled !== true) return { action: 'NONE' };
   const candidate = automaticMemoryCandidate(text);
   if (!candidate) return { action: 'NONE' };
-  if ((candidates ?? []).some((item) => item.account_id === accountId && item.character_id === characterId && item.state === 'REJECTED' && item.normalized_value?.fact_key === candidate.normalized_value.fact_key && item.normalized_value?.fact_value === candidate.normalized_value.fact_value)) return { action: 'REJECTED' };
+  if ((candidates ?? []).some((item) => item.account_id === accountId && item.character_id === characterId &&
+      item.state === 'REJECTED' && sameFact(item, candidate))) return { action: 'REJECTED' };
   const scoped = (assets ?? []).filter((asset) =>
     asset.account_id === accountId && asset.character_id === characterId
   );
   const sameKey = scoped.filter((asset) =>
-    asset.value?.fact_key === candidate.normalized_value.fact_key
+    normalizeFact(asset)?.key === candidate.normalized_value.fact_key
   );
   const active = (asset) => asset.state === 'ACTIVE' && (!asset.valid_until || new Date(asset.valid_until).getTime() > Date.now());
-  if (sameKey.some((asset) => active(asset) && asset.value?.fact_value === candidate.normalized_value.fact_value)) {
+  if (sameKey.some((asset) => active(asset) && sameFact(asset, candidate))) {
     return { action: 'EXISTING' };
+  }
+  if (sameKey.some((asset) => asset.origin !== 'AUTOMATIC' && ['DELETED', 'SUPERSEDED'].includes(asset.state) && sameFact(asset, candidate))) {
+    return { action: 'REJECTED' };
   }
   if (sameKey.some((asset) => asset.state === 'ACTIVE')) return { action: 'CONFIRM', candidate };
   if (sameKey.some((asset) => asset.origin === 'AUTOMATIC' && ['DELETED', 'SUPERSEDED'].includes(asset.state))) {

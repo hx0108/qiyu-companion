@@ -1,10 +1,6 @@
 'use strict';
 
 const { invalidateAssetEmbedding } = require('./asset-embedding-worker');
-const { invalidateSummaries } = require('./conversation-summary');
-const { cancelConversationSummaryJobs } = require('./conversation-summary-worker');
-const { clearExpiredMessageMemoryLinks } = require('./memory-reference-service');
-
 // 数据删除编排（P0，PRD 7.0/9.3 AC-15）：注销不再只是"在线停用"，而是
 //   1) 请求时登记逐数据域删除账本（deletion_targets，含对象级回执）；
 //   2) 独立清理 Worker 把账户推进到 COMPLETED：消息/摘要/候选/关系资产/
@@ -26,14 +22,18 @@ const RECEIPT_VERSION = 'qiyu-deletion-receipt-v1';
 const BACKUP_RETENTION_DAYS = 30;
 
 const ACCOUNT_DOMAIN_TARGETS = Object.freeze([
-  'MESSAGES', 'CONVERSATION_SUMMARIES', 'MEMORY_CANDIDATES',
+  'COMPANION_SHARE_GRANTS',
+  'COMPANION_ROOM_SUMMARIES', 'MESSAGES', 'CONVERSATION_SUMMARIES', 'MEMORY_CANDIDATES',
   'RELATIONSHIP_ASSETS', 'RELATIONSHIP_ASSET_EMBEDDINGS', 'OC_IMPORTS',
   // 六项能力 A1（迁移 063/064）：事件投影/提取任务/引用快照随注销清理。
   'LIFE_EVENTS', 'LIFE_EVENT_EXTRACTION_JOBS', 'MESSAGE_MEMORY_REFS',
   // 六项能力 A2 补欠账（迁移 065）：跟进许可/任务/每日槽位随注销清理。
   'FOLLOWUP_GRANTS', 'FOLLOWUP_JOBS', 'PROACTIVE_DAILY_SLOTS',
   // 六项能力 A3（迁移 066/067）：计划/步骤/卡片身份/审批记录随注销清理。
-  'COMPANION_PLANS', 'COMPANION_PLAN_STEPS', 'ARTIFACT_CARDS', 'ACTION_REQUESTS'
+  'COMPANION_PLANS', 'COMPANION_PLAN_STEPS', 'ARTIFACT_CARDS', 'ACTION_REQUESTS',
+  'COMPANION_ACTIVITIES', 'COMPANION_ACTIVITY_ACTIONS', 'COMPANION_ACTIVITY_MESSAGES',
+  'COMPANION_JOURNAL_ENTRIES', 'COMPANION_JOURNAL_SOURCES', 'COMPANION_JOBS',
+  'COMPANION_ROOMS', 'COMPANION_ROOM_TURNS', 'COMPANION_ROOM_MESSAGES', 'COMPANION_ROOM_ACTIONS', 'COMPANION_ROOM_EVENTS'
 ]);
 
 function registerDeletionTargets(store, deletionJob, targets, now = new Date().toISOString()) {
@@ -60,6 +60,7 @@ function completeDeletionTarget(store, deletionJob, targetType, targetRef, recei
   if (!target) return null;
   target.state = 'COMPLETED';
   target.attempts += 1;
+  target.last_error_code = null;
   target.provider_receipt = typeof receipt === 'string' ? receipt : receipt ? JSON.stringify(receipt) : target.provider_receipt;
   target.updated_at = now;
   return target;
@@ -83,6 +84,53 @@ async function runAccountDeletionCleanup(store, account, deletionJob, { mediaSto
   if (account.account_status !== 'CLOSING' && account.account_status !== 'CLOSED') return deletionJob;
   const accountId = account.account_id;
   const nowIso = now.toISOString();
+  const memory=store.memoryV41State?.get(accountId);
+  if (store.memoryV41GuardedId===accountId && !memory) throw Error('MEMORY_SCOPE_UNAVAILABLE');
+  // Voice authorization records are read-only to qiyu_app. Never sign account
+  // deletion complete while a binding remains; do this before external deletes.
+  if(store.client){
+    const moderationTable=await store.client.query("SELECT to_regclass('public.companion_room_input_moderation') AS name");
+    if(moderationTable.rows[0]?.name){const records=await store.client.query('SELECT count(*)::int n FROM companion_room_input_moderation WHERE account_id=$1',[accountId]);if(records.rows[0].n)throw Object.assign(Error('ACCOUNT_CLEANUP_ROOM_MODERATION_REQUIRED'),{code:'ACCOUNT_CLEANUP_ROOM_MODERATION_REQUIRED'});}
+    const table=await store.client.query("SELECT to_regclass('public.character_voice_bindings') AS name");
+    if(table.rows[0]?.name){const bindings=await store.client.query('SELECT count(*)::int n FROM character_voice_bindings WHERE account_id=$1',[accountId]);if(bindings.rows[0].n)throw Object.assign(Error('ACCOUNT_CLEANUP_VOICE_BINDING_REQUIRED'),{code:'ACCOUNT_CLEANUP_VOICE_BINDING_REQUIRED'});}
+  }
+
+  // These collections are loaded by exact id on normal requests. PG must delete
+  // the entire account scope, including rows absent from this request snapshot.
+  const interactionCollections = {
+    companionRoomSummaries: 'COMPANION_ROOM_SUMMARIES',
+    companionShareGrants: 'COMPANION_SHARE_GRANTS',
+    companionActivities: 'COMPANION_ACTIVITIES',
+    companionActivityActions: 'COMPANION_ACTIVITY_ACTIONS',
+    companionActivityMessages: 'COMPANION_ACTIVITY_MESSAGES',
+    companionJournalEntries: 'COMPANION_JOURNAL_ENTRIES',
+    companionJournalSources: 'COMPANION_JOURNAL_SOURCES',
+    companionJobs: 'COMPANION_JOBS',
+    companionRooms: 'COMPANION_ROOMS', companionRoomTurns: 'COMPANION_ROOM_TURNS',
+    companionRoomMessages: 'COMPANION_ROOM_MESSAGES', companionRoomActions: 'COMPANION_ROOM_ACTIONS',
+    companionRoomEvents: 'COMPANION_ROOM_EVENTS'
+  };
+  for (const [collection, target] of Object.entries(interactionCollections)) {
+    for (const [key, item] of store[collection] ?? []) {
+      if (item.account_id === accountId) store[collection].delete(key);
+    }
+    completeDeletionTarget(store, deletionJob, target, undefined, { deleted_domain: target.toLowerCase(), completed_at: nowIso }, nowIso);
+  }
+  store.pendingInteractionAccountDeletion = accountId;
+
+  // Keep a closed scope as the rollback barrier. No former permissions,
+  // notices, controls, structured evidence or tasks survive account cleanup.
+  if (memory && (!store.client || store.memoryV41Lock!=null)) {
+    for (const key of ['modes','evidence','controls','continuations','attempts','relations']) memory[key].clear();
+    memory.grant++;
+    memory.categories=[];
+    memory.categoryGrants={};
+    memory.paused=true;
+    memory.revision++;
+    memory.boundary++;
+    delete memory.notice;
+    delete memory.clearPreview;
+  }
 
   // 1) 原始消息：物理删除（30/90 天保留期在注销面前即刻失效）。
   for (const [messageId, message] of [...store.messages]) {
@@ -223,60 +271,79 @@ function registerAccountDeletionTargets(store, account, deletionJob, now = new D
 }
 
 function deletionReceipt(store, deletionJob) {
+  const memory = ['CONVERSATION', 'RELATIONSHIP_ASSET', 'LIFE_EVENT'].includes(deletionJob.scope);
+  let inconsistent = false;
   const targets = [...store.deletionTargets.values()]
-    .filter((target) => target.deletion_job_id === deletionJob.deletion_job_id)
-    .map(({ target_type, target_ref, state, attempts, provider_receipt, last_error_code, updated_at }) => ({ target_type, target_ref, state, attempts, provider_receipt, last_error_code, updated_at }));
+    .filter(target => target.deletion_job_id === deletionJob.deletion_job_id && target.account_id === deletionJob.account_id)
+    .map(({ target_type, target_ref, state, attempts, provider_receipt, last_error_code, updated_at }) => {
+      if (memory && state === 'COMPLETED') {
+        let proof;
+        try { proof = JSON.parse(provider_receipt); } catch { proof = null; }
+        if (!Number.isFinite(Date.parse(proof?.completed_at)) || proof.vector_state === 'PENDING_WORKER_CLEANUP' || proof.soft_deleted ||
+            (target_type === 'RELATIONSHIP_ASSET_EMBEDDINGS' && (!proof.checked || !['VERIFIED_ABSENT', 'REMOVED', 'NOT_INDEXED'].includes(proof.vector_state))) ||
+            (proof.cleaned_inline && ['RELATIONSHIP_ASSET','RELATIONSHIP_ASSETS','LIFE_EVENT','MEMORY_CANDIDATES'].includes(target_type))) {
+          state = 'PENDING';
+          inconsistent = true;
+        }
+      }
+      // Suppression tags belong to the internal ledger, never to a public
+      // proof or to a cached client response. Leave the stored record intact.
+      if (memory && target_type==='RELATIONSHIP_ASSET' && provider_receipt) {
+        try {
+          const proof=JSON.parse(provider_receipt);
+          if (proof && (Object.hasOwn(proof,'control_v1') || Object.hasOwn(proof,'control_check'))) {
+            delete proof.control_v1;
+            delete proof.control_check;
+            provider_receipt=JSON.stringify(proof);
+          }
+        } catch { provider_receipt=null; }
+      }
+      return { target_type, target_ref, state, attempts, provider_receipt, last_error_code, updated_at };
+    });
+  const completed = targets.filter(target => target.state === 'COMPLETED').length;
+  const failed = targets.filter(target => target.state === 'FAILED').length;
+  if (memory) {
+    const pairs = new Set(targets.map(t => t.target_type + '/' + t.target_ref));
+    const required = deletionJob.scope === 'CONVERSATION'
+      ? ['MESSAGES', 'MESSAGE_MEMORY_REFS', 'CONVERSATION_SUMMARIES'].map(type => type + '/' + deletionJob.conversation_id)
+      : ['RELATIONSHIP_ASSET/' + deletionJob.asset_id];
+    if (deletionJob.scope === 'LIFE_EVENT') required.push('LIFE_EVENT/' + deletionJob.event_id);
+    for (const target of targets) {
+      if (target.target_type === 'RELATIONSHIP_ASSET') required.push('RELATIONSHIP_ASSET_EMBEDDINGS/' + target.target_ref);
+    }
+    if (required.some(key => !pairs.has(key)) || !Number.isFinite(Date.parse(deletionJob.online_disabled_at)) ||
+        (deletionJob.state === 'COMPLETED') !== (completed === targets.length) ||
+        (deletionJob.state === 'FAILED') !== (failed > 0)) inconsistent = true;
+  }
   return {
     receipt_version: deletionJob.receipt_version || null,
-    state: deletionJob.state,
-    physical_cleanup_state: deletionJob.physical_cleanup_state,
+    state: inconsistent ? (failed ? 'FAILED' : 'IN_PROGRESS') : deletionJob.state,
+    physical_cleanup_state: inconsistent ? 'NEEDS_REVIEW' : deletionJob.physical_cleanup_state,
+    online_disabled_at: deletionJob.online_disabled_at || null,
     backup_deadline: deletionJob.backup_deadline || null,
-    completed_targets: targets.filter((target) => target.state === 'COMPLETED').length,
-    failed_targets: targets.filter((target) => target.state === 'FAILED').length,
-    targets
+    progress_verified: !inconsistent, completed_targets: completed, failed_targets: failed,
+    pending_targets: targets.length - completed - failed, targets
   };
 }
 
-// 会话删除账本（deleteConversation 已在请求内完成行级清理，账本如实记录为完成）。
+// Compatibility for callers that register the legacy conversation domains.
+// New requests register evidence per actual object in memory-deletion.
 function registerConversationDeletionTargets(store, account, deletionJob, conversationId, now = new Date().toISOString()) {
-  const targets = registerDeletionTargets(store, deletionJob, [
-    { target_type: 'MESSAGES', target_ref: conversationId },
-    { target_type: 'CONVERSATION_SUMMARIES', target_ref: conversationId },
-    { target_type: 'MEMORY_CANDIDATES', target_ref: conversationId },
-    { target_type: 'RELATIONSHIP_ASSETS', target_ref: conversationId },
-    // 六项能力 A1：会话内消息的引用快照与提取任务随行级清理；事件投影是
-    // 账户级确认事实，不随会话删除（与关系资产同语义），只断开来源链接。
-    // 六项能力 A3 同决定：计划/卡片身份/审批是账户级确认事实不随会话删
-    //（卡片消息行随 messages 清理自然消失，卡片身份行保留供时间线重开）。
-    { target_type: 'MESSAGE_MEMORY_REFS', target_ref: conversationId },
-    { target_type: 'LIFE_EVENT_EXTRACTION_JOBS', target_ref: conversationId }
-  ], now);
-  for (const target of targets) {
-    target.state = 'COMPLETED';
-    target.provider_receipt = JSON.stringify({ cleaned_inline: true, completed_at: now });
+  const targets = registerDeletionTargets(store, deletionJob,
+    ['MESSAGES','CONVERSATION_SUMMARIES','MEMORY_CANDIDATES','RELATIONSHIP_ASSETS','MESSAGE_MEMORY_REFS','LIFE_EVENT_EXTRACTION_JOBS']
+      .map(target_type => ({ target_type, target_ref: conversationId })), now);
+  if (deletionJob.state === 'COMPLETED' && !store.assetEmbeddingWritesDeferred) {
+    for (const target of targets) completeDeletionTarget(store, deletionJob, target.target_type, conversationId, { cleaned_inline: true, completed_at: now }, now);
   }
   return targets;
 }
 
-// 供恢复演练/重放使用的会话清理核心（与 HTTP deleteConversation 同语义）。
 function replayConversationDeletion(store, account, conversationId, now = new Date().toISOString()) {
   const conversation = store.conversations.get(conversationId);
   if (!conversation || conversation.account_id !== account.account_id) return { applied: false, reason: 'NOT_FOUND' };
-  if (conversation.status === 'DELETED') return { applied: true, already: true };
-  const messageIds = new Set([...store.messages.values()].filter((item) => item.conversation_id === conversationId).map((item) => item.message_id));
-  const candidateIds = new Set([...store.candidates.values()].filter((item) => item.account_id === account.account_id && messageIds.has(item.source_message_id)).map((item) => item.candidate_id));
-  for (const summary of invalidateSummaries([...store.conversationSummaries.values()], [...store.messages.values()], conversationId, [...messageIds], now)) store.conversationSummaries.set(summary.summary_id, summary);
-  cancelConversationSummaryJobs(store, conversationId, now);
-  // A1 联动：该会话消息的引用快照删除、事件 source 置空、未跑提取任务取消。
-  clearExpiredMessageMemoryLinks({ store, expiredMessageIds: messageIds, now: new Date(now) });
-  for (const messageId of messageIds) store.messages.delete(messageId);
-  for (const [feedbackId, feedback] of store.messageFeedback) if (messageIds.has(feedback.message_id)) store.messageFeedback.delete(feedbackId);
-  for (const candidate of store.candidates.values()) if (candidateIds.has(candidate.candidate_id)) { candidate.state = 'DELETED'; candidate.deleted_at = now; }
-  for (const asset of store.assets.values()) if ((candidateIds.has(asset.source_candidate_id) || messageIds.has(asset.automatic_source_message_id)) && asset.state !== 'DELETED') { asset.state = 'DELETED'; asset.deleted_at = now; invalidateAssetEmbedding(store, asset.asset_id, 'conversation deletion replay'); }
-  conversation.status = 'DELETED';
-  conversation.deleted_at = now;
-  account.revocation_epoch += 1;
-  return { applied: true, already: false };
+  const already = conversation.status === 'DELETED';
+  require('./memory-deletion').deleteMemory({ store, account, scope: 'CONVERSATION', id: conversationId, now: new Date(now) });
+  return { applied: true, already };
 }
 
 // Worker 驱动（内存模式进程内定时器 / PG 模式独立进程共用）：

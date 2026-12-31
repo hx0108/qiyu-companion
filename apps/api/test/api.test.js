@@ -88,7 +88,10 @@ test('仅白名单开发壳资源由同源 API 服务托管，API 路由仍要�
   assert.match(script.text, /情境图额度不足/);
   assert.match(script.text, /额度与返还以服务端权益账本为准/);
   assert.match(script.text, /权益与订阅/);
-  assert.match(script.text, /查看试用状态、语音权益和到期时间/);
+  assert.match(script.text, /function renderSubscription\(\)/);
+  assert.match(script.text, /trial\?\.state === "TRIAL"/);
+  assert.match(script.text, /item\.available_quantity/);
+  assert.match(script.text, /subscription\.period_end/);
   assert.match(script.text, /实时语音通话 · 使用每日对话额度/);
 
   const favicon = await rawRequest(base, '/favicon.svg');
@@ -196,7 +199,10 @@ test('Mock 消息只创建候选；拒绝不产生资产，确认后才可召回
   assert.equal(rejected.body.candidate.state, 'REJECTED');
   const undone = await request(base, `/api/v1/memory-candidates/${first.body.memory_candidate.candidate_id}/undo-reject`, { method: 'POST', key: 'candidate-reject-undo', body: { expected_version: rejected.body.candidate.version } });
   assert.equal(undone.body.candidate.state, 'CANDIDATE');
-  const rejectedAgain = await request(base, `/api/v1/memory-candidates/${first.body.memory_candidate.candidate_id}/reject`, { method: 'POST', key: 'candidate-reject-again', body: {} });
+  const staleReject = await request(base, `/api/v1/memory-candidates/${first.body.memory_candidate.candidate_id}/reject`, { method: 'POST', key: 'candidate-reject-stale', body: {} });
+  assert.equal(staleReject.status, 409);
+  assert.equal(staleReject.body.error.code, 'VERSION_CONFLICT');
+  const rejectedAgain = await request(base, `/api/v1/memory-candidates/${first.body.memory_candidate.candidate_id}/reject`, { method: 'POST', key: 'candidate-reject-again', body: {expected_version:undone.body.candidate.version} });
   assert.equal(rejectedAgain.body.candidate.state, 'REJECTED');
   assert.equal((await request(base, '/api/v1/memory-recall')).body.assets.length, 0);
 

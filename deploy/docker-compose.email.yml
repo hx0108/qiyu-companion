@@ -1,0 +1,67 @@
+# Standalone candidate; the reverse proxy switches traffic only after verification.
+name: qiyu-email
+services:
+  auth:
+    image: ${QIYU_EMAIL_RELEASE_IMAGE:?Set the tested immutable API image}
+    command: ["node", "src/production/email-auth-server.js"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3001"
+      QIYU_EMAIL_DATABASE_URL: ${QIYU_EMAIL_DATABASE_URL:?Dedicated auth login}
+      QIYU_EMAIL_AUTH_KEY: ${QIYU_EMAIL_AUTH_KEY:?Stable email identity key}
+      QIYU_SES_FROM: ${QIYU_SES_FROM:?Verified sender}
+      QIYU_SES_REGION: ${QIYU_SES_REGION:?Template region}
+      QIYU_SES_TEMPLATE_ID: ${QIYU_SES_TEMPLATE_ID:?Approved template}
+      QIYU_SES_SECRET_ID: ${QIYU_SES_SECRET_ID:?Dedicated SES identity}
+      QIYU_SES_SECRET_KEY: ${QIYU_SES_SECRET_KEY:?Dedicated SES secret}
+      QIYU_EMAIL_TRUSTED_PROXY_IPS: ${QIYU_EMAIL_TRUSTED_PROXY_IPS:-}
+    ports: ["127.0.0.1:3301:3001"]
+    networks: [default, egress]
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3001/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+  business:
+    image: ${QIYU_EMAIL_RELEASE_IMAGE:?Set the tested immutable API image}
+    command: ["node", "src/production/email-business-server.js"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      QIYU_BUSINESS_DATABASE_URL: ${QIYU_BUSINESS_DATABASE_URL:?Account-scoped business login}
+      QIYU_EMAIL_READER_DATABASE_URL: ${QIYU_EMAIL_READER_DATABASE_URL:?Session reader login}
+      QIYU_PROVIDER_CONFIG_JSON: ${QIYU_PROVIDER_CONFIG_JSON:?Approved production provider registry}
+      QIYU_LLM_PROVIDER: qwen
+      QIYU_BAILIAN_API_KEY: ${QIYU_BAILIAN_API_KEY:-}
+      QWEN_BASE_URL: https://api.deepseek.com
+      QWEN_MODEL: ${QWEN_MODEL:?Approved DeepSeek model}
+      QWEN_API_KEY: ${QWEN_API_KEY:?Model credential}
+      QIYU_REALTIME_CALL_ENABLED: ${QIYU_REALTIME_CALL_ENABLED:-0}
+      VOLCENGINE_REALTIME_API_KEY: ${VOLCENGINE_REALTIME_API_KEY:-}
+      VOLCENGINE_REALTIME_APP_ID: ${VOLCENGINE_REALTIME_APP_ID:-}
+      VOLCENGINE_REALTIME_ACCESS_KEY: ${VOLCENGINE_REALTIME_ACCESS_KEY:-}
+      VOLCENGINE_REALTIME_MODEL: ${VOLCENGINE_REALTIME_MODEL:-}
+      VOLCENGINE_REALTIME_SPEAKER: ${VOLCENGINE_REALTIME_SPEAKER:-}
+      QIYU_TEXT_MODERATION_PROVIDER: tencent
+      TENCENT_SECRET_ID: ${TENCENT_SECRET_ID:?Text moderation identity}
+      TENCENT_SECRET_KEY: ${TENCENT_SECRET_KEY:?Text moderation credential}
+      TENCENT_REGION: ${TENCENT_REGION:-ap-guangzhou}
+      TENCENT_TEXT_MODERATION_BIZ_TYPE: ${TENCENT_TEXT_MODERATION_BIZ_TYPE:-}
+    ports: ["127.0.0.1:3302:3000"]
+    networks: [default, egress]
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+networks:
+  default:
+    external: true
+    name: ${QIYU_DATABASE_NETWORK:?Existing network with the target postgres service}
+  egress:
+    external: true
+    name: qiyu-email-egress

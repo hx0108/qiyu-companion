@@ -1,10 +1,30 @@
+const {createShareGrantFromBody,listShareGrants,revokeShareGrantFromBody,validateCreateShareGrantBody}=require('./domain/companion-share-grant-api');
 'use strict';
+const { withinAssetWindow, nextTurnTime, retentionExpired, candidateExpired } = require('./domain/memory-validity');
+const { compareMessages } = require('./domain/summary-sources');
+const { isRoleRoute } = require('./role-creation/routes');
+const emailArchive = require('./production/email-character-archive');
+const { journalListOptions, journalListPage } = require('./domain/interaction-journal-list');
+const { allocateCharacterSlot, characterCapacityForAccount } = require('./domain/character-capacity');
+const { changeCharacterState } = require('./domain/character-lifecycle');
+const { createActivity, actActivity, ownActivity, publicActivity, activityCatalog } = require('./domain/interaction-activity-api');
+const { resolveCharacterScope } = require('./domain/character-scope');
+const { journalSourceResolver, resolveJournalSources } = require('./domain/interaction-journal-sources');
+const { readJournal, editJournal, saveJournal } = require('./domain/interaction-journal');
+const { enqueueJournalJob, getJournalJob, cancelJournalJob } = require('./domain/interaction-journal-jobs');
+const { createRoom, acceptRoomInput, stopRoom } = require('./domain/room-service');
+const { roomContext } = require('./domain/room-context');
+const { publicChainJob } = require('./domain/interaction-chain-jobs');
+const { createInteractionRuntime } = require('./domain/interaction-runtime');
+const { readRoomEvents } = require('./domain/room-events');
+const { createRoomCallService } = require('./domain/room-call-service');
+const { createRoomCallMediaCoordinator, commitPlayedRoomMedia } = require('./domain/room-call-media');
+const { createRoomCallUsage, hasRoomSpeechMinutes } = require('./domain/room-call-usage');
 
 const http = require('node:http');
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { evaluateAccess } = require('./domain/access-policy');
 const { generateReply, mockPlanProposer } = require('./domain/mock-adapter');
 const { assessSafety, responseForExistingSafetyMode } = require('./domain/safety-policy');
 const { assessModelOutputAuthority } = require('./domain/model-output-policy');
@@ -15,16 +35,28 @@ const { MAX_ASR_AUDIO_BYTES, VOICE_FORMATS } = require('./providers/tencent-asr-
 const { DailyChatUsageError, commitDailyChatUsage, currentDailyChatUsage, estimateInputTokens, inputTokensFromProviderUsage, releaseDailyChatUsage, reserveDailyChatUsage } = require('./domain/daily-chat-usage');
 const { SubscriptionLifecycle } = require('./domain/subscription-lifecycle');
 const { MediaEntitlementService } = require('./domain/media-entitlement-service');
+const cnUsage = require('./domain/cn-membership-usage');
 const personaRelease = require('./domain/persona-release-service');
 const { evaluateProactiveDispatch } = require('./domain/proactive-policy');
 const { PROACTIVE_TEMPLATES } = require('./domain/proactive-templates');
 const { AuthService } = require('./domain/auth-service');
 const { MemoryTrialInviteAuth, TrialAuthError } = require('./domain/trial-invite-auth');
 const { tagWithAigcMetadata, tagPngWithAigcMetadata, tagJpegWithAigcMetadata, AIGC_MARK_VERSION_AUDIO, AIGC_MARK_VERSION_IMAGE } = require('./media/aigc-metadata');
-const { rankRelationshipAssets } = require('./domain/relationship-recall');
-const { registerAccountDeletionTargets, registerConversationDeletionTargets, registerDeletionTargets, completeDeletionTarget, failDeletionTarget, runAccountDeletionCleanup, deletionReceipt } = require('./domain/deletion-orchestration');
-const { advanceImageJob, releaseImageEntitlement } = require('./domain/image-job-advance');
+const { rankRelationshipAssets, lexicalPhrases } = require('./domain/relationship-recall');
+const { recallSubject, selectThreadEvidence, fuseRankings, boundedAssets } = require('./domain/memory-v31-recall');
+const memoryV41 = require('./domain/memory-v41-recall');
+const v41Scope = require('./domain/memory-v41-scope');
+const v41Write = require('./domain/memory-v41-write');
+const v41Interactions = require('./domain/memory-v41-interactions');
+const v41Controls = require('./domain/memory-v41-controls');
+const { registerAccountDeletionTargets, registerDeletionTargets, completeDeletionTarget, failDeletionTarget, runAccountDeletionCleanup, deletionReceipt } = require('./domain/deletion-orchestration');
+const { advanceImageJob, releaseImageEntitlement, assertImageCharacter } = require('./domain/image-job-advance');
 const { recordOperationMetric, providerName, providerModelVersion, moderateTextWithMetric, moderateImageWithMetric } = require('./domain/operation-metrics');
+const { observeReply } = require('./domain/chat-usage');
+const { automaticAllowed, admitMemoryTurn, canExtract, completeMemoryTurn, startRejection, rejectionElapsed, rejectionStamp } = require('./domain/memory-turn');
+const { normalizeFact, isFactBlocked, sameFact, isMemoryRefusal, applyMemoryFactControls, factRecallFilter, keepOriginalFact, isExplicitResave, normalizedFactValue, conflictingAssets, validFactSource, hasFactConflict } = require('./domain/memory-fact-controls');
+const { eligibleLegacyCandidate, confirmOnce } = require('./domain/legacy-candidate-policy');
+const { markEffectiveChatTurn } = require('./domain/effective-chat-turn');
 const { resolveEmotion, emotionSpeedHint, isSupportedEmotionCategory, sanitizeTtsText, truncateForTts, mp3DurationSeconds } = require('./domain/tts-delivery');
 const { invalidateSummaries, validSummary } = require('./domain/conversation-summary');
 const { cancelConversationSummaryJobs, enqueueConversationSummary, replayConversationSummaryDeadLetter } = require('./domain/conversation-summary-worker');
@@ -34,19 +66,22 @@ const { buildCostReport, parseRateCard } = require('./domain/cost-accounting');
 const reviewerIdentity = require('./domain/reviewer-identity');
 const { inspectContextImage } = require('./domain/context-image-policy');
 const { guardPersonaReply, createPersonaStreamGuard, oocFallback } = require('./domain/persona-output-guard');
-const { deriveEpisodeCandidate } = require('./domain/episode-memory');
+const { deriveEpisodeCandidate, eligibleEpisodeForRecall } = require('./domain/episode-memory');
 const { explicitFact, deriveFactCandidate, unresolvedFactKeys, contextBridge } = require('./domain/memory-quality');
 const { decideAutomaticMemory, automaticMemoryCandidate } = require('./domain/automatic-memory-policy');
 const { enqueueLifeEventExtraction } = require('./domain/life-event-extraction-worker');
 const { enqueueAutomaticMemory } = require('./domain/automatic-memory-v2');
 const { confirmLifeEventFromCandidate, listLifeEvents, getLifeEvent, reviseLifeEvent, deleteLifeEvent, findLifeEvent, publicLifeEvent, lifeEventDisplayText } = require('./domain/life-event-service');
-const { messageMemoryReferences, buildMemoryRefs, recordMessageMemoryRefs, clearExpiredMessageMemoryLinks } = require('./domain/memory-reference-service');
+const { messageMemoryReferences, budgetMemoryRefs, replyMemoryRefs, recordRecallDelivery, createOutboundMemoryGuard, VERIFY_OUTBOUND, recordMessageMemoryRefs, blockedMemorySource } = require('./domain/memory-reference-service');
+const { filterRevokedMessages } = require('./domain/memory-deletion');
+const { privateSharedContext, assertPrivateSharedContext } = require('./domain/private-shared-context');
+const { memoryV3ReadEnabled } = require('./domain/memory-v3-rollout');
 const { validateFollowupGrantRequest } = require('./domain/followup-schema');
-const { grantFollowup, revokeFollowup, listFollowupStatus, invalidateFollowupsOnRevision, revokeFollowupsOnDeletion, publicFollowupGrant, publicFollowupJob, computeLocalDateInZone, claimDailySlot } = require('./domain/followup-service');
+const { grantFollowup, revokeFollowup, listFollowupStatus, invalidateFollowupsOnRevision, publicFollowupGrant, publicFollowupJob, computeLocalDateInZone, claimDailySlot } = require('./domain/followup-service');
 // 六项能力 A3：计划/卡片/审批（方案 §4.4-4.6）。plan-service 是
 // companionPlans/Steps/artifactCards 投影唯一写者；action-gate 拥有动作白名单。
 const { validatePlanDraftRequest, validateStepPatch, validateAcceptRequest } = require('./domain/plan-schema');
-const { createPlanDraft, acceptPlan, pausePlan, resumePlan, cancelPlan, completePlan, patchPlanStep, listPlans, getPlan, findPlan: findCompanionPlan, planSteps, ensureArtifactCard, pausePlansOnEventCancellation, cleanupPlansOnEventDeletion, publicPlan, publicArtifactCard } = require('./domain/plan-service');
+const { createPlanDraft, acceptPlan, pausePlan, resumePlan, cancelPlan, completePlan, patchPlanStep, listPlans, getPlan, findPlan: findCompanionPlan, planSteps, ensureArtifactCard, pausePlansOnEventCancellation, publicPlan, publicArtifactCard } = require('./domain/plan-service');
 const { buildEventCard, buildReadingLogCard, buildPlanCard, renderCardMarkdown, validateCardActions } = require('./domain/artifact-card');
 const { ACTION_TYPE_REGISTRY, canonicalParametersDigest, proposeAction, lapseIfExpired, approveAction, rejectAction, cancelAction, assertExecutable, recordTransparentAction, publicActionRequest } = require('./domain/action-gate');
 const { composePlanProposal } = require('./domain/plan-composer');
@@ -56,6 +91,8 @@ const { CALL_AUDIO_MAX_TURN_BYTES, CallAudioBufferRegistry } = require('./domain
 const { CallSessionError, TURN_TERMINAL_STATES, callTurns, createCall, createTurn, endCall, ensureCallWithinLimits, ownCall, ownTurn, publicCall, publicTurn, reapExpiredCalls, requireActiveCall, settleTurn, transitionTurn } = require('./domain/call-session');
 const { CALL_AUDIO_MIME_TYPE, executeCallTurn, executeGreeting, previewGreeting, settleTurnSafely } = require('./domain/call-turn-engine');
 const { RealtimeCallRegistry, REALTIME_MAX_DURATION_MS, providerSessionContext } = require('./domain/realtime-call');
+const { bindRealtimeSources, bindCompletedPair, realtimeSourceRevision } = require('./domain/realtime-sources');
+const chatGrant = require('./production/chat-provider-grant');
 const { attachRealtimeMediaWebSocket } = require('./domain/realtime-media-websocket');
 
 const TOKENS = new Map([
@@ -95,6 +132,7 @@ const STATIC_FILES = new Map([
   ['/', { file: path.resolve(__dirname, '../../web/index.html'), type: 'text/html; charset=utf-8' }],
   ['/favicon.svg', { file: path.resolve(__dirname, '../../web/favicon.svg'), type: 'image/svg+xml' }],
   ['/app.js', { file: path.resolve(__dirname, '../../web/app.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/journal-ui.js', { file: path.resolve(__dirname, '../../web/journal-ui.js'), type: 'text/javascript; charset=utf-8' }],
   ['/character-appearance.js', { file: path.resolve(__dirname, '../../web/character-appearance.js'), type: 'text/javascript; charset=utf-8' }],
   ...['male-01', 'male-02', 'male-03', 'female-01', 'female-02', 'female-03'].map((id) => [`/assets/portraits/${id}.png`, { file: path.resolve(__dirname, `../../web/assets/portraits/${id}.png`), type: 'image/png' }]),
   ['/encrypted-session.js', { file: path.resolve(__dirname, '../../web/encrypted-session.js'), type: 'text/javascript; charset=utf-8' }],
@@ -103,6 +141,12 @@ const STATIC_FILES = new Map([
   ['/realtime-call-client.js', { file: path.resolve(__dirname, '../../web/realtime-call-client.js'), type: 'text/javascript; charset=utf-8' }],
   ['/memory-panel.js', { file: path.resolve(__dirname, '../../web/memory-panel.js'), type: 'text/javascript; charset=utf-8' }],
   ['/companion-cards.js', { file: path.resolve(__dirname, '../../web/companion-cards.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/interaction-ui.js', { file: path.resolve(__dirname, '../../web/interaction-ui.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/room-ui.js', { file: path.resolve(__dirname, '../../web/room-ui.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/room-call-client.js', { file: path.resolve(__dirname, '../../web/room-call-client.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/room-call-transport.js', { file: path.resolve(__dirname, '../../web/room-call-transport.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/room-voice-session.js', { file: path.resolve(__dirname, '../../web/room-voice-session.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/room-event-client.js', { file: path.resolve(__dirname, '../../web/room-event-client.js'), type: 'text/javascript; charset=utf-8' }],
   ['/manifest.webmanifest', { file: path.resolve(__dirname, '../../web/manifest.webmanifest'), type: 'application/manifest+json; charset=utf-8' }],
   ['/service-worker.js', { file: path.resolve(__dirname, '../../web/service-worker.js'), type: 'text/javascript; charset=utf-8' }],
   ['/styles.css', { file: path.resolve(__dirname, '../../web/styles.css'), type: 'text/css; charset=utf-8' }],
@@ -119,25 +163,66 @@ const STATIC_FILES = new Map([
   ['/designs/qiyu-v1-handoff/tokens/tokens.css', { file: path.resolve(__dirname, '../../web/tokens.css'), type: 'text/css; charset=utf-8' }]
 ]);
 
-function createApp({ store = new DevelopmentStore(), replyGenerator = generateReply, streamingReplyGenerator = null, summaryGenerator = null, summaryEnabled = true, textModerator = null, asrTranscriber = null, ttsGenerator = null, emotionJudge = null, skillDistiller = null, mediaStore = new LocalPrivateMediaStore(), imageGenerator = null, imageModerator = null, imageStore = null, imageResultFetcher = null, imageEntitlementService = null, trialAuthEnabled = false, trialAuth = null, embeddingProvider = null, featureFlags = null, smsSender = null, voiceCallEnabled = false, realtimeProvider = null, realtimeCallEnabled = false, devFlags = null, planProposer = mockPlanProposer } = {}) {
+function createApp({ cnMembership = null, storyV2 = null, roleCreation = null, store = new DevelopmentStore(), replyGenerator = generateReply, streamingReplyGenerator = null, summaryGenerator = null, summaryEnabled = true, summaryReadEnabled = summaryEnabled, textModerator = null, asrTranscriber = null, ttsGenerator = null, emotionJudge = null, skillDistiller = null, mediaStore = new LocalPrivateMediaStore(), imageGenerator = null, imageModerator = null, imageStore = null, imageResultFetcher = null, imageEntitlementService = null, trialAuthEnabled = false, trialAuth = null, emailAuthEnabled = false, emailSessionReader = null, publicRequestPolicy = null, publicProfile = null, emailDelivery = null, emailAuthKey = process.env.QIYU_EMAIL_AUTH_KEY, embeddingProvider = null, featureFlags = null, smsSender = null, voiceCallEnabled = false, realtimeProvider = null, realtimeCallEnabled = false, devFlags = null, planProposer = mockPlanProposer, interactionProviders = null, emailInteractionProviders = null, emailActivityContent = null, emailRoomInputHandler = null, emailPrivateReading = null, interactionStoryRegistry = null, roomVoiceResolver = null, roomMediaProviders = null, syntheticRoomInputHandler = null, isolatedRoomInputHandler = null, syntheticRoomVoiceBudget = null } = {}) {
   // 六项能力开发开关：未注入时全关，所有新路径惰性（既有行为零变化）。
+  const emailLogin = emailAuthEnabled ? new (require('./persistence/email-login').EmailLogin)({
+    pool: store.pool, delivery: emailDelivery, key: emailAuthKey
+  }) : null;
+  if (emailSessionReader && (emailLogin || typeof emailSessionReader.resolveSession !== 'function')) {
+    throw new TypeError('Select one email authentication service');
+  }
+  if (publicProfile === 'email-companion' && (!emailSessionReader || !publicRequestPolicy)) {
+    throw new Error('The email companion requires an email session reader and a public request policy');
+  }
+  trialAuthEnabled ||= emailAuthEnabled || Boolean(emailSessionReader);
   const resolvedDevFlags = trialAuthEnabled ? parseDevFlags({ QIYU_TRIAL_AUTH: 'invite' }) : devFlags || safeDevFlags();
-  const realtimeRegistry = createRealtimeRegistry({ store, textModerator, trialAuthEnabled, devFlags: resolvedDevFlags, provider: realtimeProvider });
+  if (!summaryEnabled) summaryGenerator = null;
+  const realtimeRegistry = createRealtimeRegistry({ store, summaryGenerator, textModerator, trialAuthEnabled, devFlags: resolvedDevFlags, provider: realtimeProvider });
+  if (emailInteractionProviders && (!emailSessionReader || !publicRequestPolicy)) {
+    throw new TypeError('Email interaction providers require an authenticated public route policy');
+  }
+  const interactionRuntime = createInteractionRuntime({ store, providers: emailInteractionProviders || (trialAuthEnabled ? {} : interactionProviders || {}) });
+  const emailRoomService = Boolean(emailSessionReader && publicRequestPolicy && emailRoomInputHandler && emailInteractionProviders);
+  // CN-D1 is unresolved. Only synthetic account IDs may enter the local candidate.
+  const localEmailStory=storyV2?.localEmailFixture===true && emailSessionReader && publicRequestPolicy && store.pool;
+  const publicStory=storyV2 && emailSessionReader && publicRequestPolicy &&
+    require('./production/email-story-channel').isPublicStory(storyV2,store.pool);
+  const storyRuntime = publicStory
+    ? require('./domain/story-v2').createRuntime(store,{...storyV2,checkText:requireEmailTextAccess,maintenance:true})
+    : storyV2 && ((!trialAuthEnabled && !publicRequestPolicy)||localEmailStory) && process.env.NODE_ENV!=='production'
+    ? require('./domain/story-v2').createRuntime(store,{...storyV2,checkText:localEmailStory?requireEmailTextAccess:null}) : null;
+  const roomMediaDeps = {...((emailRoomService || !trialAuthEnabled) && roomMediaProviders || {}),voiceResolver:roomVoiceResolver,usage:createRoomCallUsage(),costBudget:process.env.NODE_ENV === 'test' && syntheticRoomVoiceBudget ? syntheticRoomVoiceBudget : require('./persistence/postgres-room-voice-budget').createRoomVoiceBudget(process.env)};
   let realtimeMediaTransport;
+  // Only the dedicated domestic email companion can mount the five exact routes.
+  if (cnMembership && (!emailSessionReader || !publicRequestPolicy || publicProfile!=='email-companion' ||
+      store.cnMembershipEnabled!==true)) throw Error('CN_MEMBERSHIP_SCOPE_REQUIRED');
+  const monthApi=cnMembership && require('./production/cn-membership-http');
   const server = http.createServer(async (req, res) => {
     const requestId = validRequestId(req.headers['x-request-id']) || `req_${randomUUID()}`;
     try {
       const url = new URL(req.url, 'http://localhost');
-      const staticFile = req.method === 'GET' && STATIC_FILES.get(url.pathname);
+      const staticFile = req.method === 'GET' && (STATIC_FILES.get(url.pathname) || (storyRuntime && require('./domain/story-v2/http').assets.get(url.pathname)));
+      const storyRoute = storyRuntime && /^\/api\/v1\/story-runs(?:\/|$)/.test(url.pathname);
+      if(storyRuntime&&!publicStory)require('./domain/story-v2/http').localOnly(req);
+      if (monthApi && monthApi.accepts(req.method,url.pathname)) {
+        return await monthApi.handle({req,res,path:url.pathname,store,reader:emailSessionReader,config:cnMembership,send,requestId});
+      }
+      if (publicRequestPolicy && !publicRequestPolicy({ method: req.method, pathname: url.pathname, staticFile })) {
+        throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+      }
       if (staticFile) return await sendStatic(res, staticFile, requestId);
-      const body = await readJson(req);
-      const result = await routeWithPersistence({ req, body, url, store, replyGenerator, streamingReplyGenerator, summaryGenerator, summaryEnabled, textModerator, asrTranscriber, ttsGenerator, emotionJudge, skillDistiller, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService, trialAuthEnabled, trialAuth, embeddingProvider, featureFlags, smsSender, voiceCallEnabled, realtimeProvider, realtimeCallEnabled, realtimeRegistry, realtimeMediaTransport, devFlags: resolvedDevFlags, planProposer, requestId });
+      const body = storyRoute && req.method === 'POST' ? await require('./domain/story-v2/http').read(req) : publicRequestPolicy && req.method === 'POST'
+        ? await require('./production/request-json').readObject(req, roleBodyLimit(req.method,url.pathname) ||
+            (/^\/api\/v1\/conversations\/[\w-]+\/context-images$/.test(url.pathname) ? 11 * 1024 * 1024 : 3 * 1024 * 1024))
+        : await readJson(req, url.pathname);
+      const result = await routeWithPersistence({ req, body, url, store, cnMembership, storyRuntime, roleCreation, replyGenerator, streamingReplyGenerator, summaryGenerator, summaryEnabled, summaryReadEnabled, textModerator, asrTranscriber, ttsGenerator, emotionJudge, skillDistiller, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, imageEntitlementService, trialAuthEnabled, trialAuth, emailLogin, emailSessionReader, publicRequestPolicy, publicProfile, embeddingProvider, featureFlags, smsSender, voiceCallEnabled, realtimeProvider, realtimeCallEnabled, realtimeRegistry, realtimeMediaTransport, devFlags: resolvedDevFlags, planProposer, interactionRuntime, emailActivityContent, emailRoomInputHandler, emailPrivateReading, interactionStoryRegistry: emailActivityContent?.storyRegistry || (trialAuthEnabled ? null : interactionStoryRegistry), roomVoiceResolver, roomMediaDeps, requestId, syntheticRoomInputHandler: process.env.NODE_ENV === 'test' ? syntheticRoomInputHandler : (process.env.NODE_ENV === 'development' ? isolatedRoomInputHandler : null) });
       if (result.sseLive) return sendLiveEventStream(res, result, requestId);
       if (result.sse) return sendEventStream(res, result, requestId);
       if (result.binary) return sendBinary(res, result, requestId);
       send(res, result.status, result.body, requestId, result.contentType);
     } catch (error) {
       const status = error.status || 500;
+      if (status === 413) res.setHeader('Connection', 'close');
       send(res, status, { error: {
         code: error.code || 'INTERNAL_ERROR',
         // 域层主动抛出的 API 错误带 status/code（如登录失败、权限不足、状态机
@@ -149,7 +234,21 @@ function createApp({ store = new DevelopmentStore(), replyGenerator = generateRe
       } }, requestId);
     }
   });
-  realtimeMediaTransport = attachRealtimeMediaWebSocket(server, { registry: realtimeRegistry });
+  if (publicRequestPolicy && !(realtimeCallEnabled && realtimeProvider)) {
+    server.on('upgrade', (_request, socket) => socket.destroy());
+  } else {
+    if (publicRequestPolicy) server.on('upgrade', (request, socket) => {
+      if (!/^\/api\/v1\/realtime-calls\/rt_[A-Za-z0-9-]+\/audio-socket$/.test(request.url)) socket.destroy();
+    });
+    realtimeMediaTransport = attachRealtimeMediaWebSocket(server, { registry: realtimeRegistry });
+  }
+  server.interactionRuntime = interactionRuntime;
+  if(storyRuntime)server.storyRuntime=storyRuntime;
+  if (realtimeCallEnabled && realtimeProvider && store.subscribeRealtimeRevocations) {
+    const unsubscribe = store.subscribeRealtimeRevocations(id => realtimeRegistry.invalidate(id));
+    server.once('close', unsubscribe);
+  }
+  server.on('close', () => interactionRuntime.close());
   return server;
 }
 
@@ -157,10 +256,149 @@ async function routeWithPersistence(context) {
   const { req, body, store, url, trialAuth, trialAuthEnabled } = context;
   // Postgres 模式的认证仓库由 store 延迟提供；登录、刷新和后续 Bearer
   // 校验必须复用同一个仓库，不能只在创建会话的路由里临时解析。
-  const resolvedTrialAuth = trialAuth || (trialAuthEnabled ? trialAuthFor(store) : null);
+  if (context.emailSessionReader && url.pathname.startsWith('/api/v1/auth/')) {
+    throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+  }
+  if (context.emailLogin && url.pathname.startsWith('/api/v1/auth/')) {
+    if (req.method === 'POST') {
+      if (url.pathname === '/api/v1/auth/email-challenges') {
+        return ok(await context.emailLogin.challenge(body, req.socket.remoteAddress));
+      }
+      if (url.pathname === '/api/v1/auth/email-sessions') {
+        return created(await context.emailLogin.session(body, req.headers.authorization));
+      }
+      if (url.pathname === '/api/v1/auth/email-sessions/refresh') {
+        return ok(await context.emailLogin.refresh(body));
+      }
+    }
+    throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+  }
+  const emailIdentity = context.emailSessionReader || context.emailLogin;
+  const resolvedTrialAuth = emailIdentity || trialAuth || (trialAuthEnabled ? trialAuthFor(store) : null);
   // 邀请码封测不能回退到旧的开发 token 或开发支付回调；两种认证模型必须互斥。
-  const accountId = (await accountIdForRequest(req, store, resolvedTrialAuth, { allowDevelopmentTokens: !trialAuthEnabled }))
-    || (!trialAuthEnabled ? verifiedDevelopmentCallbackAccountId(req, url, body, store) : null);
+  const paymentCallback = req.method === 'POST' && url.pathname === '/api/v1/callbacks/payments/development-simulated';
+  const emailSession = emailIdentity && await emailIdentity.resolveSession(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+  context.emailAuthenticated = Boolean(emailSession?.account_id);
+  context.closedTrialAccess = emailIdentity ? Boolean(emailSession?.has_trial_access) : trialAuthEnabled;
+  // The separate production reader grants signed-in realtime access. The legacy
+  // combined email login keeps the invitation entitlement for this capability.
+  context.realtimeAccess = context.emailSessionReader ? context.emailAuthenticated : context.closedTrialAccess;
+  const accountId = paymentCallback
+    ? (!trialAuthEnabled ? verifiedDevelopmentCallbackAccountId(req, url, body, store) : null)
+    : emailIdentity ? emailSession?.account_id : await accountIdForRequest(req, store, resolvedTrialAuth, { allowDevelopmentTokens: !trialAuthEnabled });
+  if (context.storyRuntime && /^\/api\/v1\/story-runs(?:\/|$)/.test(url.pathname)) return context.storyRuntime.handle(accountId,context);
+  // A pre-migration email process can outlive the rollout. Resolve its
+  // read-only compatibility scope before both V3 and legacy dispatch.
+  if (!context.roleCreation && context.emailAuthenticated && context.publicProfile==='email-companion' && store.pool &&
+      (isRoleRoute(req.method,url.pathname) || require('./role-creation').scopeFor(req.method,url.pathname) ||
+       (req.method==='POST' && ['/api/v1/characters','/api/v1/characters/imports','/api/v1/privacy/companion-features'].includes(url.pathname)))) {
+    context.roleCreation=await require('./role-creation/config').disabledEmailRoleConfig(store.pool);
+  }
+  if (isRoleRoute(req.method,url.pathname)) {
+    return require('./role-creation').dispatch(context,accountId,{
+      createCharacter,createConversation,emptyPreferences,sanitizePreferences
+    });
+  }
+  if (req.method === 'POST' && url.pathname === '/api/v1/development/offer-events') {
+    const syntheticAccount = accountId && [...TOKENS.values()].some(id => store.resolveAccountId?.(id) === accountId);
+    if (trialAuthEnabled || !store.pool || !syntheticAccount || !['development', 'test'].includes(process.env.NODE_ENV)) {
+      throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    }
+    const plan = typeof body?.sku === 'string' && findPlan(body.sku);
+    if (!plan || !isUuid(body.exposure_id) || !['offer_viewed', 'checkout_clicked'].includes(body.event_type) ||
+        Object.keys(body).length !== 3) throw apiError(400, 'VALIDATION_ERROR', '无效的开发报价事件');
+    const { recordDevelopmentOffer } = require('./persistence/postgres-development-offers');
+    return ok(await recordDevelopmentOffer(store.pool, accountId, {
+      exposureId: body.exposure_id, plan, currency: SUBSCRIPTION_CATALOG.currency,
+      clicked: body.event_type === 'checkout_clicked'
+    }));
+  }
+  if (url.pathname === '/api/v1/privacy/trial-behavior' || url.pathname === '/api/v1/trial-behavior-events') {
+    if (!trialAuthEnabled || !store.pool) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    if (!accountId) throw apiError(401, 'AUTH_REQUIRED', '需要有效的试用会话');
+    const { trialBehavior, validTrialBehaviorEvent, trialBehaviorBatchLimit } = require('./persistence/postgres-trial-behavior');
+    if (url.pathname.endsWith('/privacy/trial-behavior')) {
+      if (req.method === 'GET') return ok(await trialBehavior(store.pool, accountId));
+      if (req.method === 'POST' && typeof body?.enabled === 'boolean' &&
+          (Object.keys(body).length === 1 || (Object.keys(body).length === 2 && body.enabled && body.include_relationship_actions === true))) {
+        return ok(await trialBehavior(store.pool, accountId, { enabled: body.enabled,
+          includeRelationshipActions: body.include_relationship_actions }));
+      }
+    } else if (req.method === 'POST' && body && !Array.isArray(body)) {
+      if (validTrialBehaviorEvent(body)) return ok(await trialBehavior(store.pool, accountId, { event: body }));
+      const events = body.events;
+      if (Object.keys(body).length === 1 && Array.isArray(events) && events.length > 0 &&
+          events.length <= trialBehaviorBatchLimit && events.every(validTrialBehaviorEvent) &&
+          new Set(events.map(event => event.event_id.toLowerCase())).size === events.length) {
+        return ok(await trialBehavior(store.pool, accountId, { events }));
+      }
+    }
+    throw apiError(400, 'VALIDATION_ERROR', '无效的试用分析请求');
+  }
+  const guardedRoomMessage=req.method==='POST'&&/^\/api\/v1\/rooms\/([^/]+)\/messages$/.exec(url.pathname);
+  if (guardedRoomMessage && context.emailAuthenticated && context.publicRequestPolicy) {
+    if (process.env.QIYU_ROOMS !== 'enabled' || !context.emailRoomInputHandler) throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    return context.emailRoomInputHandler({context,accountId,roomId:guardedRoomMessage[1],body});
+  }
+  if(accountId&&guardedRoomMessage&&['development','test'].includes(process.env.NODE_ENV)&&process.env.QIYU_ROOM_INPUT_PREMODERATION==='true'){
+    if(process.env.QIYU_ROOMS!=='enabled'||trialAuthEnabled||!['acct_dev_alice','acct_dev_bob','00000000-0000-7000-8000-0000000000a1','00000000-0000-7000-8000-0000000000b2'].includes(accountId))throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    const roomId=guardedRoomMessage[1],safety=require('./domain/safety-policy');
+    const crisis=async scoped=>{
+      const account=scoped.accounts.get(accountId),room=scoped.companionRooms.get(roomId);
+      if(!account||!room||room.account_id!==accountId)throw apiError(404,'RESOURCE_NOT_FOUND','房间不存在');
+      if(!safety.responseForExistingSafetyMode(account.safety_mode)&&!(typeof body?.text==='string'&&safety.assessSafety(body.text)))return null;
+      return route({...context,store:scoped,trialAuth:resolvedTrialAuth,authenticatedAccountId:accountId});
+    };
+    let crisisResult;
+    if(typeof store.withAccountTransaction==='function'){
+      if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId))throw apiError(400,'VALIDATION_ERROR','房间格式不正确');
+      crisisResult=await store.withAccountTransaction(accountId,crisis,{lockMemory:true,roomScope:{roomId,clientActionId:body?.client_message_id}});
+    }else crisisResult=await crisis(store);
+    if(crisisResult)return crisisResult;
+    if(['test','development'].includes(process.env.NODE_ENV)&&typeof context.syntheticRoomInputHandler==='function')return context.syntheticRoomInputHandler({context,accountId,roomId,body});
+    // Cleanup and the full HTTP transaction path remain unverified.
+    throw apiError(503,'ROOM_INPUT_MODERATION_UNAVAILABLE','房间输入审核尚不可启用');
+  }
+  const characterImpactPath=/^\/api\/v1\/characters\/([^/]+)\/deletion-impact$/.exec(url.pathname);
+  if(accountId&&req.method==='GET'&&characterImpactPath){
+    if(process.env.QIYU_CHARACTER_LIFECYCLE!=='enabled')throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    const characterId=characterImpactPath[1];
+    const read=scoped=>{const account=scoped.accounts.get(accountId);if(!account)throw apiError(404,'RESOURCE_NOT_FOUND','资源不存在');authorize(account,'DATA_RIGHTS',scoped);return ok({impact:require('./domain/character-deletion-impact').characterDeletionImpact(scoped,{accountId,characterId})});};
+    return store.withAccountTransaction?store.withAccountTransaction(accountId,read,{characterDeletionImpactScope:{characterId}}):read(store);
+  }
+  const summaryPath=/^\/api\/v1\/rooms\/([^/]+)\/summaries$/.exec(url.pathname);
+  if(accountId&&summaryPath&&['POST','GET'].includes(req.method)){
+    if(process.env.QIYU_ROOMS!=='enabled'||trialAuthEnabled||!['acct_dev_alice','acct_dev_bob','00000000-0000-7000-8000-0000000000a1','00000000-0000-7000-8000-0000000000b2'].includes(accountId))throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    const roomId=summaryPath[1],uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if(!uuid.test(roomId))throw apiError(400,'VALIDATION_ERROR','房间格式不正确');
+    const check=scoped=>{authorize(scoped.accounts.get(accountId),req.method==='POST'?'SEND_MESSAGE':'DATA_RIGHTS',scoped);const room=scoped.companionRooms.get(roomId);if(!room||room.account_id!==accountId)throw apiError(404,'RESOURCE_NOT_FOUND','房间不存在');return require('./domain/room-summary').roomSummaryMetadata(scoped,accountId).filter(x=>x.room_id===roomId);};
+    const metadata=store.withAccountTransaction?await store.withAccountTransaction(accountId,check,{roomScope:{roomId}}):check(store);
+    if(req.method==='GET')return ok({summaries:metadata});
+    const requestId=req.headers['idempotency-key'];
+    if(typeof requestId!=='string'||!requestId.trim()||requestId.length>128||!body||Object.keys(body).some(k=>!['sources','expected_epoch'].includes(k))||!Number.isSafeInteger(body.expected_epoch)||body.expected_epoch<1||!Array.isArray(body.sources)||!body.sources.length||body.sources.length>100||body.sources.some(r=>!r||Object.keys(r).some(k=>!['message_id','version'].includes(k))||!uuid.test(r.message_id)||!Number.isSafeInteger(r.version)||r.version<1))throw apiError(400,'VALIDATION_ERROR','摘要来源、版本及幂等键必填');
+    const summary=await context.interactionRuntime.runRoomSummary({accountId,roomId,requestId,expectedEpoch:body.expected_epoch,sourceIds:body.sources.map(r=>r.message_id),sourceVersions:body.sources.map(r=>r.version)});
+    const projected=require('./domain/room-summary').roomSummaryMetadata({companionRoomSummaries:new Map([[summary.summary_id,summary]])},accountId)[0];
+    return created({summary:projected});
+  }
+  const readingPath=req.method==='POST'&&/^\/api\/v1\/rooms\/([\da-f-]{36})\/messages\/([\da-f-]{36})\/reading$/i.exec(url.pathname);
+  if(accountId&&readingPath){
+    if(!context.emailAuthenticated||!roomCallsAvailable(context,accountId))throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    const requestId=req.headers['idempotency-key'];
+    if(typeof requestId!=='string'||!requestId.length||requestId.length>128||!body||Object.keys(body).some(key=>!['part','cache_tag'].includes(key))||(body.cache_tag!==undefined&&!/^[a-f0-9]{64}$/.test(body.cache_tag))||!Number.isSafeInteger(body.part)||body.part<0)throw apiError(400,'VALIDATION_ERROR','朗读请求格式不正确');
+    return ok(await require('./domain/room-message-reading').readRoomMessage({store,accountId,roomId:readingPath[1],messageId:readingPath[2],requestId,part:body.part,cacheTag:body.cache_tag,
+      deps:{...context.roomMediaDeps,requireConsent:require('./production/email-room-voice-consent').requireRoomVoiceConsent}}));
+  }
+  const roomMediaPath = req.method === 'POST' && /^\/api\/v1\/room-calls\/([^/]+)\/(audio-turns|continue)$/.exec(url.pathname);
+  if (accountId && roomMediaPath) {
+    if (!roomCallsAvailable(context,accountId)) throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    // The coordinator opens short transactions around each stage. Never hold
+    // the outer account transaction while waiting for ASR, LLM or TTS.
+    const deps = context.emailAuthenticated
+      ? {...context.roomMediaDeps, requireConsent:require('./production/email-room-voice-consent').requireRoomVoiceConsent}
+      : context.roomMediaDeps;
+    const coordinator = createRoomCallMediaCoordinator({store,deps});
+    return ok(await coordinator.generate({accountId,callId:roomMediaPath[1],body,continuation:roomMediaPath[2]==='continue'}));
+  }
   // 通话音频分块只写进程内缓冲（不触任何表）：绕开账户事务，凭缓冲自身的
   // 归属绑定做账户隔离，避免长时间通话期间每 2 秒一次的块上传排队账户事务。
   if (accountId && req.method === 'POST' && /^\/api\/v1\/calls\/[^/]+\/turns\/[^/]+\/audio-chunks$/.test(url.pathname)) {
@@ -172,14 +410,64 @@ async function routeWithPersistence(context) {
     return ok({ next_sequence: session.sequence });
   }
   if (accountId && typeof store.withAccountTransaction === 'function') {
+    const lockPayment = paymentCallback || (context.cnMembership && req.method==='POST' && url.pathname==='/api/v1/subscription-trials') || (req.method === 'POST' && /^\/api\/v1\/subscriptions\/[^/]+\/cancel-renewal$/.test(url.pathname));
     const lockDailyUsage = req.method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/(?:messages|realtime-calls|calls)$/.test(url.pathname);
-    const lockMemory = (req.method === 'POST' && (url.pathname === '/api/v1/privacy/automatic-memory' || /^\/api\/v1\/memory-candidates\/[^/]+\/(?:confirm|confirm-edited|reject)$/.test(url.pathname))) || (['PATCH', 'DELETE'].includes(req.method) && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(url.pathname)) || (req.method === 'DELETE' && /^\/api\/v1\/conversations\/[^/]+$/.test(url.pathname));
+    const activityPath = /^\/api\/v1\/activities(?:\/([^/]+)(?:\/(?:actions|messages))?)?$/.exec(url.pathname);
+    const activityPage = req.method === 'GET' && activityPath && url.pathname.endsWith('/messages') ? activityMessagePage(url.searchParams) : null;
+    const activityScope = activityPath && activityPath[1] !== 'catalog' ? { activityId: activityPath[1], characterId: body?.character_id || url.searchParams.get('character_id'), clientActionId: body?.client_action_id, ...(activityPage ? {includeMessages:true,afterSeq:activityPage.afterSeq,limit:activityPage.limit+1} : {}) } : null;
+    const journalPath = /^\/api\/v1\/journal-entries(?:\/([^/]+))?$/.exec(url.pathname);
+    const jobPath = /^\/api\/v1\/companion-jobs\/([^/]+)(?:\/cancel)?$/.exec(url.pathname);
+    const journalScope = journalPath?.[1] && journalPath[1] !== 'catalog' ? { entryId: journalPath[1] } : null;
+    const journalListScope = req.method === 'GET' && url.pathname === '/api/v1/journal-entries' ? journalListOptions(url.searchParams) : null;
+    const roomJournalSourceScope = req.method === 'POST' && url.pathname === '/api/v1/journal-entries' && body?.room_id ? {roomId:body.room_id,sourceRefs:body.source_ids} : journalListScope?.roomId ? {roomId:journalListScope.roomId,sourceRefs:[]} : null;
+    const activitySourceScope = req.method === 'POST' && url.pathname === '/api/v1/journal-entries' ? { sourceRefs: body?.source_ids } : null;
+    const recovery = req.method === 'GET' && url.pathname === '/api/v1/journal-active-job' ? journalRecoveryOptions(url.searchParams) : null;
+    const companionJobScope = recovery ? {recovery} : jobPath ? { jobId: jobPath[1] } : req.method === 'POST' && activityPath?.[1] && body?.action ? { activityId: activityPath[1] } : null;
+    const interactionExportScope = req.method === 'GET' && url.pathname === '/api/v1/data-exports/relationship-profile';
+    const roomPath = /^\/api\/v1\/rooms(?:\/([^/]+)(?:\/(?:messages|stop|events|calls|reply-streams))?)?$/.exec(url.pathname);
+    const roomCallPath = /^\/api\/v1\/room-calls\/([^/]+)(?:\/(?:interrupt|resume|end|lease))?$/.exec(url.pathname) || /^\/api\/v1\/calls\/([^/]+)\/played$/.exec(url.pathname);
+    const roomCallScope = roomCallPath ? {callId:roomCallPath[1]} : null;
+    const roomEventScope = req.method === 'GET' && roomPath?.[1] && url.pathname.endsWith('/events') ? {roomId:roomPath[1],...roomEventOptions(url.searchParams,req.headers['last-event-id'])} : null;
+    const requestedRoomTurn = url.searchParams.get('turn_id');
+    const roomUuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+    if (roomPath && requestedRoomTurn && !roomUuid.test(requestedRoomTurn)) throw apiError(400,'VALIDATION_ERROR','房间轮次格式不正确');
+    // Leave invalid snapshot identifiers to the authenticated 404 path. Never
+    // bind them to a PostgreSQL UUID when preloading shared sources or summaries.
+    const invalidSnapshot = req.method === 'GET' && roomPath?.[1] && url.pathname === '/api/v1/rooms/' + roomPath[1] && !roomUuid.test(roomPath[1]);
+    const roomScope = roomPath?.[1] && !invalidSnapshot && !['catalog', 'voice-preference'].includes(roomPath[1]) && !roomEventScope ? { roomId: roomPath[1], clientActionId: body?.client_message_id, turnId: requestedRoomTurn } : null;
+    const shareGrantPath = /^\/api\/v1\/share-grants(?:\/([^/]+)\/revoke)?$/.exec(url.pathname);
+    if (shareGrantPath && req.method === 'POST' && !shareGrantPath[1]) {
+      validateCreateShareGrantBody(body);
+      if ([body.source_id,body.target_room_id,body.target_character_id].filter(Boolean).some(id=>!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) throw apiError(400,'INVALID_SHARE_REQUEST','来源或目标格式不正确');
+    }
+    if (shareGrantPath?.[1] && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(shareGrantPath[1])) throw apiError(400,'INVALID_SHARE_REQUEST','授权标识格式不正确');
+    const privateConversationPath = /^\/api\/v1\/conversations\/([^/]+)\/(?:messages|realtime-calls|calls)$/.exec(url.pathname);
+    const historyReadScope=req.method==='GET'&&/^\/api\/v1\/conversations\/([^/]+)\/messages$/.test(url.pathname)?{conversationId:url.pathname.split('/')[4]}:null;
+    const shareGrantScope = historyReadScope ? null : shareGrantPath ? (req.method === 'GET' ? {exportOnly:true} : shareGrantPath[1] ? {grantId:shareGrantPath[1]} : {targetRoomId:body?.target_room_id,targetCharacterId:body?.target_character_id,sourceRefs:body?.source_type && body?.source_id ? [{source_type:body.source_type,source_id:body.source_id}] : []}) : privateConversationPath ? {conversationId:privateConversationPath[1]} : /^\/api\/v1\/media-assets\/[^/]+(?:\/content)?$/.test(url.pathname)?{mediaAssetId:url.pathname.split('/')[4]}:/^\/api\/v1\/conversation-streams\/[^/]+$/.test(url.pathname)&&streamTokens.get(url.pathname.split('/')[4])?.accountId===accountId?{conversationId:streamTokens.get(url.pathname.split('/')[4]).conversationId}:null;
+    const roomListScope = req.method === 'GET' && url.pathname === '/api/v1/rooms' ? roomListOptions(url.searchParams) : null;
+    const characterDeletionPath=req.method==='POST'&&/^\/api\/v1\/characters\/([^/]+)\/deletion$/.exec(url.pathname);
+    const characterDeletionScope=characterDeletionPath?{characterId:characterDeletionPath[1]}:null;
+    const v41Lock = memoryV41.enabled(accountId) && (req.method !== 'GET' ||
+      ['/api/v1/privacy/automatic-memory','/api/v1/home-bootstrap'].includes(url.pathname));
+    const lockMemory = v41Lock || Boolean(context.roleCreation && req.method === 'POST' && url.pathname === '/api/v1/privacy/companion-features') || (req.method !== 'GET' && /^\/api\/v1\/(?:life-events|relationship-assets)\//.test(url.pathname)) || Boolean((activityPath || journalPath || jobPath || roomPath) && req.method !== 'GET') || (req.method === 'POST' && url.pathname === '/api/v1/characters') || (req.method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/(archive|restore)$/.test(url.pathname)) || (req.method === 'POST' && (url.pathname === '/api/v1/privacy/automatic-memory' || /^\/api\/v1\/memory-candidates\/[^/]+\/(?:confirm|confirm-edited|reject|undo-reject)$/.test(url.pathname))) || (['PATCH', 'DELETE'].includes(req.method) && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(url.pathname)) || (req.method === 'DELETE' && /^\/api\/v1\/conversations\/[^/]+$/.test(url.pathname));
     const characterWrite = (req.method === 'PATCH' && /^\/api\/v1\/characters\/([^/]+)$/.exec(url.pathname))
+      || (context.emailAuthenticated && emailArchive.archiveRoute(req.method,url.pathname) && /^\/api\/v1\/characters\/([^/]+)\//.exec(url.pathname))
       || (req.method === 'POST' && /^\/api\/v1\/characters\/([^/]+)\/persona-versions(?:\/\d+\/restore)?$/.exec(url.pathname));
     const lockCharacterId = characterWrite ? characterWrite[1] : null;
     const pendingRealtimeSessions = [];
     try {
-      const result = await store.withAccountTransaction(accountId, (scopedStore) => route({ ...context, store: scopedStore, trialAuth: resolvedTrialAuth, authenticatedAccountId: accountId, pendingRealtimeSessions }), { lockDailyUsage, lockCharacterId, lockMemory });
+      const memoryReadScope = req.method === 'GET' &&
+        /^\/api\/v1\/(?:home-bootstrap|relationship-assets|memory-candidates|memory-recall|timeline|memory-topics|memory-threads)(?:\/|$)/.test(url.pathname)
+        ? { characterId:url.searchParams.get('character_id') || null,
+            batchHome:context.emailAuthenticated === true && context.publicProfile === 'email-companion' &&
+              url.pathname === '/api/v1/home-bootstrap' && v41Lock } : null;
+      const decisionKey = req.headers['idempotency-key'];
+      const refusalScope = req.method === 'POST' && typeof decisionKey === 'string' && decisionKey &&
+        /^\/api\/v1\/memory-candidates\/[^/]+\/(?:reject|undo-reject)$/.test(url.pathname)
+        ? { path:url.pathname, key:decisionKey } : null;
+      const memoryDeletionScope = (req.method === 'DELETE' && /^\/api\/v1\/(?:conversations|relationship-assets|life-events)\/[^/]+$/.test(url.pathname)) ||
+        (req.method === 'GET' && /^\/api\/v1\/(?:conversations|relationship-assets|life-events)\/[^/]+\/deletion-impact$/.test(url.pathname));
+      const result = await store.withAccountTransaction(accountId, (scopedStore) => route({ ...context, store: scopedStore, trialAuth: resolvedTrialAuth, authenticatedAccountId: accountId, pendingRealtimeSessions }), { roleCreationScope:context.roleCreation && require('./role-creation').scopeFor(req.method,url.pathname), memoryReadScope, memoryDeletionScope, refusalScope, lockDailyUsage, lockCharacterId, lockMemory, lockPayment, activityScope, activitySourceScope, roomJournalSourceScope, journalScope, journalListScope, companionJobScope, interactionExportScope, roomScope, roomListScope, roomEventScope, roomCallScope, shareGrantScope, historyReadScope, characterDeletionScope });
       for (const session of pendingRealtimeSessions) context.realtimeRegistry.activate(session);
       return result;
     } catch (error) {
@@ -191,14 +479,15 @@ async function routeWithPersistence(context) {
 }
 
 async function route(context) {
+  const capable=context.req.headers['x-memory-scope']==='v4.1';
   const { req, body, url, store, replyGenerator, streamingReplyGenerator, summaryGenerator, summaryEnabled, textModerator, asrTranscriber, ttsGenerator, emotionJudge, skillDistiller, mediaStore, imageGenerator, imageModerator, imageStore, imageResultFetcher, requestId, trialAuthEnabled, trialAuth, authenticatedAccountId, embeddingProvider, featureFlags, smsSender, voiceCallEnabled, realtimeProvider, realtimeCallEnabled, realtimeRegistry, devFlags, planProposer } = context;
   // 媒体权益服务：显式注入优先（测试），否则使用请求级 store 上挂载的实例（Postgres 请求作用域）。
   const baseEntitlementService = context.imageEntitlementService || store.mediaEntitlementService || null;
-  const imageEntitlementService = withUnlimitedTrialVoice(store, baseEntitlementService || (trialAuthEnabled && store.subscriptions ? new MediaEntitlementService({ store }) : null), trialAuthEnabled);
+  const imageEntitlementService = withUnlimitedTrialVoice(store, baseEntitlementService || (trialAuthEnabled && store.subscriptions ? new MediaEntitlementService({ store }) : null), context.closedTrialAccess);
   const method = req.method;
   const path = url.pathname;
-  if (method === 'GET' && path === '/health') return ok({ status: 'ok', mode: 'local-synthetic-development-only' });
-  if (method === 'GET' && path === '/api/v1/trial-access') return ok({ enabled: Boolean(trialAuthEnabled), authentication: trialAuthEnabled ? 'closed-trial-invite' : 'synthetic-development-token-only', payment: 'disabled', external_age_verification: 'disabled', voice_call_enabled: Boolean(voiceCallEnabled), realtime_call: { enabled: Boolean(realtimeCallEnabled && realtimeProvider && textModerator && trialAuthEnabled), mode: 'native-realtime', max_duration_ms: REALTIME_MAX_DURATION_MS, max_responses: null, reason: realtimeCallEnabled && realtimeProvider && textModerator && trialAuthEnabled ? null : 'REALTIME_TRIAL_UNAVAILABLE' } });
+  if (method === 'GET' && path === '/health') return ok({ status: 'ok', mode: (context.emailLogin || context.emailSessionReader) ? 'email-otp' : 'local-synthetic-development-only' });
+  if (method === 'GET' && path === '/api/v1/trial-access') return ok({ ...(context.storyRuntime ? {story_v2:true} : {}), ...(context.publicRequestPolicy ? { public_profile: context.publicProfile === 'email-companion' ? 'email-companion' : 'email-text', private_chat_notice: replyGenerator.privateEnabled ? chatGrant.privateVersion : null, chat_training_notice: replyGenerator.training ? chatGrant.version : null } : {}), enabled: Boolean(trialAuthEnabled), authentication: (context.emailLogin || context.emailSessionReader) ? 'email-otp' : trialAuthEnabled ? 'closed-trial-invite' : 'synthetic-development-token-only', ...(context.cnMembership ? {cn_membership:true} : {}), payment: context.cnMembership?.provider && !context.cnMembership.salesPaused ? 'alipay' : 'disabled', external_age_verification: 'disabled', voice_call_enabled: Boolean(voiceCallEnabled), realtime_call: { enabled: Boolean(realtimeCallEnabled && realtimeProvider && textModerator && context.realtimeAccess), mode: 'native-realtime', max_duration_ms: REALTIME_MAX_DURATION_MS, max_responses: null, reason: realtimeCallEnabled && realtimeProvider && textModerator && context.realtimeAccess ? null : 'REALTIME_TRIAL_UNAVAILABLE' } });
   // 渠道回调不带用户 Token：只信 HMAC 验签，且仅开发模拟通道存在。
   if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/callbacks/payments/development-simulated') return developmentPaymentCallback(store, req, body, requestId);
   // 运营内部接口（技术设计 8.10）：独立审核员身份，与用户 Bearer 体系完全分离；
@@ -242,8 +531,12 @@ async function route(context) {
     if (method === 'POST' && /^\/internal\/asset-embedding-dead-letters\/[^/]+\/replay$/.test(path)) return idempotent(context, { account_id: 'reviewer:' + reviewer.reviewer_id }, () => replayInternalAssetEmbeddingDeadLetter(store, reviewer, path, body));
     if (method === 'GET' && path === '/internal/age-reviews') return listInternalAgeReviews(store);
     if (method === 'POST' && /^\/internal\/age-reviews\/[^/]+\/decisions$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => decideInternalAgeReview(store, reviewer, path, body));
-    if (method === 'POST' && path === '/internal/subscriptions/manual-grant') return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => manualGrantSubscription(store, reviewer, body));
-    if (method === 'POST' && /^\/internal\/subscriptions\/[^/]+\/revoke$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => revokeSubscriptionManually(store, reviewer, path, body));
+    if (method === 'POST' && (path === '/internal/subscriptions/manual-grant' || /^\/internal\/subscriptions\/[^/]+\/revoke$/.test(path))) {
+      const operation = scoped => path === '/internal/subscriptions/manual-grant'
+        ? manualGrantSubscription(scoped, reviewer, body) : revokeSubscriptionManually(scoped, reviewer, path, body);
+      if (store.pool) return require('./persistence/manual-subscriptions').run(context, reviewer, operation);
+      return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => operation(store));
+    }
     if (method === 'GET' && path === '/internal/persona-releases') return listInternalPersonaReleases(store);
     if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/evaluate$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => evaluatePersonaDraft(store, reviewer, path, body));
     if (method === 'POST' && /^\/internal\/persona-versions\/[^/]+\/\d+\/shadow$/.test(path)) return idempotent(context, { account_id: `reviewer:${reviewer.reviewer_id}` }, () => shadowPersonaVersion(store, reviewer, path));
@@ -260,14 +553,288 @@ async function route(context) {
   if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/register') return idempotent(context, { account_id: 'public' }, () => registerAccount(store, body));
   if (!trialAuthEnabled && method === 'POST' && path === '/api/v1/auth/refresh') return idempotent(context, { account_id: 'public' }, () => refreshTokens(store, body));
   const account = requireAccount(req, store, authenticatedAccountId);
+  const companion = context.emailAuthenticated && context.publicProfile === 'email-companion';
+  if (context.publicProfile==='email-companion' && method==='POST' && /^\/api\/v1\/characters\/[^/]+\/(?:archive|restore|deletion)$/.test(path)) {
+    const capacity=characterCapacityForAccount(account.account_id,{emailAuthenticated:context.emailAuthenticated,membership:store.cnMembership});
+    if (!emailArchive.archiveRoute(method,path) || !emailArchive.enabled(context,account.account_id,capacity)) {
+      throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    }
+    authorize(account,'CREATE_CHARACTER',store);
+    emailArchive.confirm(body,apiError);
+    return idempotent(context,account,async()=>ok({
+      character:await emailArchive.transition(context,account.account_id,capacity,streamTokens,apiError)
+    }));
+  }
+  let voiceGrant;
+  if (companion) {
+    const { companionFeatures, requireCompanionFeature } = require('./production/email-companion-features');
+    if (path === '/api/v1/privacy/companion-features' && ['GET', 'POST'].includes(method)) {
+      const allowKimi=require('./role-creation').switches(context.roleCreation,account.account_id).dialogue_model==='kimi-k3';
+      return ok(await companionFeatures(store.client, account.account_id, apiError, method === 'POST' ? body ?? null : undefined,allowKimi));
+    }
+    voiceGrant = await requireCompanionFeature(store.client, account.account_id, method, path, apiError);
+  }
+  const privateReading = context.emailAuthenticated && context.emailPrivateReading;
+  if (privateReading && path === '/api/v1/privacy/private-reading' && ['POST','GET'].includes(method)) {
+    const { preference } = require('./production/email-private-reading');
+    return ok(await preference(store, account.account_id, method==='POST' ? body || {} : undefined));
+  }
+  if (replyGenerator.training && method === 'POST' && path === '/api/v1/chat-provider-grants') {
+    const conversation = ownConversation(store, account.account_id, body?.conversation_id);
+    if (typeof body?.text === 'string' && (responseForExistingSafetyMode(account.safety_mode) || assessSafety(body.text))) return ok({local_only:true});
+    authorize(account, 'SEND_MESSAGE', store);
+    return created(await chatGrant.issue(store.client, account.account_id, conversation.conversation_id, body.text, body.notice_version, replyGenerator.privateEnabled));
+  }
+  if (replyGenerator.training && method === 'POST' && path === '/api/v1/chat-provider-grants/revoke') {
+    await store.client.query('UPDATE chat_provider_grants SET revoked_at=clock_timestamp() WHERE account_id=$1 AND revoked_at IS NULL AND expires_at>now()', [account.account_id]);
+    return ok({revoked:true});
+  }
   applyRawInteractionRetention(store, account);
-  if (!trialAuthEnabled) expireTrials(store, account);
+  if (!context.closedTrialAccess) expireTrials(store, account);
+  if (companion && method === 'GET' && path === '/api/v1/home-bootstrap') return emailCompanionHome(context, account);
 
-  if (method === 'GET' && path === '/api/v1/dev/session') return ok(publicAccount(account));
-  if (method === 'GET' && path === '/api/v1/subscription/catalog') return ok({ catalog: SUBSCRIPTION_CATALOG });
-  if (method === 'GET' && path === '/api/v1/subscriptions/current') return trialAuthEnabled ? ok({ subscription: null, trial: { state: 'CLOSED_TRIAL', eligible: false, phase: 'UNLIMITED', period_end: null }, access_policy: 'CLOSED_TRIAL_FULL_ACCESS', trial_product: null }) : currentSubscription(store, account);
+  if (context.emailAuthenticated && context.emailRoomInputHandler && method==='POST' && path==='/api/v1/rooms/voice-preference') {
+    const {setRoomVoiceConsent}=require('./production/email-room-voice-consent');
+    return ok(await setRoomVoiceConsent(store,account.account_id,body));
+  }
+
+  const createRoomCallPath = method === 'POST' && /^\/api\/v1\/rooms\/([^/]+)\/calls$/.exec(path);
+  const controlRoomCallPath = /^\/api\/v1\/room-calls\/([^/]+)(?:\/(interrupt|resume|end|lease))?$/.exec(path);
+  const playedRoomCallPath = method === 'POST' && /^\/api\/v1\/calls\/([^/]+)\/played$/.exec(path);
+  if (createRoomCallPath || playedRoomCallPath || (controlRoomCallPath && ((method === 'GET' && !controlRoomCallPath[2]) || (method === 'POST' && controlRoomCallPath[2])))) {
+    const operation = createRoomCallPath ? 'create' : playedRoomCallPath ? 'played' : controlRoomCallPath[2] || 'get';
+    if (['create','resume'].includes(operation) && !roomCallsAvailable(context,account.account_id)) throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    if (body && ['voice_id','voiceId','voices'].some(key => Object.hasOwn(body,key))) throw apiError(400,'VOICE_SNAPSHOT_SERVER_ONLY','音色由服务端授权配置决定');
+    if (context.emailAuthenticated && ['create','resume'].includes(operation)) {
+      await require('./production/email-room-voice-consent').requireRoomVoiceConsent(store,account.account_id);
+      if (!hasRoomSpeechMinutes(store,account.account_id)) throw apiError(403,'ROOM_VOICE_MINUTES_REQUIRED','本次通话的订阅语音分钟不足，可以继续文字聊天。');
+    }
+    const service = createRoomCallService({store,voiceResolver:context.roomVoiceResolver,onPlayed:(scoped,request)=>commitPlayedRoomMedia(scoped,request,context.roomMediaDeps)});
+    try {
+      const value = await service[operation]({accountId:account.account_id,roomId:createRoomCallPath?.[1],callId:playedRoomCallPath?.[1] || controlRoomCallPath?.[1],expectedEpoch:body?.expected_epoch,turnId:body?.turn_id,speakerId:body?.speaker_id,segmentSeq:body?.segment_seq,reason:body?.reason,idempotencyKey:req.headers['idempotency-key']});
+      return operation === 'create' ? created({call:value,media_connected:false}) : ok(['interrupt','played'].includes(operation) ? value : {call:value});
+    } catch (error) {
+      if (!error.code || !Number.isInteger(error.status)) throw error;
+      // Expiry/revocation can end the call. Return the domain error as a result
+      // so the surrounding account transaction commits that protective state.
+      return {status:error.status,body:{error:{code:error.code,message:error.message,request_id:requestId,retryable:false}}};
+    }
+  }
+
+  if (method === 'GET' && path === '/api/v1/share-grants') {
+    authorize(account, 'DATA_RIGHTS', store);
+    return ok({grants:listShareGrants(store,account.account_id)});
+  }
+  if (method === 'POST' && (path === '/api/v1/share-grants' || /^\/api\/v1\/share-grants\/[^/]+\/revoke$/.test(path))) {
+    const revoke=path.endsWith('/revoke');
+    if (!revoke && (process.env.QIYU_ROOMS !== 'enabled' || trialAuthEnabled)) throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    authorize(account,revoke?'DATA_RIGHTS':'SEND_MESSAGE',store);
+    return idempotent(context,account,()=>revoke ? ok({grant:revokeShareGrantFromBody(store,account.account_id,path.split('/')[4],body)}) : created({grant:createShareGrantFromBody(store,account.account_id,body)}));
+  }
+
+  if (method === 'GET' && path === '/api/v1/rooms/catalog') {
+    if (!roomAvailableForAccount(context, account)) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    const voiceEnabled = roomCallsAvailable(context,account.account_id) && roomMediaReady(context);
+    const consent = context.emailAuthenticated ? require('./production/email-room-voice-consent') : null;
+    return ok({ enabled: true, development: !context.emailAuthenticated, generation_enabled: context.interactionRuntime.capabilities.room, voice_enabled: voiceEnabled,reading_enabled:Boolean(consent&&voiceEnabled),
+      ...(consent ? {voice_minutes_available:voiceEnabled && hasRoomSpeechMinutes(store,account.account_id),
+        voice_preference:{version:consent.version, enabled:await consent.hasRoomVoiceConsent(store,account.account_id)}} : {}) });
+  }
+  if (method === 'GET' && /^\/api\/v1\/rooms\/[^/]+\/events$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    const replay = readRoomEvents(store, { accountId:account.account_id,roomId:path.split('/')[4],...roomEventOptions(url.searchParams,req.headers['last-event-id']) });
+    return {status:200,sse:{events:[...replay.events.map(event => ({id:event.event_seq,event:event.type,data:{room_id:event.room_id,event_seq:event.event_seq,...event.payload}})),{event:'room.replay.completed',data:{next_after_seq:replay.next_after_seq,has_more:replay.has_more,last_event_seq:replay.last_event_seq}}]}};
+  }
+  if(method==='GET'&&/^\/api\/v1\/rooms\/[^/]+\/reply-streams$/.test(path)){
+    authorize(account,'DATA_RIGHTS',store);const roomId=path.split('/')[4];const room=store.companionRooms.get(roomId);
+    if(!room||room.account_id!==account.account_id)throw apiError(404,'RESOURCE_NOT_FOUND','房间不存在');
+    return ok({streams:context.interactionRuntime.readReplyStreams(store,{accountId:account.account_id,roomId})});
+  }
+  if (method === 'GET' && path === '/api/v1/rooms') {
+    authorize(account, 'DATA_RIGHTS', store);
+    const options = roomListOptions(url.searchParams);
+    const rows = store.roomListRows || [...store.companionRooms.values()].filter(item => item.account_id === account.account_id && (!options.before || item.room_id < options.before)).sort((a,b) => b.room_id.localeCompare(a.room_id));
+    const rooms = rows.slice(0,options.limit).map(({room_id,participant_ids,domain,state,epoch,version}) => ({room_id,participant_ids,domain,state,epoch,version}));
+    return ok({ rooms, next_cursor: rows.length > options.limit ? rooms.at(-1).room_id : null });
+  }
+  if (method === 'GET' && /^\/api\/v1\/rooms\/[^/]+$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    const room = store.companionRooms.get(path.split('/')[4]);
+    if (!room || room.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '房间不存在');
+    const turn = [...store.companionRoomTurns.values()].find(item => item.account_id === account.account_id && item.room_id === room.room_id && item.epoch === room.epoch && ['PENDING','LEASED'].includes(item.state));
+    const selectedTurn = url.searchParams.get('turn_id') ? store.companionRoomTurns.get(url.searchParams.get('turn_id')) : turn;
+    const lastTurn = selectedTurn?.account_id === account.account_id && selectedTurn.room_id === room.room_id ? {turn_id:selectedTurn.turn_id,state:selectedTurn.state,epoch:selectedTurn.epoch,error_code:selectedTurn.error_code || null} : null;
+    return ok({ room, messages: roomContext(store, { accountId: account.account_id, roomId: room.room_id, speakerId: room.participant_ids[0], includeShared:false }), pending_turn: turn ? {turn_id:turn.turn_id,state:turn.state,epoch:turn.epoch,error_code:turn.error_code || null} : null, last_turn: lastTurn });
+  }
+  if (method === 'POST' && (path === '/api/v1/rooms' || /^\/api\/v1\/rooms\/[^/]+\/(?:messages|stop)$/.test(path))) {
+    const isStop = path.endsWith('/stop');
+    if (!isStop && (!roomAvailableForAccount(context, account))) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    authorize(account, isStop || path.endsWith('/messages') ? 'DATA_RIGHTS' : 'SEND_MESSAGE', store);
+    return idempotent(context, account, () => {
+      if (path === '/api/v1/rooms') return created({ room: createRoom(store, { accountId: account.account_id, characterIds: body?.member_character_ids }) });
+      const roomId = path.split('/')[4];
+      if (isStop) {
+        const room = store.companionRooms.get(roomId);
+        if (!room || room.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '房间不存在');
+        if (!Number.isInteger(body?.expected_epoch) || body.expected_epoch !== room.epoch) throw apiError(409, 'VERSION_CONFLICT', '房间轮次已更新');
+        return ok({ room: stopRoom(store, { accountId: account.account_id, roomId }) });
+      }
+      return executeRoomMessage(context, account, roomId, body);
+    });
+  }
+
+  if (method === 'GET' && path === '/api/v1/journal-active-job') {
+    authorize(account, 'DATA_RIGHTS', store);
+    const scope=journalRecoveryOptions(url.searchParams);
+    if(Object.hasOwn(store,'journalRecoveryJob'))return ok({job:store.journalRecoveryJob?getJournalJob(store,{accountId:account.account_id,jobId:store.journalRecoveryJob.job_id}):null});
+    const candidates=[...store.companionJobs.values()].filter(job=>job.account_id===account.account_id&&job.kind==='JOURNAL_GENERATE'&&['PENDING','RUNNING'].includes(job.state)&&job.domain===scope.domain&&(scope.domain==='ROOM_REAL'?job.room_id===scope.ownerId:job.character_id===scope.ownerId));
+    const matches=candidates.filter(job=>scope.domain!=='FICTION'||Array.isArray(job.sources)&&job.sources.length>0&&job.sources.every(ref=>{const m=store.companionActivityMessages.get(ref.source_id);return ref.source_type==='ACTIVITY_MESSAGE'&&m?.account_id===account.account_id&&m.character_id===scope.ownerId&&m.activity_id===scope.activityId&&m.domain==='FICTION';}));
+    matches.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.job_id.localeCompare(a.job_id));
+    return ok({job:matches.length?getJournalJob(store,{accountId:account.account_id,jobId:matches[0].job_id}):null});
+  }
+  if (method === 'GET' && /^\/api\/v1\/companion-jobs\/[^/]+$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    return ok({ job: publicCompanionJob(store, account.account_id, path.split('/')[4]) });
+  }
+  if (method === 'GET' && path === '/api/v1/journal-entries/catalog') {
+    if (!journalAvailableForAccount(context, account)) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    return ok({ enabled:true, development:!context.emailAuthenticated, generation_enabled:context.interactionRuntime.capabilities.journal, source_types:['MESSAGE','RELATIONSHIP_ASSET','LIFE_EVENT','ACTIVITY_MESSAGE','ROOM_MESSAGE'] });
+  }
+  if (method === 'POST' && /^\/api\/v1\/companion-jobs\/[^/]+\/cancel$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    return idempotent(context, account, () => ok({ job: cancelJournalJob(store, { accountId: account.account_id, jobId: path.split('/')[4], expectedVersion: body?.expected_version }) }));
+  }
+  if (method === 'GET' && path === '/api/v1/journal-entries') {
+    authorize(account, 'DATA_RIGHTS', store);
+    const options = journalListOptions(url.searchParams);
+    const owner = options.roomId ? store.companionRooms.get(options.roomId) : store.characters.get(options.characterId);
+    if (!owner || owner.account_id !== account.account_id || owner.deleted_at || owner.status === 'DELETED') throw apiError(404, 'RESOURCE_NOT_FOUND', '记录归属不存在');
+    const rows = store.journalListRows ?? [...store.companionJournalEntries.values()]
+      .filter(item => item.account_id === account.account_id && (options.roomId?item.room_id===options.roomId:item.character_id === options.characterId) && item.state !== 'DELETED')
+      .sort((a,b) => Date.parse(b.created_at)-Date.parse(a.created_at) || b.entry_id.localeCompare(a.entry_id))
+      .filter(item => !options.before || Date.parse(item.created_at)<Date.parse(options.before.created_at) || (Date.parse(item.created_at)===Date.parse(options.before.created_at) && item.entry_id<options.before.entry_id))
+      .slice(0,options.limit+1);
+    return ok(journalListPage(rows,options.limit));
+  }
+  if (method === 'POST' && path === '/api/v1/journal-entries') {
+    if (!journalAvailableForAccount(context, account)) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    authorize(account, 'SEND_MESSAGE', store);
+    if (context.emailAuthenticated) {
+      await requireEmailTextAccess(store,account.account_id);
+    }
+    return idempotent(context, account, () => {
+      if(body?.room_id && body?.character_id)throw apiError(400,'JOURNAL_SCOPE_INVALID','请选择一个角色或房间');
+      const options = body?.room_id ? {accountId:account.account_id,roomId:body.room_id,domain:body.domain||'ROOM_REAL'} : {accountId:account.account_id,characterId:resolveCharacterScope(store,account.account_id,{characterId:body?.character_id}).character.character_id,domain:body?.domain||'PRIVATE_REAL'};
+      const sources = resolveJournalSources(store, { ...options, sourceIds: body?.source_ids });
+      if (sources.some(s=>s.source_type==='ACTIVITY_MESSAGE' && store.companionActivities.get(store.companionActivityMessages.get(s.source_id)?.activity_id)?.story_protocol==='STORY_GRAPH_V2')) throw apiError(409,'STORY_MANUAL_JOURNAL_ONLY','请在剧场中亲自撰写感想');
+      const job = enqueueJournalJob(store, { ...options, sources, sourceResolver: journalSourceResolver(store, options) });
+      scheduleInteraction(context, 'journal', { accountId: account.account_id, jobId: job.job_id });
+      return accepted({ job_id: job.job_id, job });
+    });
+  }
+  if (['GET', 'PATCH'].includes(method) && /^\/api\/v1\/journal-entries\/[^/]+$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    const entryId = path.split('/')[4];
+    const entry = store.companionJournalEntries.get(entryId);
+    if (!entry || entry.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '记录不存在');
+    const options = { accountId: account.account_id, characterId: entry.character_id, roomId:entry.room_id, entryId, domain: entry.domain };
+    const sourceResolver = journalSourceResolver(store, options);
+    if (method === 'GET') return ok({ entry: readJournal(store, { ...options, sourceResolver }) });
+    return idempotent(context, account, () => {
+      if (!Number.isInteger(body?.expected_version) || (body.save !== undefined && typeof body.save !== 'boolean') || (!body.paragraphs && !body.save)) throw apiError(400, 'VALIDATION_ERROR', '请提交编辑内容或保存操作');
+      if (body.paragraphs && !Array.isArray(body.paragraphs)) throw apiError(400, 'VALIDATION_ERROR', '段落格式不正确');
+      const paragraphs = body.paragraphs?.map(paragraph => {
+        const original = paragraph && entry.paragraphs.find(item => item.paragraph_id === paragraph.paragraph_id);
+        const unchanged = original && paragraph.text === original.text && JSON.stringify(paragraph.source_keys) === JSON.stringify(original.source_keys);
+        // Editing is user authorship; a client cannot certify newly written text as sourced fact.
+        return paragraph && { ...paragraph, kind: unchanged ? original.kind : 'USER_AUTHORED' };
+      });
+      let edited = paragraphs ? editJournal(store, { ...options, expectedVersion: body.expected_version, paragraphs, sourceResolver }) : entry;
+      if (body.save) edited = saveJournal(store, { ...options, expectedVersion: body.paragraphs ? edited.version : body.expected_version, sourceResolver });
+      return ok({ entry: edited });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/v1/activities/catalog') {
+    if (!activitiesAvailableForAccount(context, account)) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    authorize(account, 'DATA_RIGHTS', store);
+    return ok({ catalog: activityCatalog({ chainEnabled: context.interactionRuntime.capabilities.chain, storyRegistry: context.interactionStoryRegistry, releaseContent:context.emailActivityContent }), development: !context.emailAuthenticated });
+  }
+  if (method === 'GET' && /^\/api\/v1\/activities\/[^/]+\/messages$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    const activity = ownActivity(store, account.account_id, path.split('/')[4]);
+    if (activity.story_protocol==='STORY_GRAPH_V2') throw apiError(409,'STORY_V2_REQUIRED','请通过剧场读取本局记录');
+    const page = activityMessagePage(url.searchParams);
+    const rows = [...store.companionActivityMessages.values()].filter(item => item.account_id === account.account_id && item.activity_id === activity.activity_id && item.seq > page.afterSeq && item.state === 'COMMITTED' && !item.deleted_at && !item.revoked_at && Date.parse(item.retention_expires_at) > Date.now()).sort((a,b) => a.seq-b.seq);
+    const messages = rows.slice(0,page.limit).map(({message_id,activity_id,character_id,domain,seq,actor,text,version,created_at}) => ({message_id,activity_id,character_id,domain,seq,actor,text,version,created_at}));
+    return ok({ messages, next_after_seq: rows.length > page.limit ? messages.at(-1).seq : null });
+  }
+  if (method === 'GET' && path === '/api/v1/activities') {
+    authorize(account, 'DATA_RIGHTS', store);
+    const character = resolveCharacterScope(store, account.account_id, { characterId: url.searchParams.get('character_id') }).character;
+    const activity = [...store.companionActivities.values()].find(item => item.account_id === account.account_id && item.character_id === character.character_id && ['READY', 'ACTIVE', 'PAUSED'].includes(item.state));
+    return ok({ activity: activity ? publicActivity(activity) : null, job: currentActivityJob(store,activity) });
+  }
+  if (method === 'GET' && /^\/api\/v1\/activities\/[^/]+$/.test(path)) {
+    authorize(account, 'DATA_RIGHTS', store);
+    const activity=ownActivity(store, account.account_id, path.split('/')[4]);
+    return ok({ activity: publicActivity(activity), job: currentActivityJob(store,activity) });
+  }
+  if (method === 'POST' && (path === '/api/v1/activities' || /^\/api\/v1\/activities\/[^/]+\/actions$/.test(path))) {
+    if (!activitiesAvailableForAccount(context, account)) throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    authorize(account, 'SEND_MESSAGE', store);
+    if (context.emailAuthenticated && ['USER_LINE','RESUME'].includes(body?.action) && path.endsWith('/actions') &&
+        ownActivity(store, account.account_id, path.split('/')[4]).type==='CHAIN') {
+      await requireEmailTextAccess(store,account.account_id);
+    }
+    return idempotent(context, account, () => {
+      if (path === '/api/v1/activities') return created({ activity: createActivity(store, account.account_id, body, { storyRegistry: context.interactionStoryRegistry, releaseContent:context.emailActivityContent }) });
+      const result = actActivity(store, account.account_id, path.split('/')[4], body);
+      if (result.job) scheduleInteraction(context, 'chain', { accountId: account.account_id, jobId: result.job.job_id });
+      return result.job ? accepted(result) : ok(result);
+    });
+  }
+
+  if(method==='POST'&&/^\/api\/v1\/characters\/[^/]+\/deletion$/.test(path)){
+    if(process.env.QIYU_CHARACTER_LIFECYCLE!=='enabled')throw apiError(404,'ROUTE_NOT_FOUND','接口不存在');
+    authorize(account,'DATA_RIGHTS',store);
+    if(!body||Object.keys(body).some(k=>!['expected_version','confirm'].includes(k))||body.confirm!==true||!Number.isSafeInteger(body.expected_version)||body.expected_version<1)throw apiError(400,'VALIDATION_ERROR','请确认删除并提供角色版本');
+    return idempotent(context,account,async()=>{
+      const characterId=path.split('/')[4],sessions=[...realtimeRegistry.sessions.values()].filter(session=>session.accountId===account.account_id&&!session.closed&&store.conversations.get(session.conversationId)?.character_id===characterId);
+      const job=require('./domain/character-deletion').requestCharacterDeletion(store,{accountId:account.account_id,characterId,expectedVersion:body.expected_version});
+      const close=()=>Promise.all(sessions.map(session=>realtimeRegistry.close(session,'CHARACTER_DELETED')));if(store.onCommit)store.onCommit(close);else await close();
+      return accepted({deletion_job:{deletion_job_id:job.deletion_job_id,character_id:job.character_id,scope:job.scope,state:job.state,physical_cleanup_state:job.physical_cleanup_state}});
+    });
+  }
+  if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/(archive|restore)$/.test(path)) return idempotent(context, account, async () => {
+    if (process.env.QIYU_CHARACTER_LIFECYCLE !== 'enabled') throw apiError(404, 'ROUTE_NOT_FOUND', '接口不存在');
+    authorize(account, path.endsWith('/restore') ? 'CREATE_CHARACTER' : 'DATA_RIGHTS', store);
+    const id = path.split('/')[4];
+    const realtimeSessions = [...realtimeRegistry.sessions.values()].filter(session => session.accountId === account.account_id && !session.closed && store.conversations.get(session.conversationId)?.character_id === id);
+    const result = ok({ character: publicCharacter(changeCharacterState(store, account.account_id, id, path.split('/')[5], body?.expected_version, { capacity: characterCapacityForAccount(account.account_id, { emailAuthenticated: context.emailAuthenticated,membership:store.cnMembership }), stopActiveCalls: () => {
+      for (const call of store.callSessions.values()) {
+        if (call.account_id === account.account_id && call.character_id === id && call.state === 'ACTIVE') endVoiceCall(store, account, `/api/v1/calls/${call.call_id}/end`, summaryGenerator);
+      }
+    } })) });
+    if (path.endsWith('/archive')) {
+      const closeRealtime = () => Promise.all(realtimeSessions.map(session => realtimeRegistry.close(session, 'CHARACTER_ARCHIVED')));
+      if (store.onCommit) store.onCommit(closeRealtime);
+      else await closeRealtime();
+    }
+    return result;
+  });
+  if (account.account_status !== 'OPEN' && method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/(messages|calls|realtime-calls|context-images|asr-jobs|resume)$/.test(path)) authorize(account,'SEND_MESSAGE',store);
+  if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/(messages|calls|realtime-calls|context-images|asr-jobs|resume)$/.test(path)) resolveCharacterScope(store, account.account_id, { conversationId: path.split('/')[4] });
+  if (['POST', 'PATCH', 'PUT'].includes(method) && path !== '/api/v1/characters/imports' && /^\/api\/v1\/characters\/[^/]+(?:\/|$)/.test(path)) resolveCharacterScope(store, account.account_id, { characterId: path.split('/')[4] });
+  if (method === 'GET' && path === '/api/v1/dev/session') return ok(publicAccount(account, (context.emailLogin || context.emailSessionReader) ? 'email-otp' : undefined));
+  if (method === 'GET' && path === '/api/v1/subscription/catalog') return ok({
+    catalog: context.cnMembership ? {currency:'CNY',plans:[require('./domain/cn-membership').PLAN],policy:'CN_MONTH_MANUAL'} : SUBSCRIPTION_CATALOG,
+    development_offer_tracking: Boolean(!trialAuthEnabled && store.client && TOKENS.has(String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')) &&
+      ['development', 'test'].includes(process.env.NODE_ENV))
+  });
+  if (method === 'GET' && path === '/api/v1/subscriptions/current') return context.closedTrialAccess ? ok({ subscription: null, trial: { state: 'CLOSED_TRIAL', eligible: false, phase: 'UNLIMITED', period_end: null }, access_policy: 'CLOSED_TRIAL_FULL_ACCESS', trial_product: null }) : currentSubscription(store, account);
   if (method === 'POST' && path === '/api/v1/subscription-trials') return idempotent(context, account, () => {
-    if (!trialAuthEnabled) return startTrial(store, account);
+    if (!context.closedTrialAccess) return startTrial(store, account);
     authorize(account, 'START_TRIAL', store);
     return ok({ trial: { state: 'CLOSED_TRIAL', period_end: null }, note: '封闭试用已直接开放全部功能，无需领取体验。' });
   });
@@ -284,17 +851,33 @@ async function route(context) {
     return idempotent(context, account, () => displayNotice(store, account, path, body));
   }
   if (method === 'POST' && path === '/api/v1/age/declarations') {
+    if (context.emailAuthenticated) return emailAgeAction(context, account, false);
     return idempotent(context, account, () => declareAge(account, body));
   }
+  if (method === 'POST' && path === '/api/v1/age/appeals' && context.emailAuthenticated) return emailAgeAction(context, account, true);
   if (method === 'POST' && path === '/api/v1/age/appeals') return idempotent(context, account, () => requestAgeAppeal(account));
-  if (method === 'GET' && path === '/api/v1/age/status') return ok(ageStatus(account));
+  if (method === 'GET' && path === '/api/v1/age/status') return ok(context.emailAuthenticated ? emailAgeStatus(account) : ageStatus(account));
+  if(method==='POST' && (path==='/api/v1/characters/imports'||(path==='/api/v1/characters'&&body?.import_id)) &&
+     context.roleCreation && !require('./role-creation').switches(context.roleCreation,account.account_id).oc_import){
+    throw apiError(503,'DEPENDENCY_UNAVAILABLE','暂不受理角色导入，请手动填写。');
+  }
   if (method === 'POST' && path === '/api/v1/characters') {
-    return idempotent(context, account, () => createCharacter(store, account, body));
+    return idempotent(context, account, () => createCharacter(store, account, body, { emailAuthenticated: context.emailAuthenticated }));
   }
   if (method === 'POST' && path === '/api/v1/characters/imports') return idempotent(context, account, () => createOcImport(store, account, body));
   if (method === 'GET' && /^\/api\/v1\/content-rights-reviews\/[^/]+$/.test(path)) return getContentRightsReview(store, account, path);
   if (method === 'POST' && /^\/api\/v1\/content-rights-reviews\/[^/]+\/appeals$/.test(path)) return idempotent(context, account, () => appealContentRightsReview(store, account, path, body));
-  if (method === 'GET' && path === '/api/v1/characters') return ok({ characters: ownCharacters(store, account.account_id) });
+  if (method === 'GET' && path === '/api/v1/characters') {
+    const capacity = characterCapacityForAccount(account.account_id, { emailAuthenticated: context.emailAuthenticated,membership:store.cnMembership });
+    const activeCount = [...store.characters.values()].filter(item => item.account_id === account.account_id && item.status === 'ACTIVE' && !item.deleted_at).length;
+    const characters=ownCharacters(store,account.account_id);
+    return ok({ characters, character_management: {
+      active_capacity: capacity, active_count: activeCount,
+      available_slots: Math.max(0, capacity - activeCount),
+      lifecycle_enabled: !companion && process.env.QIYU_CHARACTER_LIFECYCLE === 'enabled',
+      ...emailArchive.management(context,account.account_id,capacity,characters),
+    } });
+  }
   if (method === 'GET' && /^\/api\/v1\/characters\/[^/]+\/world-state$/.test(path)) return getWorldState(store, account, path);
   if (method === 'PATCH' && /^\/api\/v1\/characters\/[^/]+\/world-state$/.test(path)) return idempotent(context, account, () => updateWorldState(store, account, path, body));
   if (method === 'POST' && /^\/api\/v1\/characters\/[^/]+\/world-state\/reset$/.test(path)) return idempotent(context, account, () => resetWorldState(store, account, path));
@@ -308,43 +891,56 @@ async function route(context) {
   }
   if (method === 'GET' && /^\/api\/v1\/conversations\/[^/]+\/messages$/.test(path)) return listMessages(store, account, path, url);
   if (method === 'GET' && /^\/api\/v1\/messages\/[^/]+$/.test(path)) return getMessage(store, account, path);
-  if (method === 'GET' && /^\/api\/v1\/characters\/[^/]+\/preferences$/.test(path)) return getPreferences(store, account, path);
-  if (method === 'PUT' && /^\/api\/v1\/characters\/[^/]+\/preferences$/.test(path)) return idempotent(context, account, () => updatePreferences(store, account, path, body));
+  if (['GET','PUT'].includes(method) && /^\/api\/v1\/characters\/[^/]+\/preferences$/.test(path)) {
+    const guarded=context.roleCreation && (require('./role-creation').switches(context.roleCreation,account.account_id).adjustment ||
+      require('./role-creation/context').state(store,account.account_id)?.presentations.has(path.split('/')[4]));
+    if (method==='GET') return getPreferences(store,account,path,guarded);
+    return idempotent(context,account,()=>updatePreferences(store,account,path,body,guarded));
+  }
   if (method === 'POST' && /^\/api\/v1\/messages\/[^/]+\/feedback$/.test(path)) return idempotent(context, account, () => createMessageFeedback(store, account, path, body, skillDistiller));
-  if (method === 'GET' && /^\/api\/v1\/conversation-streams\/[^/]+$/.test(path)) return getConversationStream(store, account, path, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, devFlags || null);
-  if (method === 'DELETE' && /^\/api\/v1\/conversations\/[^/]+$/.test(path)) return idempotent(context, account, () => deleteConversation(store, account, path));
+  if (method === 'GET' && /^\/api\/v1\/conversation-streams\/[^/]+$/.test(path)) return getConversationStream(store, account, path, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, devFlags || null,context.roleCreation);
+  if (method === 'DELETE' && /^\/api\/v1\/conversations\/[^/]+$/.test(path)) return idempotent(context, account, () => {
+      if (body?.impact_version !== undefined) require('./domain/memory-deletion').assertMemoryDeletionImpact(store, account, 'CONVERSATION', path.split('/')[4], body.impact_version);
+      return deleteConversation(store, account, path);
+    });
   if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/pause$/.test(path)) return idempotent(context, account, () => pauseConversation(store, account, path));
   if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/resume$/.test(path)) return idempotent(context, account, () => resumeConversation(store, account, path));
   if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/realtime-calls$/.test(path)) {
     if (!realtimeCallEnabled || !realtimeProvider) throw apiError(503, 'REALTIME_PROVIDER_UNAVAILABLE', '实时语音未配置');
-    if (!trialAuthEnabled) throw apiError(503, 'REALTIME_TRIAL_ONLY', '实时语音仅向邀请封测账户开放');
+    if (!context.realtimeAccess) throw apiError(503, 'REALTIME_TRIAL_ONLY', '请登录后使用实时语音');
     if (typeof textModerator !== 'function') throw apiError(503, 'REALTIME_MODERATION_REQUIRED', '实时语音审核服务未配置');
     return idempotent(context, account, async () => {
       const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
       requireOpenConversation(conversation); authorize(account, 'VOICE_CALL', store); authorize(account, 'SEND_MESSAGE', store);
       if ([...store.callSessions.values()].some((call) => call.account_id === account.account_id && call.state === 'ACTIVE')) throw apiError(409, 'CALL_ALREADY_ACTIVE', '已有进行中的通话');
-      const contextPack = await buildContextPack(store, account, conversation, '', null, devFlags);
+      const contextPack = await buildContextPack(store, account, conversation, '', null, devFlags, null, context.summaryReadEnabled, { nativeRealtime: true });
       // Only these fields are actually sent to the native model. ContextPack
       // also contains clipped sources and metadata that must not consume quota.
       const mappedPrompt = providerSessionContext(contextPack);
       const promptText = JSON.stringify({ instructions: mappedPrompt.instructions, context: mappedPrompt.context, speaking_style: mappedPrompt.speakingStyle });
       let reservation;
-      try { reservation = reserveDailyChatUsage(store, { accountId: account.account_id, estimatedInputTokens: estimateInputTokens(promptText + '语'.repeat(2000)) }); }
+      try { reservation = reserveDailyChatUsage(store, { accountId: account.account_id, countRound:!store.cnMembership, estimatedInputTokens: estimateInputTokens(promptText + '语'.repeat(2000)) }); }
       catch (error) { throw dailyUsageApiError(error); }
       let newSession;
       try {
-        const session = realtimeRegistry.create({ accountId: account.account_id, conversationId: conversation.conversation_id, context: { ...contextPack, safety_mode: account.safety_mode }, reservation, pendingCommit: Boolean(context.pendingRealtimeSessions) });
+        const voiceTicket = await cnUsage.reserveVoice(store,REALTIME_MAX_DURATION_MS);
+        const session = realtimeRegistry.create({ accountId: account.account_id, conversationId: conversation.conversation_id, context: { ...contextPack, safety_mode: account.safety_mode }, reservation, pendingCommit: Boolean(context.pendingRealtimeSessions), maxDurationMs:voiceTicket?.maxDurationMs });
+        session.voiceTicket = voiceTicket;
         newSession = session;
         context.pendingRealtimeSessions?.push(session);
         session.tokenBudget = reservation.reservation_tokens;
         session.promptBytes = Buffer.byteLength(promptText, 'utf8');
         session.dialogueBytes = 0;
         session.inputTokenEstimate = Math.ceil(session.promptBytes / 2);
-        const expiries = mappedPrompt.sourceSelection.assets.map((asset) => Date.parse(asset.valid_until || '')).filter(Number.isFinite);
-        session.memoryValidUntil = expiries.length ? Math.min(...expiries) : null;
-        session.accessSnapshot = { accountId: account.account_id, conversationId: conversation.conversation_id, characterId: conversation.character_id, revocationEpoch: account.revocation_epoch, characterVersion: contextPack.character?.version };
+        session.accessSnapshot = { accountId: account.account_id, conversationId: conversation.conversation_id, characterId: conversation.character_id,
+          revocationEpoch: account.revocation_epoch, characterVersion: contextPack.character?.version, realtimeContextVersion: account.realtime_context_version, voiceGrant };
+        session.memoryStamp = admitMemoryTurn(account);
+        session.initialMemoryScope = v41Scope.snapshot(store,account,conversation);
+        if (session.initialMemoryScope && !session.initialMemoryScope.readable) session.memoryStamp.v41=session.initialMemoryScope;
+        session.summaryReadEnabled = context.summaryReadEnabled;
+        bindRealtimeSources(store, session, mappedPrompt.sourceSelection);
         session.revision = realtimeRevision(store, session);
-        return created({ session_id: session.id, mode: 'native-realtime', stream_url: `/api/v1/realtime-calls/${session.id}/stream`, ...context.realtimeMediaTransport.issue(session), max_duration_ms: REALTIME_MAX_DURATION_MS, max_responses: null, input_format: 'pcm_s16le', sample_rate: 16000, input_moderation_scope: 'display-and-persistence-only', usage_policy: 'closed-trial-no-media-charge-conservative-daily-token-reservation' });
+        return created({ session_id: session.id, mode: 'native-realtime', stream_url: `/api/v1/realtime-calls/${session.id}/stream`, ...context.realtimeMediaTransport.issue(session), max_duration_ms: session.maxDurationMs, max_responses: null, input_format: 'pcm_s16le', sample_rate: 16000, input_moderation_scope: 'display-and-persistence-only', usage_policy: voiceTicket ? 'cn-voice-seconds-and-input-tokens' : 'closed-trial-no-media-charge-conservative-daily-token-reservation' });
       } catch (error) { if (newSession) realtimeRegistry.discardUncommitted(newSession); releaseDailyChatUsage(store, reservation); throw error; }
     });
   }
@@ -361,7 +957,7 @@ async function route(context) {
   // 1:1 通话路由：创建路由受 voiceCallEnabled 灰度（其余路由不设门，存量通话
   // 在灰度关闭后仍可结束/恢复对账）。回合编排与计费全在每回合 SSE produce 内
   //（域层 call-turn-engine），路由层只做状态机推进与一次性令牌签发。
-  const callProviders = { asrTranscriber, ttsGenerator, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, mediaStore, closedTrial: trialAuthEnabled };
+  const callProviders = { summaryReadEnabled: context.summaryReadEnabled, summaryGenerator, asrTranscriber, ttsGenerator, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, mediaStore, closedTrial: context.closedTrialAccess };
   if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/calls$/.test(path)) {
     if (!voiceCallEnabled) throw apiError(404, 'VOICE_CALL_DISABLED', '通话功能未开放');
     return idempotent(context, account, () => {
@@ -381,7 +977,17 @@ async function route(context) {
     return idempotent(context, account, () => withCallApiErrors(() => endVoiceCall(store, account, path, summaryGenerator)));
   }
   if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/messages$/.test(path)) {
-    return idempotent(context, account, () => sendMessage(store, account, path, body, replyGenerator, summaryEnabled ? summaryGenerator : null, textModerator, streamingReplyGenerator, embeddingProvider, imageStore, context.devFlags || null));
+    return idempotent(context, account, async () => {
+      const canChoose = !context.publicRequestPolicy || ['GET','POST'].every(method =>
+        context.publicRequestPolicy({method, pathname:'/api/v1/privacy/automatic-memory', staticFile:false}));
+      const send = () => sendMessage(store, account, path, body, replyGenerator, summaryEnabled ? summaryGenerator : null, textModerator, streamingReplyGenerator, embeddingProvider, imageStore, context.devFlags || null, context.summaryReadEnabled, canChoose,context.roleCreation,context.req.headers['x-memory-scope']==='v4.1');
+      if (!replyGenerator.training) return send();
+      // The shared send handler serves crisis responses locally before invoking any provider.
+      if (typeof body?.content?.text === 'string' && (responseForExistingSafetyMode(account.safety_mode) || assessSafety(body.content.text.trim()))) return send();
+      const grant = chatGrant.binding(account.account_id, path.split('/')[4], body?.content?.text, body?.grant_id, requestedContextImageIds(body?.attachments), body?.notice_version);
+      await replyGenerator.claimGrant(grant);
+      return chatGrant.context.run(grant, send);
+    });
   }
   if (method === 'POST' && /^\/api\/v1\/conversations\/[^/]+\/context-images$/.test(path)) {
     return idempotent(context, account, () => createContextImage(store, account, path, body, imageModerator, imageStore));
@@ -407,32 +1013,84 @@ async function route(context) {
   if (method === 'POST' && /^\/api\/v1\/messages\/[^/]+\/tts-jobs$/.test(path)) {
     return idempotent(context, account, () => createTtsJob(store, account, path, ttsGenerator, textModerator, mediaStore, imageEntitlementService, emotionJudge));
   }
-  if (method === 'POST' && /^\/api\/v1\/messages\/[^/]+\/tts-stream$/.test(path)) {
+  const readPrivateReply = privateReading && /^\/api\/v1\/messages\/[^/]+\/private-reading$/.test(path);
+  if (method === 'POST' && (readPrivateReply || /^\/api\/v1\/messages\/[^/]+\/tts-stream$/.test(path))) {
     authorize(account, 'SYNTHESIZE_TTS', store);
-    ownAssistantMessage(store, account.account_id, path.split('/')[4]);
-    if (typeof ttsGenerator !== 'function') throw apiError(503, 'TTS_NOT_ENABLED', '本地开发未显式启用 TTS');
+    const source = ownAssistantMessage(store, account.account_id, path.split('/')[4]);
+    const conversation = ownConversation(store, account.account_id, source.conversation_id);
+    if (readPrivateReply) {
+      if (Object.keys(body || {}).length) throw apiError(400,'VALIDATION_ERROR','仅接受已保存的角色回复');
+      const character=store.characters.get(conversation.character_id);
+      const generator=await privateReading(store, account.account_id, character);
+      const cachedId=req.headers['x-qiyu-reading-asset'];
+      if (typeof cachedId==='string' && source.retention_expires_at && Date.parse(source.retention_expires_at)>Date.now()
+          && !source.shared_dependencies?.length) {
+        const asset=store.mediaAssets.get(cachedId), job=asset && store.mediaJobs.get(asset.job_id);
+        if (asset?.state==='AVAILABLE' && asset.account_id===account.account_id && asset.character_id===character.character_id
+            && job?.source_message_id===source.message_id && job.state==='COMPLETED' && job.result_asset_id===cachedId
+            && job.character_version===character.version && job.voice_id===generator.voiceProfile.voice_id
+            && job.voice_version===generator.voiceProfile.voice_version && job.rights_review_id===generator.voiceProfile.rights_review_id
+            && job.tts_text===truncateForTts(sanitizeTtsText(source.text))) {
+          return {status:200,sse:{events:[
+            {event:'tts.reuse',data:{asset_id:cachedId}},
+            {event:'tts.completed',data:{tts_job:publicTtsJob(job)}}]}};
+        }
+      }
+    } else if (typeof ttsGenerator !== 'function') throw apiError(503, 'TTS_NOT_ENABLED', '本地开发未显式启用 TTS');
     if (!req.headers['idempotency-key']) throw apiError(400, 'IDEMPOTENCY_KEY_REQUIRED', '写操作需要 Idempotency-Key');
     return { status: 200, sseLive: { produce: async (emit, signal) => {
       const run = async (scopedStore) => {
         const scopedAccount = scopedStore.account(account.account_id) || account;
-        const entitlementService = withUnlimitedTrialVoice(scopedStore, context.imageEntitlementService || scopedStore.mediaEntitlementService || null, trialAuthEnabled);
+        if (readPrivateReply) {
+          const {rowCount}=await scopedStore.client.query(
+            "SELECT 1 FROM messages m JOIN conversations c USING(conversation_id) WHERE m.message_id=$1 AND c.account_id=$2 " +
+            "AND c.status<>'DELETED' AND m.actor='ASSISTANT' AND m.ai_generated AND m.deleted_at IS NULL " +
+            "AND (m.retention_expires_at IS NULL OR m.retention_expires_at>now()) FOR SHARE OF m,c",
+            [source.message_id,account.account_id]);
+          if (!rowCount) throw apiError(410,'CONTENT_REVOKED','原回复已失效');
+          ownAssistantMessage(scopedStore, account.account_id, source.message_id);
+        }
+        const entitlementService = withUnlimitedTrialVoice(scopedStore, context.imageEntitlementService || scopedStore.mediaEntitlementService || null, context.closedTrialAccess);
+        const generator = readPrivateReply ? await privateReading(scopedStore, account.account_id, scopedStore.characters.get(conversation.character_id)) : ttsGenerator;
+        let streamed = false;
+        const sendAudio = bytes => {
+          streamed = true;
+          emit('tts.audio', {audio_base64:Buffer.from(bytes).toString('base64'), ai_generated:true, aigc_mark_version:AIGC_MARK_VERSION_AUDIO});
+        };
         const result = await idempotent({ ...context, store: scopedStore }, scopedAccount, () =>
-          createTtsJob(scopedStore, scopedAccount, path, ttsGenerator, textModerator, mediaStore, entitlementService, null, {
-            signal, onAudioSegment: (bytes) => emit('tts.audio', { audio_base64: Buffer.from(bytes).toString('base64'), ai_generated: true, aigc_mark_version: AIGC_MARK_VERSION_AUDIO })
+          createTtsJob(scopedStore, scopedAccount, path, generator, textModerator, mediaStore, entitlementService, null, {
+            signal, onAudioSegment: sendAudio
           }));
+        if (readPrivateReply && !streamed && result.body.tts_job.state === 'COMPLETED') {
+          const asset = scopedStore.mediaAssets.get(result.body.tts_job.result_asset_id);
+          if (!asset || asset.state !== 'AVAILABLE' || asset.account_id !== account.account_id ||
+              asset.character_id !== conversation.character_id || result.body.tts_job.voice.rights_review_id !== generator.voiceProfile.rights_review_id) {
+            throw apiError(410,'CONTENT_REVOKED','朗读音频已失效');
+          }
+          sendAudio(await mediaStore.readTtsAudio(asset.object_key));
+        }
         emit('tts.completed', result.body);
       };
-      if (typeof store.runDeferredAccountTransaction === 'function') await store.runDeferredAccountTransaction(run, { lockDailyUsage: true });
+      if (typeof store.runDeferredAccountTransaction === 'function') await store.runDeferredAccountTransaction(run, { lockDailyUsage: true, ...(readPrivateReply ? {shareGrantScope:{conversationId:conversation.conversation_id}} : {}) });
       else await run(store);
     } } };
   }
   if (method === 'GET' && /^\/api\/v1\/tts-jobs\/[^/]+$/.test(path)) return getTtsJob(store, account, path);
-  if (method === 'GET' && /^\/api\/v1\/media-assets\/[^/]+\/content$/.test(path)) return getMediaAssetContent(store, account, path, mediaStore, imageStore);
+  if (method === 'GET' && /^\/api\/v1\/media-assets\/[^/]+\/content$/.test(path)) {
+    if (context.emailAuthenticated && imageStore?.objectPrefix==='qiyu/email/chat-images/' &&
+        store.mediaAssets.get(path.split('/')[4])?.type!=='USER_CONTEXT_IMAGE') throw apiError(404,'RESOURCE_NOT_FOUND','图片不存在');
+    return getMediaAssetContent(store, account, path, mediaStore, imageStore);
+  }
   if (method === 'GET' && /^\/api\/v1\/media-assets\/[^/]+$/.test(path)) return getMediaAsset(store, account, path);
+  if (method === 'DELETE' && /^\/api\/v1\/context-images\/[^/]+$/.test(path)) {
+    const asset = store.mediaAssets.get(path.split('/')[4]);
+    if (asset?.account_id !== account.account_id || asset?.media_type !== 'IMAGE' || asset?.type !== 'USER_CONTEXT_IMAGE') throw apiError(404, 'RESOURCE_NOT_FOUND', '图片不存在');
+    return idempotent(context, account, () => deleteMediaAsset(store, account, path, mediaStore, imageStore));
+  }
   if (method === 'DELETE' && /^\/api\/v1\/media-assets\/[^/]+$/.test(path)) {
     return idempotent(context, account, () => deleteMediaAsset(store, account, path, mediaStore, imageStore));
   }
-  if (method === 'GET' && path === '/api/v1/memory-candidates') return ok({ candidates: ownCandidates(store, account.account_id) });
+  if (method === 'GET' && path === '/api/v1/memory-candidates') return ok({ candidates: filterCharacterRead(store, account.account_id, url, ownCandidates(store, account.account_id)) });
   // ---- 生活事件（六项能力 A1，开发开关门禁：关闭即按不存在处理）----
   if (devFlagOn(context, 'LIFE_EVENTS', account.account_id)) {
     if (method === 'GET' && path === '/api/v1/life-events') {
@@ -448,10 +1106,13 @@ async function route(context) {
       return ok({ event: getLifeEvent({ store, accountId: account.account_id, eventId: path.split('/')[4] }) });
     }
     if (method === 'PATCH' && /^\/api\/v1\/life-events\/[^/]+$/.test(path)) {
-      return idempotent(context, account, () => reviseLifeEventRoute(store, account, path, body));
+      return idempotent(context, account, () => reviseLifeEventRoute(store, account, path, body, context.requestId));
     }
     if (method === 'DELETE' && /^\/api\/v1\/life-events\/[^/]+$/.test(path)) {
-      return idempotent(context, account, () => deleteLifeEventRoute(store, account, path));
+      return idempotent(context, account, () => {
+      if (body?.impact_version !== undefined) require('./domain/memory-deletion').assertMemoryDeletionImpact(store, account, 'LIFE_EVENT', path.split('/')[4], body.impact_version);
+      return deleteLifeEventRoute(store, account, path);
+    });
     }
     // ---- 事件级跟进（六项能力 A2）：依赖事件存在，嵌在事件开关内 + 独立开关 ----
     if (devFlagOn(context, 'FOLLOWUP_DISPATCH', account.account_id)) {
@@ -472,10 +1133,72 @@ async function route(context) {
       }
     }
   }
-  if (devFlagOn(context, 'MEMORY_REFERENCES', account.account_id)) {
+  if (memoryV41.enabled(account.account_id) && method === 'GET' && path === '/api/v1/memory-controls') {
+    authorize(account,'DATA_RIGHTS',store);
+    return ok(v41Controls.list(store,account,url.searchParams.get('character_id')));
+  }
+  if (memoryV41.enabled(account.account_id) && method === 'POST') {
+    if (/^\/api\/v1\/memory-clear\/(preview|commit)$/.test(path)) {
+      authorize(account,'DATA_RIGHTS',store);
+      return idempotent(context,account,()=>ok(v41Controls.clear(store,account,body,path.endsWith('/commit'))));
+    }
+    if (/^\/api\/v1\/relationship-assets\/[^/]+\/usage$/.test(path)) {
+      authorize(account,'DATA_RIGHTS',store);
+      return idempotent(context,account,()=>ok(v41Controls.usage(store,account,path.split('/')[4],body)));
+    }
+    if (/^\/api\/v1\/memory-controls\/[^/]+\/release$/.test(path)) {
+      authorize(account,'DATA_RIGHTS',store);
+      return idempotent(context,account,()=>ok(v41Controls.release(store,account,path.split('/')[4],body)));
+    }
+    if (/^\/api\/v1\/messages\/[^/]+\/memory-presentation$/.test(path)) {
+      return idempotent(context, account, () => ok(v41Interactions.presentation(store, account, path.split('/')[4], body)));
+    }
+    if (/^\/api\/v1\/relationship-assets\/[^/]+\/continuation-actions$/.test(path)) {
+      authorize(account,'DATA_RIGHTS',store);
+      return idempotent(context, account, () => ok(v41Interactions.transition(store, account, path.split('/')[4], body)));
+    }
+  }
+  if (devFlagOn(context, 'MEMORY_REFERENCES', account.account_id) || memoryV41.enabled(account.account_id)) {
     if (method === 'GET' && /^\/api\/v1\/messages\/[^/]+\/memory-references$/.test(path)) {
-      const references = messageMemoryReferences({ store, accountId: account.account_id, messageId: path.split('/')[4] });
-      if (!references) throw apiError(404, 'RESOURCE_NOT_FOUND', '消息不存在或没有记忆引用记录');
+      const messageId = path.split('/')[4];
+      const message = store.messages.get(messageId);
+      const chat = message && store.conversations.get(message.conversation_id);
+      const role = chat && store.characters.get(chat.character_id);
+      const unavailable = () => apiError(404, 'RESOURCE_NOT_FOUND', '消息不可用');
+      if (!message || message.actor !== 'ASSISTANT' || message.deleted_at || retentionExpired(message) ||
+          !chat || chat.account_id !== account.account_id || chat.deleted_at || chat.status === 'DELETED' ||
+          retentionExpired(chat) || !role || role.account_id !== account.account_id || role.deleted_at ||
+          role.status !== 'ACTIVE') throw unavailable();
+      let references = messageMemoryReferences({ store, accountId: account.account_id, messageId });
+      if (!references) {
+        // Never reinterpret a denied snapshot or a restricted local source as an empty model receipt.
+        if (message.memory_revoked_at || message.memory_refused ||
+            [...store.messageMemoryRefs.values()].some(row => row.message_id === messageId) ||
+            require('./domain/shared-history-projection').sharedHistoryProjection(store,account.account_id,message).source_invalidated)
+          throw unavailable();
+        const p = memoryV41.enabled(account.account_id) && v41Scope.state(store,account.account_id);
+        const attempt = p && [...p.attempts.values()].find(a => a.message_id === messageId);
+        if (attempt) {
+          const source = store.assets.get(attempt.id);
+          if (!capable || !source || source.character_id !== chat.character_id || source.account_id !== account.account_id ||
+              source.version !== attempt.version || !v41Scope.readableAsset(store,source)) throw unavailable();
+          return ok({ message_id:messageId, reply_version:attempt.message_version,control_revision:p.revision,
+            references:[], local_source:{ id:source.asset_id, version:source.version,
+            type:source.type, display_text:source.display_text } });
+        }
+        if (message.ai_generated !== true) throw unavailable();
+        references = { message_id:messageId, created_at:message.created_at, context_bundle_version:null, references:[] };
+      }
+      if (memoryV41.enabled(account.account_id)) {
+        const reply=message;
+        if(!capable){
+          references.references=references.references.filter(ref=>ref.kind!=='ASSET' ||
+            store.assets.get(ref.id)?.automatic_policy_version!=='v4.1');
+          return ok(references);
+        }
+        references.reply_version=Number(reply.version ?? reply.source_version ?? 1);
+        references.control_revision=v41Scope.state(store,account.account_id).revision;
+      }
       return ok(references);
     }
   }
@@ -519,29 +1242,100 @@ async function route(context) {
     }
   }
   if (method === 'POST' && /^\/api\/v1\/memory-candidates\/[^/]+\/(confirm|confirm-edited|reject|undo-reject)$/.test(path)) {
-    return idempotent(context, account, () => resolveCandidate(store, account, path, body, context));
+    const decide = () => idempotent(context, account, () => resolveCandidate(store, account, path, body, context));
+    if (path.endsWith('reject')) return decide();
+    const result = await confirmOnce(store, account.account_id, path, req.headers['idempotency-key'], body, decide);
+    // A receipt created before a feature was disabled must not re-expose the
+    // projection, nor change the original stored receipt or repeat the write.
+    if (result.body?.event && !devFlagOn(context, 'LIFE_EVENTS', account.account_id)) {
+      return { ...result, body: { candidate: result.body.candidate, asset: result.body.asset } };
+    }
+    if (result.body?.card && !devFlagOn(context, 'ARTIFACT_CARDS', account.account_id)) {
+      return { ...result, body: { ...result.body, card: null } };
+    }
+    return result;
   }
-  if (method === 'GET' && path === '/api/v1/relationship-assets') return ok({ assets: activeAssets(store, account.account_id) });
-  if (method === 'GET' && path === '/api/v1/timeline') return ok({ entries: timelineEntries(store, account.account_id, url.searchParams.get('filter')) });
+  if (method === 'POST' && /^\/api\/v1\/relationship-assets\/[^/]+\/resolve-conflict$/.test(path)) {
+    return idempotent(context, account, () => {
+      authorize(account, 'WRITE_MEMORY', store);
+      const asset = ownAsset(store, account.account_id, path.split('/')[4]);
+      resolveCharacterScope(store, account.account_id, { characterId: asset.character_id });
+      if (body?.action !== 'KEEP_ORIGINAL') throw apiError(400, 'VALIDATION_ERROR', '只能明确保留原记录');
+      if (asset.version !== body.expected_version) throw apiError(409, 'VERSION_CONFLICT', '原记录已变化');
+      if (asset.state !== 'ACTIVE' || !keepOriginalFact(store, asset)) throw apiError(409, 'MEMORY_REVISION_CHANGED', '请刷新后重试');
+      enqueueAssetEmbedding({store,asset});
+      return ok({ asset });
+    });
+  }
+  if (method === 'GET' && path === '/api/v1/relationship-assets') {
+    const assets=filterCharacterRead(store,account.account_id,url,activeAssets(store,account.account_id));
+    if(!capable && memoryV41.enabled(account.account_id))return ok({
+      assets:assets.filter(row=>row.automatic_policy_version!=='v4.1' && v41Scope.readableAsset(store,row)),
+      upgrade_required:true
+    });
+    return ok(memoryV41.enabled(account.account_id) ? {assets:assets.map(row=>v41Controls.management(store,row)),
+      memory_preference:v41Scope.preference(store,account)} : {assets:assets.filter(row=>row.automatic_policy_version!=='v4.1')});
+  }
+  if (method === 'GET' && path === '/api/v1/memory-topics' && memoryV3RecallEnabled(store, account.account_id)) {
+    const characterId = memoryV3Character(store, account, url);
+    const visible=v41Controls.projectionFilter(store,account.account_id,characterId,capable);
+    const topics=await store.listMemoryTopics({ accountId: account.account_id, characterId });
+    return ok({topics:topics.map(topic=>({...topic,entries:topic.entries.filter(visible)})).filter(topic=>topic.entries.length)});
+  }
+  if (method === 'GET' && /^\/api\/v1\/memory-threads(?:\/[^/]+)?$/.test(path) && memoryV3RecallEnabled(store, account.account_id)) {
+    return memoryThreadsRoute(store, account, path, url,capable);
+  }
+  if (method === 'GET' && path === '/api/v1/timeline') return ok({ entries: filterCharacterRead(store, account.account_id, url, timelineEntries(store, account.account_id, url.searchParams.get('filter'),capable)) });
   if (method === 'PATCH' && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(path)) {
     return idempotent(context, account, () => reviseAsset(store, account, path, body));
   }
-  if (method === 'GET' && path === '/api/v1/memory-recall') return ok({ assets: activeAssets(store, account.account_id), source: store.recallSource || 'local-structured-development-store' });
-  if (method === 'GET' && path === '/api/v1/notifications') return listNotifications(store, account, trialAuthEnabled);
+  if (method === 'GET' && path === '/api/v1/memory-recall') {
+    const assets = filterCharacterRead(store, account.account_id, url, activeAssets(store, account.account_id))
+      .filter(asset => (capable || asset.automatic_policy_version!=='v4.1') &&
+        !blockedMemorySource(store,asset) && v41Scope.readableAsset(store,asset));
+    return ok({ assets, source:store.recallSource || 'local-structured-development-store' });
+  }
+  if (method === 'GET' && path === '/api/v1/notifications') return listNotifications(store, account, context.closedTrialAccess);
   if (method === 'POST' && path.startsWith('/api/v1/notifications/') && path.endsWith('/read')) return idempotent(context, account, () => readNotification(store, account, path));
   if (method === 'GET' && path === '/api/v1/data-exports/relationship-profile') return ok({ export: relationshipProfileExport(store, account) });
   if (method === 'GET' && path === '/api/v1/privacy/raw-interaction-retention') return ok({ raw_interaction_retention_days: account.raw_interaction_retention_days || 90 });
   if (method === 'POST' && path === '/api/v1/privacy/raw-interaction-retention') return idempotent(context, account, () => setRawInteractionRetention(store, account, body));
-  if (method === 'GET' && path === '/api/v1/privacy/automatic-memory') return ok({ enabled: account.automatic_memory_enabled === true, source: account.automatic_memory_preference_source || 'DEFAULT' });
+  if (method === 'GET' && /^\/api\/v1\/(relationship-assets|conversations|life-events)\/[^/]+\/deletion-impact$/.test(path)) {
+    const [, , , kind, id] = path.split('/');
+    if (kind === 'life-events' && !devFlagOn(context, 'LIFE_EVENTS', account.account_id)) throw apiError(404, 'RESOURCE_NOT_FOUND', '事件不可用');
+    const scope = { 'relationship-assets':'RELATIONSHIP_ASSET', conversations:'CONVERSATION', 'life-events':'LIFE_EVENT' }[kind];
+    return ok(require('./domain/memory-deletion').memoryDeletionImpact(store,account,scope,id));
+  }
+  if (method === 'GET' && path === '/api/v1/privacy/automatic-memory') {
+    const response=v41Scope.preference(store,account,true);
+    if (response.scope_version && url.searchParams.has('conversation_id')) {
+      response.memory_mode=v41Controls.mode(store,account,ownConversation(store,account.account_id,url.searchParams.get('conversation_id')));
+    }
+    return ok(response);
+  }
+  if (method === 'POST' && memoryV41.enabled(account.account_id) && /^\/api\/v1\/conversations\/[^/]+\/memory-mode$/.test(path)) {
+    return idempotent(context, account, () => {
+      const target = ownConversation(store, account.account_id, path.split('/')[4]);
+      requireOpenConversation(target);
+      return ok(v41Scope.setMode(store, account, target, body));
+    });
+  }
   if (method === 'POST' && path === '/api/v1/privacy/automatic-memory') return idempotent(context, account, () => {
     if (typeof body?.enabled !== 'boolean') throw apiError(400, 'VALIDATION_ERROR', 'enabled 必须是布尔值');
+    if (body.expected_version !== undefined && body.expected_version !== Number(account.automatic_memory_preference_version || 0)) throw apiError(409, 'VERSION_CONFLICT', '偏好已变化，请刷新');
+    if (memoryV41.enabled(account.account_id)) return ok(v41Scope.setPreference(store, account, body));
     account.automatic_memory_enabled = body.enabled;
     account.automatic_memory_preference_source = 'USER';
     account.automatic_memory_preference_version = Number(account.automatic_memory_preference_version || 0) + 1;
-    return ok({ enabled: account.automatic_memory_enabled, source: 'USER' });
+    return ok({ enabled: account.automatic_memory_enabled, source: 'USER', version: account.automatic_memory_preference_version });
   });
   if (method === 'DELETE' && /^\/api\/v1\/relationship-assets\/[^/]+$/.test(path)) {
-    return idempotent(context, account, () => deleteAsset(store, account, path));
+    const receipt = await idempotent(context, account, () => {
+      if (body?.impact_version !== undefined) require('./domain/memory-deletion').assertMemoryDeletionImpact(store, account, 'RELATIONSHIP_ASSET', path.split('/')[4], body.impact_version);
+      return deleteAsset(store, account, path);
+    });
+    // Older idempotency entries may predate the redacted receipt.
+    return projectDeletedAsset(account, receipt);
   }
   if (method === 'GET' && /^\/api\/v1\/deletion-jobs\/[^/]+$/.test(path)) return getDeletionJob(store, account, path);
   if (method === 'GET' && path === '/api/v1/emergency-contact') return getEmergencyContact(account);
@@ -571,12 +1365,53 @@ function displayNotice(store, account, path, body) {
   return ok({ notice: publicNotice(notice) });
 }
 
+function emailAgeStatus(account) {
+  const status = account.age_status;
+  const actions = ['VIEW_NOTICE','DATA_RIGHTS'];
+  if (account.account_status === 'OPEN') {
+    if (status === 'AGE_PASS') actions.push('COMPANION_INTERACTION');
+    if (status === 'AGE_UNVERIFIED') actions.push('DECLARE_AGE');
+    if (status === 'AGE_REVIEW' || status === 'AGE_DENIED_MINOR') actions.push('APPEAL_AGE');
+  }
+  // AGE_PASS is an access decision, never a claim of verified identity.
+  return {status, reason_codes:account.age_reason_codes || [], allowed_actions:actions,
+    policy:'cn-email-self-declaration-v1', enhanced_verification:{state:'NOT_REQUIRED'}};
+}
+
+async function emailAgeAction(context, account, appeal) {
+  if (account.account_status !== 'OPEN') throw apiError(403,'ACCOUNT_NOT_OPEN','当前账号不可提交年龄声明或申诉');
+  const {body}=context;
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      (appeal ? Object.keys(body).length !== 0 :
+        Object.keys(body).length !== 1 || !Object.hasOwn(body,'adult') || typeof body.adult !== 'boolean')) {
+    throw apiError(400,'VALIDATION_ERROR',appeal ? '申诉无需上传个人资料' : '请刷新后选择是否已满 18 周岁');
+  }
+  const response = await idempotent(context, account, () => {
+    if (appeal) {
+      if (!['AGE_REVIEW','AGE_DENIED_MINOR'].includes(account.age_status))
+        throw apiError(409,'STATE_TRANSITION_INVALID','当前无需申诉');
+      requestAgeAppeal(account);
+      return accepted(emailAgeStatus(account));
+    }
+    if (account.age_status !== 'AGE_UNVERIFIED') {
+      if (['AGE_REVIEW','AGE_DENIED_MINOR'].includes(account.age_status))
+        throw apiError(409,'AGE_APPEAL_REQUIRED','如需更正年龄，请提交申诉');
+      throw apiError(409,'STATE_TRANSITION_INVALID','年龄声明已提交，请刷新当前状态');
+    }
+    account.age_status = body.adult ? 'AGE_PASS' : 'AGE_DENIED_MINOR';
+    account.age_reason_codes = body.adult ? [] : ['DECLARED_MINOR'];
+    return ok(emailAgeStatus(account));
+  });
+  // A legitimate replay cannot expose a stale admission after a later safety event.
+  return {...response,body:emailAgeStatus(account)};
+}
+
 function declareAge(account, body) {
-  const dob = typeof body.date_of_birth === 'string' ? new Date(`${body.date_of_birth}T00:00:00Z`) : null;
-  if (!dob || Number.isNaN(dob.getTime()) || body.confirmed_18_plus !== true) {
+  const age = require('./domain/declared-age').ageInShanghai(body.date_of_birth);
+  if (age === null || body.confirmed_18_plus !== true) {
     account.age_status = 'AGE_REVIEW';
     account.age_reason_codes = ['DECLARATION_INVALID'];
-  } else if (ageOn(dob) < 18) {
+  } else if (age < 18) {
     account.age_status = 'AGE_DENIED_MINOR';
     account.age_reason_codes = ['DECLARED_MINOR'];
   } else {
@@ -603,13 +1438,16 @@ function requestAgeAppeal(account) {
   return accepted(ageStatus(account));
 }
 
-function createCharacter(store, account, body) {
+function createCharacter(store, account, body, identity) {
   authorize(account, 'CREATE_CHARACTER', store);
-  if (store.activeCharacter(account.account_id)) throw apiError(409, 'ACTIVE_CHARACTER_EXISTS', '每个开发账户只能有一个活跃角色');
+  const capacity = characterCapacityForAccount(account.account_id, {...identity, membership:store.cnMembership});
+  if (capacity === 1 && store.activeCharacter(account.account_id)) throw apiError(409, 'ACTIVE_CHARACTER_EXISTS', '每个开发账户只能有一个活跃角色');
+  const activeSlot = allocateCharacterSlot(store, account.account_id, { capacity });
   const imported = body?.import_id === undefined ? null : ownOcImport(store, account.account_id, body.import_id);
   if (imported && contentRightsReviewFor(store, imported.import_id)?.state !== 'APPROVED') throw apiError(422, 'OC_RIGHTS_REVIEW_REQUIRED', 'OC 导入尚未通过权利审核，不能写入人格');
-  const persona = sanitizePersona(body?.persona === undefined && imported ? imported.proposed_persona : body?.persona);
-  const character = { character_id: store.next('chr'), account_id: account.account_id, name: requiredText(body.name, 'name'), status: 'ACTIVE', version: 1, active_persona_version: 1, persona };
+  if (imported && body?.persona !== undefined) throw apiError(422, 'OC_RIGHTS_REVIEW_REQUIRED', '导入必须使用审核通过的档案，不能替换其内容。');
+  const persona = sanitizePersona(imported ? imported.proposed_persona : body?.persona);
+  const character = { character_id: store.next('chr'), account_id: account.account_id, name: requiredText(body.name, 'name'), status: 'ACTIVE', active_slot: activeSlot, version: 1, active_persona_version: 1, persona };
   const createdAt = new Date().toISOString();
   character.persona_history = [{ version: 1, persona, changed_fields: Object.keys(persona), note: '创建角色', parent_version: null, state: 'STABLE', evaluation: null, created_at: createdAt, updated_at: createdAt }];
   store.characters.set(character.character_id, character);
@@ -1495,8 +2333,8 @@ function requiredNote(value) {
 
 function createConversation(store, account, body) {
   authorize(account, 'CREATE_CONVERSATION', store);
-  const character = ownCharacter(store, account.account_id, body.character_id);
-  const conversation = { conversation_id: store.next('cnv'), account_id: account.account_id, character_id: character.character_id, status: 'OPEN', created_at: new Date().toISOString() };
+  const character = resolveCharacterScope(store, account.account_id, { characterId: body.character_id }).character;
+  const conversation = { conversation_id: store.next('cnv'), account_id: account.account_id, character_id: character.character_id, status: 'OPEN', created_at: new Date().toISOString(), retention_expires_at: plusDays(account.raw_interaction_retention_days || 90) };
   store.conversations.set(conversation.conversation_id, conversation);
   return created({ conversation });
 }
@@ -1528,29 +2366,104 @@ function resumeConversation(store, account, path) {
 
 function deleteConversation(store, account, path) {
   const conversation = ownConversation(store, account.account_id, path.split('/')[4]);
-  const messageIds = new Set([...store.messages.values()].filter((item) => item.conversation_id === conversation.conversation_id).map((item) => item.message_id));
-  const candidateIds = new Set([...store.candidates.values()].filter((item) => item.account_id === account.account_id && messageIds.has(item.source_message_id)).map((item) => item.candidate_id));
-  const deletedAt = new Date().toISOString();
-  for (const summary of invalidateSummaries([...store.conversationSummaries.values()], [...store.messages.values()], conversation.conversation_id, [...messageIds], deletedAt)) store.conversationSummaries.set(summary.summary_id, summary);
-  cancelConversationSummaryJobs(store, conversation.conversation_id, deletedAt);
-  // A1 联动：该会话消息的引用快照删除、事件 source 置空、未跑提取任务取消
-  //（事件本体是账户级确认事实，不随会话删除）。
-  clearExpiredMessageMemoryLinks({ store, expiredMessageIds: messageIds, now: new Date() });
-  for (const messageId of messageIds) store.messages.delete(messageId);
-  for (const [feedbackId, feedback] of store.messageFeedback) if (messageIds.has(feedback.message_id)) store.messageFeedback.delete(feedbackId);
-  for (const candidate of store.candidates.values()) if (candidateIds.has(candidate.candidate_id)) { candidate.state = 'DELETED'; candidate.deleted_at = deletedAt; }
-  for (const asset of store.assets.values()) if ((candidateIds.has(asset.source_candidate_id) || messageIds.has(asset.automatic_source_message_id)) && asset.state !== 'DELETED') { asset.state = 'DELETED'; asset.deleted_at = deletedAt; invalidateAssetEmbedding(store, asset.asset_id, 'conversation deleted'); }
-  conversation.status = 'DELETED'; conversation.deleted_at = deletedAt;
-  account.revocation_epoch += 1;
-  const deletionJob = { deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: null, scope: 'CONVERSATION', state: 'COMPLETED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'ROWS_CLEANED_INLINE', created_at: deletedAt, note: '会话消息、候选与派生关系资产已在本请求内清理；向量随资产下线（PG 模式转交 Embedding Worker）。媒体对象不隶属会话删除范围。' };
-  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
-  registerConversationDeletionTargets(store, account, deletionJob, conversation.conversation_id, deletedAt);
-  return ok({ conversation: { conversation_id: conversation.conversation_id, status: conversation.status, deleted_at: deletedAt }, deletion_job: deletionJob, deletion_receipt: deletionReceipt(store, deletionJob) });
+  const result = require('./domain/memory-deletion').deleteMemory({ store, account, scope: 'CONVERSATION', id: conversation.conversation_id });
+  const roles=store.roleCreationAccounts?.get(account.account_id);
+  if(roles) require('./persistence/postgres-role-creation').purgeRoleCreation(roles,{accountId:account.account_id,conversationId:conversation.conversation_id});
+  return ok({ conversation: { conversation_id: conversation.conversation_id, status: conversation.status, deleted_at: conversation.deleted_at }, ...result });
 }
 
-async function sendMessage(store, account, path, body, replyGenerator, summaryGenerator, textModerator, streamingReplyGenerator = null, embeddingProvider = null, imageStore = null, devFlags = null) {
+// Both text channels and completed calls publish through this boundary. A
+// queued extractor must never swallow an unrelated relationship episode.
+const { memoryV31Enabled, memoryV31Assignment } = require('./domain/memory-v31-rollout');
+function finishMemoryTurn(store, account, conversation, user, assistant, options) {
+  // The intro source marker survives early exits (refusal, attachment or a
+  // shared source) and must be present before summary selection on success.
+  let sealed=false;
+  const seal=()=>{
+    if(!sealed && options.contextPack?.role_style && assistant?.ai_generated) {
+      sealed=true;
+      require('./role-creation/context').seal(store,account.account_id,conversation,assistant,options.contextPack);
+    }
+  };
+  try {
+    return publishMemoryTurn(store,account,conversation,user,assistant,options,seal);
+  } finally { seal(); }
+}
+
+function publishMemoryTurn(store, account, conversation, user, assistant, options, seal) {
+  const { stamp, contextPack, summaryGenerator, lifeEvents, provider } = options;
+  const current = store.account(account.account_id) || account;
+  if (chatGrant.context.getStore()?.notice === chatGrant.version) return null;
+  if (!user || !assistant.ai_generated || !user.text?.trim() || user.attachments?.length ||
+      assistant.shared_dependencies?.length || user.deleted_at || !assistant.text?.trim() ||
+      conversation.deleted_at || conversation.status === 'DELETED' ||
+      stamp?.revocation_epoch !== Number(current.revocation_epoch || 0)) return null;
+  const controls = user.memory_refused ? {refused:true} : !v41Scope.allowsLegacyWrite(stamp?.v41) ? stamp.v41 :
+    applyMemoryFactControls(store, account.account_id, conversation, user);
+  if (controls.refused || controls.ambiguous) {
+    user.memory_refused = assistant.memory_refused = true;
+    return null;
+  }
+  if (!completeMemoryTurn(current, user, assistant, stamp)) return null;
+  seal();
+  if (memoryV41.enabled(account.account_id) && v41Scope.state(store,account.account_id).grant) {
+    return v41Write.publish(store, current, conversation, user, assistant, stamp);
+  }
+  if (!v41Scope.allowsLegacyWrite(stamp.v41)) return null;
+  if (!memoryV31Enabled(account.account_id, 'turn') || stamp.rollout?.group === 'control') return null;
+  const text = user.text;
+  const episode = deriveEpisodeCandidate({ text, characterId: conversation.character_id, worldState: contextPack?.world_state });
+  const fictional = episode?.normalized_value?.semantic_domain === 'FICTIONAL_SHARED';
+  const unclear = episode?.normalized_value?.clarification_required;
+  const automatic = fictional || unclear ? null : recordAutomaticMemory(store, current, conversation, user);
+  const proposed = contextPack?.role_intro?.carried ? null : options.proposed;
+  const verbatim = proposed?.type === 'development_note' && proposed.normalized_value?.text === text &&
+    (proposed.display_text === '你提到：“' + text + '”' || proposed.display_text === text) && text.length <= 120 &&
+    !/[？?]|假设|如果|反话|转述|同事|故事|这次|本次/.test(text);
+  const fact = deriveFactCandidate(text, contextPack) || (verbatim
+    ? { type:'development_note', normalized_value:{ text }, display_text:proposed.display_text } : null);
+  const source = fictional ? episode : unclear || ['AUTOMATIC', 'EXISTING', 'REJECTED'].includes(automatic?.action) ? null
+    : automatic?.candidate || episode || (automatic?.action === 'QUEUED' && !fact?.normalized_value?.fact_key ? null : fact);
+  let candidate = null;
+  if (source && isNewMemoryCandidate(store, account.account_id, conversation.character_id, source)) {
+    candidate = {
+      candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
+      state: 'CANDIDATE', version: 1, type: source.type,
+      normalized_value: source.normalized_value, display_text: source.display_text,
+      provider, expires_at: plusDays(30), source_message_id: user.message_id,
+      conflicts_with: detectAssetConflicts(store, account.account_id, conversation.character_id, source.display_text, source.normalized_value)
+    };
+    store.candidates.set(candidate.candidate_id, candidate);
+  }
+  if (/^(?:那|这)(?:是|个是)(?:我们)?故事里的事[。！]?$/.test(text)) {
+    const targets = (contextPack?.active_life_events || []).filter(e => e.event_id);
+    if (targets.length === 1) require('./domain/followup-service').blockFollowupsForDomainChange({
+      store, accountId: account.account_id, eventId: targets[0].event_id
+    });
+  }
+  if (options.showConsent && memoryV31Enabled(account.account_id, 'web') && current.automatic_memory_preference_source !== 'USER' &&
+      !current.automatic_memory_prompted && automaticMemoryCandidate(user.text)) {
+    current.automatic_memory_prompted = true;
+    options.preferencePrompt = { version: Number(current.automatic_memory_preference_version || 0) };
+  }
+  if (summaryGenerator) enqueueConversationSummary({ store, account: current, conversation, summaryGenerator, allowPrevious:options.summaryReadEnabled !== false });
+  if (lifeEvents && allowEventWrite(current) && !fictional && !unclear) enqueueLifeEventExtraction({ store, account: current, conversation, message:user });
+  return candidate;
+}
+
+function runChatProvider(store, conversation, reservation, pack, sourceId, generate) {
+  if (!store.runMemoryProvider) return generate();
+  const deadlines = [conversation.retention_expires_at,pack.conversation_summary?.retention_expires_at,pack.role_intro?.expires_at,
+    ...(pack.automatic_assets || []).map(a => a.valid_until),
+    ...(pack.confirmed_assets || []).map(a => a.valid_until)].filter(Boolean).map(Date.parse);
+  return store.runMemoryProvider({reservation,conversationId:conversation.conversation_id,sourceId,
+    expiresAt:deadlines.length ? Math.min(...deadlines) : null}, generate);
+}
+
+async function sendMessage(store, account, path, body, replyGenerator, summaryGenerator, textModerator, streamingReplyGenerator = null, embeddingProvider = null, imageStore = null, devFlags = null, summaryReadEnabled = true, showConsent = false, roleConfig=null, canPresent=false) {
+  const stamp = admitMemoryTurn(account);
   const lifeEventExtractionEnabled = Boolean(devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id));
-  const memoryRefsEnabled = Boolean(devFlags && devFlagEnabled(devFlags, 'MEMORY_REFERENCES', account.account_id));
+  const memoryRefsEnabled = memoryReferencesEnabled(store, account.account_id, devFlags);
   const conversationId = path.split('/')[4];
   const attachmentIds = requestedContextImageIds(body?.attachments);
   const suppliedText = typeof body?.content?.text === 'string' ? body.content.text.trim() : '';
@@ -1569,20 +2482,32 @@ async function sendMessage(store, account, path, body, replyGenerator, summaryGe
   // model; every ordinary interaction must re-check admission before content
   // moderation, quota reservation, or provider invocation.
   authorize(account, 'SEND_MESSAGE', store);
+  const rolePolicy=await require('./role-creation/chat-policy').chatPolicy(store,account,conversation,attachmentIds.length,roleConfig);
+  if(rolePolicy.strict && typeof textModerator!=='function')throw apiError(503,'DEPENDENCY_UNAVAILABLE','文字审核暂不可用。');
   if (typeof textModerator === 'function') {
-    const moderation = await moderateTextWithMetric(store, account, textModerator, { text, conversationId: conversation.conversation_id, direction: 'INPUT' });
+    const moderation = await moderateTextWithMetric(store, account, textModerator, { text, conversationId: conversation.conversation_id, direction: 'INPUT' }, {scope:'formal'});
     if (!moderation || !['PASS', 'REVIEW', 'BLOCK'].includes(moderation.decision)) throw apiError(502, 'TEXT_MODERATION_RESPONSE_INVALID', '内容审核未返回有效决策');
     // 封测口径（2026-09-12 事故复盘）：仅 Block 直接拦截；Review 是灰区信号，
     // 放行给模型并保留审核留痕，运营侧事后复核。此前 Review 也一刀切兜底，
     // 叠加供应商误判（普通问句被认成 Ad Review）会让用户完全无法对话。
-    if (moderation.decision === 'BLOCK') return createModerationResponse(store, account, conversation, text, moderation);
+    if (moderation.decision === 'BLOCK'||(rolePolicy.strict&&moderation.decision!=='PASS')) return createModerationResponse(store, account, conversation, text, moderation);
   }
+  if (store.cnMembership && attachmentIds.length) await require('./domain/cn-membership-usage').requireQuota(store,'IMAGE');
   const contextImages = await resolveContextImages(store, account, conversation, attachmentIds, imageStore);
+  // A correction must suspend the obsolete value even when generation is
+  // interrupted. This update commits with admission, before the external wait.
+  const scoped = memoryV41.enabled(account.account_id) && chatGrant.context.getStore()?.notice !== chatGrant.version
+    ? v41Write.prepareTurn(store,account,conversation,text,stamp) : null;
+  if (v41Scope.dormant(store,account.account_id)) stamp.v41=v41Scope.snapshot(store,account,conversation);
+  const allowLegacyWrite = v41Scope.allowsLegacyWrite(stamp.v41);
+  const initialControls = !allowLegacyWrite ? scoped || stamp.v41 : applyMemoryFactControls(store,account.account_id,conversation,{text,actor:'USER'});
+  const refusal = initialControls.refused ? initialControls : null;
+  const control = refusal ? { saved_asset_ids:refusal.savedAssetIds, clarification_required:refusal.ambiguous } : undefined;
   // 技术设计 8.4/7.5：请求 stream:true 且配置了流式生成器时走 202 ACCEPTED——
   // 模型调用、额度预留与终稿持久化全部发生在一次性 SSE 令牌的消费请求中，
   // 未消费的令牌不产生任何模型调用或额度副作用。
   if (attachmentIds.length === 0 && body?.stream === true && streamingReplyGenerator && typeof streamingReplyGenerator.generateStream === 'function') {
-    return acceptStreamingMessage(store, account, conversation, text, lifeEventExtractionEnabled, memoryRefsEnabled);
+    return acceptStreamingMessage(store, account, conversation, text, lifeEventExtractionEnabled && allowLegacyWrite, memoryRefsEnabled, { stamp, summaryGenerator, summaryReadEnabled, control, showConsent, canPresent });
   }
   let reservation;
   const modelStartedAt = Date.now();
@@ -1592,16 +2517,19 @@ async function sendMessage(store, account, path, body, replyGenerator, summaryGe
     throw dailyUsageApiError(error);
   }
   try {
-    const contextPack = await buildContextPack(store, account, conversation, text, embeddingProvider, devFlags);
+    const contextPack = await buildContextPack(store, account, conversation, text, embeddingProvider, devFlags, null, summaryReadEnabled);
     contextPack.context_images = contextImages;
-    let modelReply = normalizeUnpromptedCharacterSelfIntroduction(
-      await replyGenerator(text, contextPack),
-      text,
-      contextPack.character?.name
-    );
-    modelReply = await guardPersonaReply(modelReply, {
-      text, contextPack, replyGenerator,
-      normalize: (reply) => normalizeUnpromptedCharacterSelfIntroduction(reply, text, contextPack.character?.name)
+    require('./role-creation/chat-policy').mark(contextPack,rolePolicy);
+    const localPrompt = canPresent && stamp.v41?.readable && v41Interactions.reservePrompt(store,account,conversation,text,contextPack);
+    if (stamp.v41 && !localPrompt) v41Interactions.claimFeedback(store,account,contextPack);
+    const modelReply = localPrompt ? localPrompt.reply : await runChatProvider(store,conversation,reservation,contextPack,null,async () => {
+      const reply = normalizeUnpromptedCharacterSelfIntroduction(
+        await observeReply('sync',()=>replyGenerator(text, contextPack)),text,contextPack.character?.name
+      );
+      return guardPersonaReply(reply, {
+        text, contextPack, replyGenerator: (input,pack)=>observeReply('repair',()=>replyGenerator(input,pack)),
+        normalize: (item) => normalizeUnpromptedCharacterSelfIntroduction(item, text, contextPack.character?.name)
+      });
     });
     recordOperationMetric(store, { accountId: account.account_id, provider: modelReply.provider, modelVersion: modelReply.model_version, inputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens), outputTokens: Number(modelReply.usage?.output_tokens ?? modelReply.usage?.completion_tokens ?? 0), latencyMs: Date.now() - modelStartedAt, outcome: modelReply.ai_generated === false ? 'FALLBACK' : 'COMPLETED' });
     const authorityClaim = assessModelOutputAuthority(modelReply.reply_text);
@@ -1612,15 +2540,14 @@ async function sendMessage(store, account, path, body, replyGenerator, summaryGe
       // 回复，用户消息本身已通过安全与输入审核并落库——SSE 通道在受理时即
       // 入队提取，非流式在此也必须入队，否则同一条消息两通道提取行为分叉。
       const guardResponse = createModelAuthorityGuardResponse(store, account, conversation, text, authorityClaim);
-      if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: guardResponse.body.user_message });
+      if (allowLegacyWrite && lifeEventExtractionEnabled && allowEventWrite(account) && !finalTurnEvents(account) && !isMemoryRefusal(text)) enqueueLifeEventExtraction({ store, account, conversation, message: guardResponse.body.user_message });
       return guardResponse;
     }
     if (typeof textModerator === 'function') {
-      const moderation = await moderateTextWithMetric(store, account, textModerator, { text: modelReply.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+      const moderation = await moderateTextWithMetric(store, account, textModerator, { text: modelReply.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' }, {scope:'formal'});
       if (!moderation || !['PASS', 'REVIEW', 'BLOCK'].includes(moderation.decision)) throw apiError(502, 'TEXT_MODERATION_RESPONSE_INVALID', '内容审核未返回有效决策');
-      // 与 INPUT 同口径（2026-09-12 事故复盘）：仅 Block 是终局拦截——原始回复
-      // 既不持久化也不展示、不扣额度；Review 属灰区，放行展示并由运营事后复核。
-      if (moderation.decision === 'BLOCK') {
+      // Legacy replies retain their prior policy. Newly created roles require an explicit PASS.
+      if (moderation.decision === 'BLOCK'||(rolePolicy.strict&&moderation.decision!=='PASS')) {
         // The provider response is deliberately neither persisted nor exposed.
         // This is a final output gate, so the user is not charged for a reply
         // that the system replaces with a deterministic safety message.
@@ -1628,43 +2555,45 @@ async function sendMessage(store, account, path, body, replyGenerator, summaryGe
         reservation = null;
         // 同上：输出审核拦截的是回复不是用户消息，提取照常入队（与 SSE 一致）。
         const guardResponse = createOutputModerationResponse(store, account, conversation, text, moderation);
-        if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: guardResponse.body.user_message });
+        if (allowLegacyWrite && lifeEventExtractionEnabled && allowEventWrite(account) && !finalTurnEvents(account) && !isMemoryRefusal(text)) enqueueLifeEventExtraction({ store, account, conversation, message: guardResponse.body.user_message });
         return guardResponse;
       }
     }
-    const createdAt = new Date().toISOString();
+    await contextPack[VERIFY_OUTBOUND]?.();
+    if (stamp.revocation_epoch !== Number(store.account(account.account_id)?.revocation_epoch || 0)) {
+      throw apiError(409,'MEMORY_CONTEXT_CHANGED','记忆或对话已变化，请重新发送');
+    }
+    const createdAt = nextTurnTime(store, conversation.conversation_id);
     const retentionExpiresAt = plusDays(account.raw_interaction_retention_days || 90);
-    const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text: suppliedText, attachments: attachmentIds.map((asset_id) => ({ asset_id, purpose: 'CONTEXT_IMAGE' })), provider: null, ai_generated: false, created_at: createdAt, retention_expires_at: retentionExpiresAt };
+    const userMessage = { memory_turn: { ...stamp, completed:false }, message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text: suppliedText, attachments: attachmentIds.map((asset_id) => ({ asset_id, purpose: 'CONTEXT_IMAGE' })), provider: null, ai_generated: false, created_at: createdAt, retention_expires_at: retentionExpiresAt };
     // The state used to generate this response belongs to the response itself,
     // not to whatever state the character may have when TTS is requested later.
-    const assistantMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT', text: modelReply.reply_text, provider: modelReply.provider, model_version: modelReply.model_version, ai_generated: modelReply.ai_generated !== false, world_state_id: contextPack.world_state.world_state_id, world_state_version: contextPack.world_state.state_version, created_at: createdAt, retention_expires_at: retentionExpiresAt };
-    const automatic = attachmentIds.length === 0 ? recordAutomaticMemory(store, account, conversation, userMessage) : null;
-    const episodeCandidate = !modelReply.memory_candidate ? deriveEpisodeCandidate({ text, characterId: conversation.character_id, worldState: contextPack.world_state }) : null;
-    const candidateSource = ['AUTOMATIC', 'EXISTING', 'REJECTED', 'QUEUED'].includes(automatic?.action) ? null : automatic?.candidate || modelReply.memory_candidate || episodeCandidate;
-    const candidate = candidateSource && isNewMemoryCandidate(store, account.account_id, conversation.character_id, candidateSource) ? {
-      candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
-      state: 'CANDIDATE', version: 1, type: candidateSource.type,
-      normalized_value: candidateSource.normalized_value, display_text: candidateSource.display_text,
-      provider: modelReply.provider, expires_at: plusDays(30), source_message_id: userMessage.message_id,
-      conflicts_with: detectAssetConflicts(store, account.account_id, conversation.character_id, candidateSource.display_text)
-    } : null;
+    require('./domain/private-shared-context').assertPrivateSharedContext(store,account,conversation,contextPack);
+    if(contextPack.shared_dependencies?.length)modelReply.memory_candidate=null;
+    const assistantMessage = { shared_dependencies:contextPack.shared_dependencies||[], message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'ASSISTANT', text: modelReply.reply_text, provider: modelReply.provider, model_version: modelReply.model_version, ai_generated: modelReply.ai_generated !== false, world_state_id: contextPack.world_state.world_state_id, world_state_version: contextPack.world_state.state_version, created_at: createdAt, retention_expires_at: retentionExpiresAt };
+    const presentation = localPrompt && v41Interactions.bindPrompt(store,account,localPrompt,assistantMessage);
     store.messages.set(userMessage.message_id, userMessage);
-    for (const assetId of attachmentIds) store.mediaAssets.get(assetId).message_id = userMessage.message_id;
-    store.messages.set(assistantMessage.message_id, assistantMessage);
-    if (candidate) store.candidates.set(candidate.candidate_id, candidate);
-    // The user-facing transaction only records a deterministic task. The
-    // separate worker owns the second model call, retries and derived write.
-    if (summaryGenerator) enqueueConversationSummary({ store, account, conversation });
-    // 生活事件提取（六项能力 A1，三通道之一：文字非流式）——同样只入队，
-    // 不阻塞聊天主链路；开关关闭时不产生任何任务行。
-    if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: userMessage });
-    // 来源落库（通道一）：本轮实际注入项随助手消息固化为引用快照。
-    if (memoryRefsEnabled && Array.isArray(contextPack.memory_refs) && contextPack.memory_refs.length > 0) {
-      recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs: contextPack.memory_refs });
+    if (store.cnMembership && attachmentIds.length && assistantMessage.ai_generated) {
+      await require('./domain/cn-membership-usage').consumeQuota(store,'IMAGE');
     }
-    const usage = commitDailyChatUsage(store, reservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens) });
+    for (const assetId of attachmentIds) store.mediaAssets.get(assetId).message_id = userMessage.message_id;
+    markEffectiveChatTurn(userMessage, assistantMessage);
+    store.messages.set(assistantMessage.message_id, assistantMessage);
+    const memoryOptions = {stamp, showConsent, summaryReadEnabled, contextPack, summaryGenerator, lifeEvents:lifeEventExtractionEnabled && allowEventWrite(account),
+      proposed:modelReply.memory_candidate, provider:modelReply.provider};
+    const candidate = finishMemoryTurn(store, account, conversation, userMessage, assistantMessage, memoryOptions);
+    // 来源落库（通道一）：本轮实际注入项随助手消息固化为引用快照。
+    if (memoryRefsEnabled && !localPrompt) {
+      const refs = replyMemoryRefs(contextPack, modelReply);
+      recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs });
+      recordRecallDelivery(assistantMessage, contextPack, modelReply, refs, 'SYNC');
+    }
+    const usage = store.cnMembership && !assistantMessage.ai_generated
+      ? releaseDailyChatUsage(store,reservation)
+      : commitDailyChatUsage(store, reservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens) });
     const stream = mintStreamToken(store, account, conversation, assistantMessage);
-    return created({ user_message: userMessage, assistant_message: assistantMessage, memory_candidate: candidate, provider: modelReply.provider, disclaimer: modelReply.disclaimer, usage, stream });
+    return created({ user_message: publicMessage(userMessage), assistant_message: publicMessage(assistantMessage),
+      ...(presentation ? {memory_presentation:presentation} : {}), memory_control:control, automatic_memory_prompt:memoryOptions.preferencePrompt, memory_candidate: candidate, provider: modelReply.provider, disclaimer: modelReply.disclaimer, usage, stream });
   } catch (error) {
     try { releaseDailyChatUsage(store, reservation); } catch { /* The original failure remains primary. */ }
     throw dailyUsageApiError(error);
@@ -1676,59 +2605,149 @@ async function sendMessage(store, account, path, body, replyGenerator, summaryGe
 const RECENT_CONTEXT_LIMIT = 20;
 const CONFIRMED_ASSET_TOP_K = 20;
 
-async function buildContextPack(store, account, conversation, text, embeddingProvider = null, devFlags = null) {
+function memoryV3RecallEnabled(store, accountId) {
+  return typeof store.loadMemoryV3Recall === 'function' && memoryV3ReadEnabled(accountId);
+}
+
+function memoryReferencesEnabled(store, accountId, devFlags) {
+  return memoryV41.enabled(accountId) || memoryV3RecallEnabled(store, accountId) || Boolean(devFlags && devFlagEnabled(devFlags, 'MEMORY_REFERENCES', accountId));
+}
+
+const memoryV3Uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function memoryV3Character(store, account, url) {
+  const characterId = url.searchParams.get('character_id');
+  if (!memoryV3Uuid.test(characterId ?? '')) throw apiError(400, 'VALIDATION_ERROR', '角色无效');
+  ownCharacter(store, account.account_id, characterId);
+  return characterId;
+}
+
+async function memoryThreadsRoute(store, account, path, url,capable) {
+  const characterId = memoryV3Character(store, account, url);
+  const visible=v41Controls.projectionFilter(store,account.account_id,characterId,capable);
+  const cursor = url.searchParams.get('cursor');
+  const limit = Number(url.searchParams.get('limit') ?? 20);
+  if ((cursor !== null && !memoryV3Uuid.test(cursor)) || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+    throw apiError(400, 'VALIDATION_ERROR', '游标或页长无效');
+  }
+  const scope = { accountId: account.account_id, characterId };
+  const threadId = path.split('/')[4];
+  const entry = ({ stage, display_text, asset_id, asset_version, message_id, expressed_at, effective_date }) => ({
+    stage, display_text, asset_id, asset_version: String(asset_version), message_id, expressed_at, effective_date: effective_date ?? null
+  });
+  const thread = (row) => ({ thread_id: row.thread_id, version: String(row.version), current: entry(row) });
+  if (!threadId) {
+    const rows = await store.listMemoryThreads({ ...scope, cursor, limit: limit + 1 });
+    return ok({ threads: rows.slice(0, limit).filter(visible).map(thread), next_cursor: rows.length > limit ? rows[limit - 1].thread_id : null });
+  }
+  const [row] = memoryV3Uuid.test(threadId) ? await store.listMemoryThreads({ ...scope, threadId, limit: 1 }) : [];
+  if (!row || !visible(row)) throw apiError(404, 'RESOURCE_NOT_FOUND', '事件线索不存在或已失效');
+  const rows = await store.listMemoryThreadEntries({ ...scope, threadId, cursor, limit: limit + 1 });
+  return ok({
+    thread: thread(row),
+    linked_life_event: row.life_event_id ? { event_id: row.life_event_id, version: row.life_event_version } : null,
+    entries: rows.slice(0, limit).filter(visible).map(entry),
+    next_cursor: rows.length > limit ? rows[limit - 1].asset_id : null
+  });
+}
+
+async function buildContextPack(store, account, conversation, text, embeddingProvider = null, devFlags = null, currentId = null, summaryReadEnabled = true, options = {}) {
   const character = store.characters.get(conversation.character_id);
-  const messages = conversationMessages(store, conversation.conversation_id);
-  const summary = validSummary([...store.conversationSummaries.values()], messages, conversation.conversation_id, account.revocation_epoch);
+  const guardOutbound = createOutboundMemoryGuard(store, account, conversation, currentId);
+  if (chatGrant.context.getStore()?.notice === chatGrant.version || v41Scope.dormant(store,account.account_id)) {
+    // No retrieval or external embedding on the single-sentence grant.
+    return guardOutbound({ user_message:text, character:null, conversation_id:conversation.conversation_id,
+      recent_context:[], unsummarized_context:[], confirmed_assets:[], automatic_assets:[],
+      conversation_summary:null, user_preferences:null, unresolved_fact_conflicts:[], world_state:{} });
+  }
+  const interval = v41Scope.snapshot(store,account,conversation);
+  const facts = factRecallFilter(store, account.account_id, conversation.character_id, text);
+  const allHistory = conversationMessages(store, conversation.conversation_id);
+  const history = filterRevokedMessages(store, account.account_id, conversation.character_id,allHistory)
+    .filter(v41Controls.historyFilter(store,account,conversation))
+    .filter(m => !interval || v41Scope.sameInterval(m,interval))
+    .filter(m => !m.memory_turn?.role_intro_derived)
+    .filter(m => m.message_id !== currentId && (!m.memory_turn || m.memory_turn.completed) &&
+      !retentionExpired(m) && facts.allowMessage(m));
+  const shared = privateSharedContext(store,account,conversation,history);
+  const messages = shared.messages;
+  const summary = interval || !summaryReadEnabled || !memoryV31Enabled(account.account_id, 'summaryRead') || facts.suppressSummary || shared.hasDerived ? null : validSummary([...store.conversationSummaries.values()], messages, conversation.conversation_id, account.revocation_epoch);
   const unSummarized = summary ? messages.slice(messages.findIndex((message) => message.message_id === summary.source_to_id) + 1) : messages;
   const recentContext = unSummarized
     .slice(-RECENT_CONTEXT_LIMIT)
-    .map(({ actor, text }) => ({ actor, text }));
+    .map(({ actor, text, message_id, memory_turn, call_session_id, retention_expires_at }) =>
+      options.nativeRealtime ? { actor, text, message_id, memory_turn, call_session_id, retention_expires_at } : { actor, text });
   // 六项能力 A1 注入（只做加法）：LIFE_EVENTS/MEMORY_REFERENCES 任一开启（按
   // 账户白名单）→ confirmed_assets 附 asset_id、新增 active_life_events（≤5 条
   // 有效事件）与 memory_refs（本轮实际注入项快照）。两开关全关时上下文包
   // 与既有形状逐字一致（qwen prompt 文本不变，评测基线不受影响）。
   const lifeEventsOn = devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id);
-  const memoryRefsOn = devFlags && devFlagEnabled(devFlags, 'MEMORY_REFERENCES', account.account_id);
-  const enriched = lifeEventsOn || memoryRefsOn;
-  const rankedAssets = await rankAssetsForContext(store, account.account_id, conversation.character_id, text, embeddingProvider);
-  const scopedFacts = activeAssets(store, account.account_id).filter((asset) => asset.character_id === conversation.character_id);
+  const memoryRefsOn = memoryReferencesEnabled(store, account.account_id, devFlags);
+  const enriched = options.nativeRealtime || lifeEventsOn || memoryRefsOn;
+  const v41 = memoryV41.enabled(account.account_id);
+  const recallQuery = text || (!v41 && memoryV3RecallEnabled(store, account.account_id) ? recentContext.findLast((item) => item.actor === 'USER')?.text : '') || '';
+  const canRecall = !interval || interval.readable;
+  const selection = canRecall ? await rankAssetsForContext(store, account.account_id, conversation.character_id, recallQuery, embeddingProvider, recentContext, conversation.conversation_id) : [];
+  const rankedAssets = selection.filter(facts.allowAsset);
+  const scopedFacts = canRecall ? activeAssets(store, account.account_id).filter((asset) => asset.character_id === conversation.character_id) : [];
   const unresolvedKeys = unresolvedFactKeys(scopedFacts);
   const contextPack = {
+    ...(shared.sources.length?{shared_sources:shared.sources}:{}),
+    ...(shared.dependencies.length?{shared_dependencies:shared.dependencies}:{}),
+    ...(v41 && canRecall && memoryV41.decisionFor ? {memory_decision:memoryV41.decisionFor(selection)} : {}),
     prompt_bundle_version: 'pb_1.0_dev',
     character: character ? publicCharacter(character) : null,
     conversation_id: conversation.conversation_id,
     user_message: text,
     recent_context: recentContext,
-    unsummarized_context: contextBridge(unSummarized, RECENT_CONTEXT_LIMIT, text),
-    unresolved_fact_conflicts: scopedFacts.filter((asset) => unresolvedKeys.has(explicitFact(asset.display_text)?.key)).map(({ asset_id, display_text, version }) => ({ asset_id, display_text, version })).slice(0, 10),
+    unsummarized_context: contextBridge(unSummarized, RECENT_CONTEXT_LIMIT, text, { requireMatch: v41 }),
+    unresolved_fact_conflicts: scopedFacts.filter((asset) => unresolvedKeys.has(explicitFact(asset.display_text)?.key)).map(({ asset_id, version }) => ({ asset_id, version })).slice(0, 10),
     conversation_summary: summary ? { summary_id: summary.summary_id, source_to_id: summary.source_to_id, version: 1, text: summary.text } : null,
+    ...(options.nativeRealtime && summary ? { native_summary_message_ids: messages
+      .slice(messages.findIndex(item => item.message_id === summary.source_from_id), messages.length - unSummarized.length)
+      .map(item => item.message_id) } : {}),
     confirmed_assets: rankedAssets.filter((asset) => asset.origin !== 'AUTOMATIC')
       .map(({ asset_id, type, display_text, version }) => (enriched ? { asset_id, type, display_text, version } : { type, display_text, version })),
     automatic_assets: rankedAssets.filter((asset) => asset.origin === 'AUTOMATIC')
-      .map(({ asset_id, type, display_text, version, valid_until }) => ({ asset_id, type, display_text, version, origin: 'AUTOMATIC', valid_until: valid_until || null })),
+      .map(({ asset_id, type, display_text, version, valid_until, automatic_policy_version, value }) => ({
+        asset_id, type, display_text, version, origin: 'AUTOMATIC', valid_until: valid_until || null,
+        ...(v41 && automatic_policy_version==='v4.1' && type==='PREFERENCE' &&
+          value?.fact_key?.startsWith('user.preference.drink:') && ['like','dislike'].includes(value.fact_value)
+          ? { user_preference:value.fact_value } : {})
+      })),
     user_preferences: publicPreferencesOrNull(store.userPreferences?.get(`${account.account_id}:${conversation.character_id}`)),
     world_state: publicWorldState(currentWorldState(store, account, character))
   };
-  if (lifeEventsOn) {
-    contextPack.active_life_events = activeLifeEventsForContext(store, account.account_id, conversation.character_id, text);
+  if (lifeEventsOn && canRecall) {
+    contextPack.active_life_events = v41
+      ? memoryV41.lifeEventsForContext(store,account.account_id,conversation.character_id,text,recentContext,rankedAssets)
+      : activeLifeEventsForContext(store, account.account_id, conversation.character_id, text)
+      .filter(event => !event.domain || event.domain === 'REAL_LIFE');
   }
   if (memoryRefsOn) {
-    // 本轮实际注入项快照（资产 + 事件），随助手消息落库供来源面板追溯。
-    contextPack.memory_refs = buildMemoryRefs(contextPack);
+    // 先给正文和引用分配同一份预算，终稿再按实际发送条目对账。
+    contextPack.memory_refs = budgetMemoryRefs(contextPack, rankedAssets);
   }
-  return contextPack;
+  if (options.nativeRealtime) return contextPack;
+  const pack = guardOutbound(contextPack, rankedAssets, messages);
+  return store.roleCreation || store.roleCreationAccounts
+    ? require('./role-creation/context').attach(store,account,conversation,pack,v41 ? history : allHistory) : pack;
 }
 
 // Confirmed events: rank query-relevant completed experiences too, with at most
 // two recent completed events as a lexical-miss fallback; total remains five.
 const ACTIVE_LIFE_EVENTS_TOP = 5;
 function activeLifeEventsForContext(store, accountId, characterId, query = '') {
-  const completedFallback = new Set([...(store.lifeEvents?.values() ?? [])]
-    .filter((event) => event.account_id === accountId && event.character_id === characterId && !event.deleted_at && event.status === 'COMPLETED')
+  const events = [...(store.lifeEvents?.values() ?? [])].filter(event => {
+    if (event.account_id !== accountId || event.character_id !== characterId || event.deleted_at) return false;
+    const asset = store.assets.get(event.current_asset_id);
+    return asset?.state === 'ACTIVE' && !asset.deleted_at && asset.account_id === accountId && asset.character_id === characterId &&
+      asset.version === event.asset_version && withinAssetWindow(asset) &&
+      !blockedMemorySource(store,event) && !blockedMemorySource(store,asset);
+  });
+  const completedFallback = new Set(events.filter(event => event.status === 'COMPLETED')
     .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 2).map((event) => event.event_id));
-  return [...(store.lifeEvents?.values() ?? [])]
-    .filter((event) => event.account_id === accountId && !event.deleted_at && event.character_id === characterId)
+  return events
     .filter((event) => ['PLANNED', 'IN_PROGRESS', 'COMPLETED'].includes(event.status))
     .map((event) => ({ ...event, relevance: bigramJaccard(event.title, query) }))
     .filter((event) => event.status !== 'COMPLETED' || event.relevance > 0 || completedFallback.has(event.event_id))
@@ -1737,64 +2756,72 @@ function activeLifeEventsForContext(store, accountId, characterId, query = '') {
     .map((event) => ({ event_id: event.event_id, version: event.version, domain: event.domain, event_kind: event.event_kind, title: event.title, status: event.status, scheduled_at: event.scheduled_at ?? null, time_precision: event.time_precision }));
 }
 
-// 混合召回（技术设计 7.7）+ 类型保障（沉淀方向三）：boundary/commitment 是
-// 关系硬约束，无论语义相关性高低都必须进入上下文，不与普通记忆竞争召回名额；
-// 其余资产按向量+词法混合排序——index_state=READY 且向量可用（model_version
-// 与查询侧同源）的按余弦相似度，未就绪/缺失/版本不一致的保留词法序，保证
-// 索引未建好/重建期间不丢失召回。分数不可比时按时间新→旧稳定排序。
-function compareNewestFirst(left, right) {
-  const leftAt = Date.parse(left.created_at ?? '') || 0;
-  const rightAt = Date.parse(right.created_at ?? '') || 0;
-  return rightAt - leftAt;
-}
-async function rankAssetsForContext(store, accountId, characterId, query, embeddingProvider = null) {
-  const scopedAssets = activeAssets(store, accountId).filter((asset) => !characterId || asset.character_id === characterId);
+// Hard boundaries and commitments do not compete for ordinary recall slots.
+async function rankAssetsForContext(store, accountId, characterId, query, embeddingProvider = null, recentContext = [], conversationId = null) {
+  if (v41Scope.dormant(store,accountId)) return [];
+  if (memoryV41.enabled(accountId)) {
+    const filter = factRecallFilter(store, accountId, characterId, query);
+    const assets = activeAssets(store, accountId).filter(a => a.character_id === characterId &&
+      v41Scope.readableAsset(store,a) && filter.allowAsset(a) && eligibleEpisodeForRecall(a, query));
+    return memoryV41.recall({ store, accountId, characterId, query, recentContext, assets, conversationId,
+      embeddingProvider, limit: CONFIRMED_ASSET_TOP_K });
+  }
+  const strict = memoryV3RecallEnabled(store, accountId) && memoryV31Enabled(accountId, 'ranking');
+  const subject = strict ? recallSubject(query, recentContext) : query;
+  const scopedAssets = activeAssets(store, accountId).filter(asset => (!characterId || asset.character_id === characterId)
+    && !blockedMemorySource(store, asset)
+    && eligibleEpisodeForRecall(asset, query));
   const conflictingKeys = unresolvedFactKeys(scopedAssets);
-  const allAssets = scopedAssets.filter((asset) => !conflictingKeys.has(explicitFact(asset.display_text)?.key));
-  if (allAssets.length === 0) return [];
-  const guaranteedAssets = allAssets.filter((asset) => ['boundary', 'commitment'].includes(asset.type));
-  const guaranteedIds = new Set(guaranteedAssets.map((asset) => asset.asset_id));
-  const competitiveAssets = allAssets.filter((asset) => !guaranteedIds.has(asset.asset_id));
-  const lexicalAssets = rankRelationshipAssets(competitiveAssets, { accountId, characterId, query, limit: CONFIRMED_ASSET_TOP_K });
+  const allAssets = scopedAssets.filter(asset => !conflictingKeys.has(explicitFact(asset.display_text)?.key));
+  const guaranteed = allAssets.filter(asset => ['boundary', 'commitment'].includes(asset.type));
+  const competitive = allAssets.filter(asset => !['boundary', 'commitment'].includes(asset.type));
+  if (!competitive.length) return guaranteed;
+  const byId = new Map(competitive.map(asset => [asset.asset_id, asset]));
+  const lexical = rankRelationshipAssets(competitive, { accountId, characterId, query: subject, limit: competitive.length });
+  const terms = lexicalPhrases(subject);
+  const phrases = new Map();
+  for (const asset of lexical) {
+    const matched = [...lexicalPhrases(asset.display_text)].filter(term => terms.has(term)).length;
+    if (matched) phrases.set(asset.asset_id, matched);
+  }
+
   const queryModelVersion = embeddingProvider?.modelVersion || DEVELOPMENT_EMBEDDING_MODEL_VERSION;
-  let queryVector = null;
-  try {
-    const indexed = competitiveAssets.some((asset) => asset.index_state === 'READY');
-    queryVector = !indexed ? null : embeddingProvider && typeof embeddingProvider.embed === 'function' ? await boundedRecall(() => embeddingProvider.embed(query)) : deterministicEmbedding(query);
-  } catch {
-    queryVector = null; // 供应商查询向量失败：本轮回退词法，不阻塞对话主链路。
-  }
-  let vectorAssetIds = [];
-  if (queryVector && typeof store.rankActiveAssetsByVector === 'function') {
-    try { vectorAssetIds = await boundedRecall(() => store.rankActiveAssetsByVector({ accountId, characterId, queryVector, embeddingModelVersion: queryModelVersion, limit: CONFIRMED_ASSET_TOP_K })) || []; } catch { vectorAssetIds = []; }
-  }
-  const vectorsById = new Map(vectorAssetIds.map((item) => [item.asset_id, item.score]));
-  const competitiveIds = new Set(competitiveAssets.map((asset) => asset.asset_id));
-  const vectorAssets = vectorAssetIds
-    .map((item) => store.assets.get(item.asset_id))
-    .filter((asset) => asset && competitiveIds.has(asset.asset_id) && asset.index_state === 'READY' && !asset.deleted_at);
-  const remainingLexical = lexicalAssets.filter((asset) => !vectorsById.has(asset.asset_id));
-  const candidates = vectorAssetIds.length > 0 ? [...vectorAssets, ...remainingLexical] : lexicalAssets;
-  const rankedCompetitive = candidates
-    .map((asset) => {
-      const embedding = store.assetEmbeddings.get(asset.asset_id);
-      if (vectorsById.has(asset.asset_id)) return { asset, score: vectorsById.get(asset.asset_id) };
-      if (queryVector && asset.index_state === 'READY' && embedding && embedding.version === asset.version && embedding.embedding_model_version === queryModelVersion) {
-        return { asset, score: cosineSimilarity(embedding.embedding, queryVector) };
+  const indexed = competitive.filter(asset => asset.index_state === 'READY');
+  const vectors = [];
+  if (indexed.length && query) {
+    try {
+      const queryVector = embeddingProvider && typeof embeddingProvider.embed === 'function'
+        ? await boundedRecall(() => embeddingProvider.embed(query)) : deterministicEmbedding(query);
+      if (queryVector && typeof store.rankActiveAssetsByVector === 'function') {
+        const rows = await boundedRecall(() => store.rankActiveAssetsByVector({
+          accountId, characterId, queryVector, embeddingModelVersion: queryModelVersion, limit: CONFIRMED_ASSET_TOP_K
+        }));
+        for (const item of rows ?? []) {
+          const asset = byId.get(item.asset_id);
+          if (asset?.index_state === 'READY' && (item.version == null || String(asset.version) === String(item.version))) vectors.push(item);
+        }
+      } else if (queryVector) {
+        for (const asset of indexed) {
+          const embedding = store.assetEmbeddings?.get(asset.asset_id);
+          if (embedding && embedding.version === asset.version && embedding.embedding_model_version === queryModelVersion) {
+            vectors.push({ asset_id: asset.asset_id, score: cosineSimilarity(embedding.embedding, queryVector) });
+          }
+        }
       }
-      return { asset, score: null };
-    })
-    .sort((left, right) => {
-      // 有向量分的在前（按相似度降序），无向量分的保持词法序（sort 稳定性）。
-      if (left.score !== null && right.score !== null && left.score !== right.score) return right.score - left.score;
-      if (left.score !== null && right.score === null) return -1;
-      if (left.score === null && right.score !== null) return 1;
-      return compareNewestFirst(left.asset, right.asset);
-    })
-    .map(({ asset }) => asset)
-    .filter((asset, index, items) => items.findIndex((item) => item.asset_id === asset.asset_id) === index)
-    .slice(0, CONFIRMED_ASSET_TOP_K);
-  return [...guaranteedAssets, ...rankedCompetitive];
+      vectors.sort((a, b) => b.score - a.score);
+    } catch {
+      vectors.length = 0; // Optional branch unavailable. Retain deterministic lexical order.
+    }
+  }
+  const { topicAssets, threads } = strict
+    ? await store.loadMemoryV3Recall({ accountId, characterId, matchedAssetIds: subject
+      ? [...new Set([...phrases.keys(), ...vectors.map(row => row.asset_id)])] : null })
+    : { topicAssets: [], threads: [] };
+  const { threadIds, selected } = selectThreadEvidence(threads, byId, query, subject);
+  const ranked = fuseRankings({ lexical, vectors, topicAssets, byId, phrases, strict })
+    .filter(asset => !threadIds.has(asset.asset_id));
+  if (!strict) return [...guaranteed, ...ranked.slice(0, CONFIRMED_ASSET_TOP_K)];
+  return [...guaranteed, ...boundedAssets([selected, ...ranked], CONFIRMED_ASSET_TOP_K)];
 }
 
 async function boundedRecall(operation) {
@@ -1828,8 +2855,73 @@ function conversationMessages(store, conversationId) {
 }
 
 function chronological(a, b) {
+  if (a.message_id && b.message_id) return compareMessages(a,b);
   if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
   return a.message_id < b.message_id ? -1 : 1;
+}
+
+// The email shell needs one consistent snapshot. Read from this account transaction
+// and the same V3.1 projections as the individual endpoints, even before a new chat.
+async function emailCompanionHome(context, account) {
+  const { store, url } = context;
+  const capable=context.req.headers['x-memory-scope']==='v4.1';
+  const accountId = account.account_id;
+  const { companionFeatures } = require('./production/email-companion-features');
+  const result = {
+    access: (await route({ ...context, url: new URL('/api/v1/trial-access', url) })).body,
+    features: await companionFeatures(store.client, accountId, apiError,undefined,
+      require('./role-creation').switches(context.roleCreation,accountId).dialogue_model==='kimi-k3'),
+    age: context.emailAuthenticated ? emailAgeStatus(account) : ageStatus(account),
+    notices: [publicNotice(store.noticeFor(accountId))],
+    notifications: listNotifications(store, account, context.closedTrialAccess).body.notifications,
+  };
+  if(context.roleCreation?.enabled||context.roleCreation?.readExisting)result.role_privacy_available=true;
+  if (result.age.status !== 'AGE_PASS' || result.notices.some(n => !require('./domain/authorize-action').currentNoticeDisplayed(n))) return ok(result);
+  const characters = ownCharacters(store, accountId);
+  if (memoryV41.enabled(accountId)) {
+    if (capable) result.memory_preference=v41Scope.preference(store,account,true);
+    else result.upgrade_required=true;
+  }
+  const roles = characters.filter(role => role.status === 'ACTIVE');
+  if(context.roleCreation?.enabled && !roles.length &&
+      require('./role-creation').switches(context.roleCreation,accountId).enabled &&
+      require('./domain/access-policy').evaluateAccess(account,'CREATE_CHARACTER',{noticeDisplayed:true}).allowed) {
+    await require('./role-creation/events').record(store,accountId,'creation_eligible','first');
+  }
+  const capacity = characterCapacityForAccount(accountId, { emailAuthenticated: true,membership:store.cnMembership });
+  result.character_management = {
+    active_capacity: capacity, active_count: roles.length, available_slots: Math.max(0, capacity - roles.length),
+    lifecycle_enabled: false,
+    ...emailArchive.management(context,accountId,capacity,characters),
+  };
+  result.characters = roles.map(({ character_id, name, version }) => (
+    result.character_management.archive_enabled ? { character_id, name, version } : { character_id, name }
+  ));
+  const requested = url.searchParams.get('character_id');
+  const role = requested === null ? roles[0] : roles.find(r => r.character_id === requested);
+  if (requested !== null && !role) throw apiError(404, 'RESOURCE_NOT_FOUND', '角色不存在');
+  const finishHome = () => ok(context.roleCreation
+    ? require('./role-creation').home(result,store,accountId,context.roleCreation) : result);
+  if (!role) return finishHome();
+  const id = role.character_id;
+  const sameRole = item => item.character_id === id;
+  const conversation = ownConversations(store, accountId).filter(c => c.status === 'OPEN' && sameRole(c)).at(-1);
+  Object.assign(result, {
+    character: role, conversation:conversation && result.memory_preference
+      ? {...conversation,memory_mode:v41Controls.mode(store,account,conversation)}:conversation, feedback: ownTrialFeedback(store, accountId),
+    world: getWorldState(store, account, '/api/v1/characters/' + id + '/world-state').body.world_state,
+    references: listReferenceImages(store, account, '/api/v1/characters/' + id + '/reference-images').body.media_assets,
+    candidates: ownCandidates(store, accountId).filter(sameRole),
+    assets: activeAssets(store, accountId).filter(sameRole)
+      .filter(row=>(capable || row.automatic_policy_version!=='v4.1') && v41Scope.readableAsset(store,row))
+      .map(row=>capable?v41Controls.management(store,row):row),
+    timeline: timelineEntries(store, accountId, 'all',capable).filter(sameRole),
+  });
+  if (conversation) {
+    const history = new URL('/api/v1/conversations/' + conversation.conversation_id + '/messages?limit=50', url);
+    result.messages = listMessages(store, account, history.pathname, history).body.messages;
+  }
+  return finishHome();
 }
 
 function ownCharacters(store, accountId) {
@@ -1841,7 +2933,7 @@ function ownCharacters(store, accountId) {
 function ownConversations(store, accountId) {
   return [...store.conversations.values()].filter((item) => item.account_id === accountId && item.status !== 'DELETED')
     .sort(chronological)
-    .map(({ conversation_id, character_id, status, created_at }) => ({ conversation_id, character_id, status, created_at }));
+    .map(({ conversation_id, character_id, status, created_at, retention_expires_at }) => ({ conversation_id, character_id, status, created_at, ...(retention_expires_at ? { retention_expires_at } : {}) }));
 }
 
 function listMessages(store, account, path, url) {
@@ -1861,16 +2953,18 @@ function listMessages(store, account, path, url) {
     page = all.slice(-limit);
     nextCursor = all.length > page.length ? page[0].message_id : null;
   }
-  return ok({ messages: page.map(publicMessage), next_cursor: nextCursor });
+  return ok({ messages: page.map(message=>publicMessage(require('./domain/shared-history-projection').sharedHistoryProjection(store,account.account_id,message))), next_cursor: nextCursor });
 }
 
 function getMessage(store, account, path) {
   const item = store.messages.get(path.split('/')[4]);
   const conversation = item && store.conversations.get(item.conversation_id);
-  if (!item || !conversation || conversation.account_id !== account.account_id || conversation.status === 'DELETED') {
+  if (!item || item.deleted_at || !conversation || conversation.deleted_at ||
+      conversation.account_id !== account.account_id || conversation.status === 'DELETED') {
     throw apiError(404, 'RESOURCE_NOT_FOUND', '消息不存在');
   }
-  return ok({ message: publicMessage(item) });
+  const projected = require('./domain/shared-history-projection').sharedHistoryProjection(store,account.account_id,item);
+  return ok({ message: publicMessage(projected) });
 }
 
 // SSE 回放（技术设计 8.4/7.5 的开发子集）：POST 已持久化完整回复，本端点把终稿按句
@@ -1880,40 +2974,72 @@ function mintStreamToken(store, account, conversation, assistantMessage) {
   const token = `st_${randomUUID()}`;
   const now = Date.now();
   for (const [key, value] of streamTokens) if (value.expiresAt < now) streamTokens.delete(key);
-  streamTokens.set(token, { accountId: account.account_id, conversationId: conversation.conversation_id, assistantMessageId: assistantMessage.message_id, text: assistantMessage.text, expiresAt: now + STREAM_TOKEN_TTL_MS, used: false });
+  streamTokens.set(token, { accountId: account.account_id, conversationId: conversation.conversation_id, assistantMessageId: assistantMessage.message_id, text: assistantMessage.text, characterVersion: store.characters.get(conversation.character_id)?.version, expiresAt: now + STREAM_TOKEN_TTL_MS, used: false });
   return { stream_url: `/api/v1/conversation-streams/${token}`, stream_token: token, stream_expires_at: new Date(now + STREAM_TOKEN_TTL_MS).toISOString(), replay: true };
 }
 
 // ---- 真流式（技术设计 8.4 ACCEPTED 合同 + 7.5 逐段输出门禁）----
 // POST stream:true 只受理与签发一次性令牌；模型调用、额度预留、逐段审核、
 // 终稿持久化都在 SSE 消费请求内完成。令牌未消费则无任何副作用。
-function acceptStreamingMessage(store, account, conversation, text, lifeEventExtractionEnabled = false, memoryRefsEnabled = false) {
-  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: new Date().toISOString(), retention_expires_at: plusDays(account.raw_interaction_retention_days || 90) };
+// Keep the older LIFE_EVENTS contract isolated during the V3.1 rollout.
+function finalTurnEvents(account) {
+  return memoryV31Enabled(account.account_id, 'events');
+}
+function allowEventWrite(account) {
+  return memoryV31Assignment(account.account_id).group === 'compat' || finalTurnEvents(account);
+}
+
+function acceptStreamingMessage(store, account, conversation, text, lifeEventExtractionEnabled, memoryRefsEnabled, memory) {
+  const userMessage = { message_id: store.next('msg'), conversation_id: conversation.conversation_id, actor: 'USER', text, provider: null, ai_generated: false, created_at: nextTurnTime(store, conversation.conversation_id), retention_expires_at: plusDays(account.raw_interaction_retention_days || 90) };
   store.messages.set(userMessage.message_id, userMessage);
-  // 生活事件提取（三通道之二：SSE 流式）。用户消息在受理时落库，提取任务同
-  // 事务入队；此前该路径漏设 retention_expires_at，一并补齐（与 sendMessage
-  // 同口径，保留期清扫由此才能覆盖流式消息）。
-  if (lifeEventExtractionEnabled) enqueueLifeEventExtraction({ store, account, conversation, message: userMessage });
+  userMessage.memory_turn = { ...memory.stamp, completed: false };
+  if (memory.control) userMessage.memory_refused = true;
+  memory.lifeEvents = lifeEventExtractionEnabled && finalTurnEvents(account);
+  if (lifeEventExtractionEnabled && allowEventWrite(account) && !memory.lifeEvents && !isMemoryRefusal(text)) enqueueLifeEventExtraction({ store, account, conversation, message: userMessage });
   const token = `st_${randomUUID()}`;
   const now = Date.now();
-  streamTokens.set(token, { mode: 'live', accountId: account.account_id, conversationId: conversation.conversation_id, userMessageId: userMessage.message_id, text, expiresAt: now + STREAM_TOKEN_TTL_MS, used: false });
+  streamTokens.set(token, { memory, providerGrant: chatGrant.context.getStore(), mode: 'live', accountId: account.account_id, conversationId: conversation.conversation_id, userMessageId: userMessage.message_id, text, characterVersion: store.characters.get(conversation.character_id)?.version, expiresAt: now + STREAM_TOKEN_TTL_MS, used: false });
   return accepted({
-    status: 'ACCEPTED', user_message: userMessage, assistant_message: null, memory_candidate: null,
+    status: 'ACCEPTED', user_message: publicMessage(userMessage), assistant_message: null, memory_candidate: null,
     stream: { stream_url: `/api/v1/conversation-streams/${token}`, stream_token: token, stream_expires_at: new Date(now + STREAM_TOKEN_TTL_MS).toISOString(), mode: 'live' },
     note: '已受理。在 30 秒内以 GET 消费 stream_url 建立流式连接；令牌一次性，未消费不产生模型调用或额度扣减。'
   });
 }
 
-function getConversationStream(store, account, path, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider = null, devFlags = null) {
+function verifyStreamMemory(store, account, entry) {
+  const current = store.account(account.account_id);
+  const source = store.messages.get(entry.userMessageId);
+  const v41=entry.memory.stamp.v41;
+  if ((!v41 && (v41Scope.dormant(store,account.account_id) ||
+        (memoryV41.enabled(account.account_id) && entry.providerGrant?.notice!==chatGrant.version))) ||
+      (v41 && (!current || !v41Scope.sameScope(v41,v41Scope.snapshot(store,current,
+        ownConversation(store,account.account_id,entry.conversationId)))))) {
+    throw apiError(409,'MEMORY_CONTEXT_CHANGED','记忆范围已变化，请重新发送');
+  }
+  if (!current || entry.memory.stamp.revocation_epoch !== Number(current.revocation_epoch || 0) ||
+      !source || source.deleted_at || source.memory_revoked_at || source.conversation_id !== entry.conversationId ||
+      (source.retention_expires_at && Date.parse(source.retention_expires_at) <= Date.now())) {
+    throw apiError(409,'MEMORY_CONTEXT_CHANGED','记忆或对话已变化，请重新发送');
+  }
+}
+
+function getConversationStream(store, account, path, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider = null, devFlags = null,roleConfig=null) {
   const token = path.split('/')[4];
   const entry = streamTokens.get(token);
   if (!entry || entry.accountId !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '流式回放不存在');
   if (entry.used) throw apiError(409, 'STATE_TRANSITION_INVALID', '流式令牌已使用，请用消息接口读取终态');
   if (entry.expiresAt < Date.now()) { streamTokens.delete(token); throw apiError(410, 'CONTENT_REVOKED', '流式令牌已过期'); }
   entry.used = true;
-  if (entry.mode === 'live') return liveConversationStream(store, account, entry, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, devFlags);
+  if (entry.mode === 'live') verifyStreamMemory(store, account, entry);
+  if (entry.mode === 'live') return liveConversationStream(store, account, entry, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider, devFlags,roleConfig);
   const assistantMessage = store.messages.get(entry.assistantMessageId);
-  const finalText = assistantMessage ? assistantMessage.text : entry.text;
+  if (!assistantMessage || !v41Controls.mayReuseMessage(store,account.account_id,assistantMessage) ||
+      (assistantMessage.memory_turn?.v41 &&
+       assistantMessage.memory_turn.v41.revision!==v41Scope.state(store,account.account_id).revision)) {
+    throw apiError(410,'CONTENT_REVOKED','回复来源已失效');
+  }
+  if(require('./domain/shared-history-projection').sharedHistoryProjection(store,account.account_id,assistantMessage).text===null)throw apiError(410,'CONTENT_REVOKED','回复来源已失效');
+  const finalText = assistantMessage.text;
   return {
     status: 200,
     sse: {
@@ -1929,11 +3055,17 @@ function getConversationStream(store, account, path, requestId, streamingReplyGe
 
 // 真流式执行体（技术设计 7.5）：额度预留→Qwen 流式→按句片段过本地权限门禁
 // 与 OUTPUT 审核→通过才下发 chunk；拦截/失败走 replaced/failed 终态并释放额度。
-// SSE 请求与 POST 同处账户事务模型：流式期间同账户其他请求按公平使用语义排队。
-function liveConversationStream(requestStore, account, entry, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider = null, devFlags = null) {
-  const produce = async (store, emit, signal) => {
+// 生成期间释放账户锁，片段与终态各自核对已提交的撤权版本。
+function liveConversationStream(requestStore, account, entry, requestId, streamingReplyGenerator, replyGenerator, textModerator, embeddingProvider = null, devFlags = null,roleConfig=null) {
+  const produce = (store, emit, signal) => chatGrant.context.run(entry.providerGrant, async () => {
     const conversation = ownConversation(store, account.account_id, entry.conversationId);
     requireOpenConversation(conversation);
+    const checkCharacter = () => {
+      verifyStreamMemory(store, account, entry);
+      const { character } = resolveCharacterScope(store, account.account_id, { conversationId: entry.conversationId });
+      if (entry.characterVersion !== undefined && character.version !== entry.characterVersion) throw apiError(409, 'CHARACTER_SCOPE_CHANGED', '角色已更新，请重新发送');
+    };
+    checkCharacter();
     const activeSafety = responseForExistingSafetyMode(account.safety_mode) || assessSafety(entry.text);
     if (activeSafety) {
       const assistantMessageId = store.next('msg');
@@ -1942,6 +3074,8 @@ function liveConversationStream(requestStore, account, entry, requestId, streami
       return;
     }
     authorize(account, 'SEND_MESSAGE', store);
+    const rolePolicy=await require('./role-creation/chat-policy').chatPolicy(store,account,conversation,0,roleConfig);
+    if(rolePolicy.strict && typeof textModerator!=='function')throw apiError(503,'DEPENDENCY_UNAVAILABLE','文字审核暂不可用。');
     let reservation;
     try {
       reservation = reserveDailyChatUsage(store, { accountId: account.account_id, estimatedInputTokens: estimateInputTokens(entry.text) });
@@ -1953,14 +3087,29 @@ function liveConversationStream(requestStore, account, entry, requestId, streami
     emit('message.accepted', { request_id: requestId, assistant_message_id: assistantMessageId });
     let sequence = 0;
     let settled = false;
-    const release = () => { if (!settled) { settled = true; try { releaseDailyChatUsage(store, reservation); } catch { /* 事务已回滚则忽略 */ } } };
-    const commitUsage = (modelReply) => { if (!settled) { settled = true; return commitDailyChatUsage(store, reservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply.usage, reservation.reservation_tokens) }); } return null; };
-    let contextPack;
+    const release = () => { if (!settled) { settled = true; store.turnUnresolved = true; try { releaseDailyChatUsage(store, reservation); } catch { /* 事务已回滚则忽略 */ } } };
+    const commitUsage = (modelReply) => {
+      if (settled) return null;
+      const result = store.cnMembership && modelReply.ai_generated===false
+        ? releaseDailyChatUsage(store,reservation)
+        : commitDailyChatUsage(store,reservation,{
+          billedInputTokens:inputTokensFromProviderUsage(modelReply.usage,reservation.reservation_tokens)
+        });
+      settled = true;
+      return result;
+    };
+    let contextPack, fragmentReviewFailed = false;
     try {
       // buildContextPack 包含异步的 pgvector 召回。必须先等待完成，
       // 否则 Qwen 只会收到 Promise，角色姓名、人格与记忆都会丢失。
-      contextPack = await buildContextPack(store, account, conversation, entry.text, embeddingProvider, devFlags);
+      contextPack = await buildContextPack(store, account, conversation, entry.text, embeddingProvider, devFlags, entry.userMessageId, entry.memory.summaryReadEnabled);
+      require('./role-creation/chat-policy').mark(contextPack,rolePolicy);
+      checkCharacter();
       const onFragment = async (fragment) => {
+        if (fragmentReviewFailed) return false;
+        // V3 publishes only the verified final text, including across chunk boundaries.
+        if(rolePolicy.strict)return !signal?.aborted;
+        checkCharacter();
         const visibleFragment = normalizeUnpromptedCharacterSelfIntroduction(
           { reply_text: fragment },
           entry.text,
@@ -1972,40 +3121,78 @@ function liveConversationStream(requestStore, account, entry, requestId, streami
         // 本地确定性门禁（7.5 本地规则，零成本）先于供应商审核。
         if (assessModelOutputAuthority(visibleFragment)) return false;
         if (typeof textModerator === 'function') {
-          const moderation = await textModerator({ text: visibleFragment, accountId: account.account_id, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+          let moderation;
+          try {
+            moderation = await moderateTextWithMetric(store,account,textModerator,
+              {text:visibleFragment,conversationId:conversation.conversation_id,direction:'OUTPUT'},
+              {scope:'formal',fragment:true,signal});
+          } catch {
+            // A provider may wrap a fragment callback error as a network
+            // failure. Do not retry that failed review with another model.
+            fragmentReviewFailed = true;
+            return false;
+          }
           // 与非流式同口径：仅 Block 拦截流式片段；Review 灰区放行（2026-09-12）。
           if (!moderation || !['PASS', 'REVIEW'].includes(moderation.decision)) return false;
         }
+        await contextPack[VERIFY_OUTBOUND]?.();
+        checkCharacter();
+        assertPrivateSharedContext(store,account,conversation,contextPack);
         sequence += 1;
         emit('message.chunk', { sequence, text: visibleFragment });
         return true;
       };
       const personaStream = createPersonaStreamGuard(contextPack.character, onFragment, { userText: entry.text });
-      const modelReply = normalizeUnpromptedCharacterSelfIntroduction(
-        await streamingReplyGenerator.generateStream(entry.text, contextPack, personaStream.push, signal),
-        entry.text,
-        contextPack.character?.name
-      );
-      await personaStream.finish(modelReply.reply_text);
+      const localPrompt=entry.memory.canPresent && entry.memory.stamp.v41?.readable && v41Interactions.reservePrompt(store,account,conversation,entry.text,contextPack,entry.userMessageId);
+      if (entry.memory.stamp.v41 && !localPrompt) v41Interactions.claimFeedback(store,account,contextPack);
+      const modelReply = localPrompt ? localPrompt.reply : await runChatProvider(store,conversation,reservation,contextPack,entry.userMessageId,async () => {
+        const reply = normalizeUnpromptedCharacterSelfIntroduction(
+          await observeReply('stream',()=>streamingReplyGenerator.generateStream(entry.text, contextPack, personaStream.push, signal)),
+          entry.text, contextPack.character?.name
+        );
+        await personaStream.finish(reply.reply_text);
+        return reply;
+      });
+      if (fragmentReviewFailed) throw apiError(502,'OUTPUT_MODERATION_UNAVAILABLE','回复审核未完成。');
       // 终稿复核：片段全过不代表拼接终稿安全（跨片段可能拼出新表述）。
       if (assessModelOutputAuthority(modelReply.reply_text)) throw apiError(200, 'MODEL_CLAIMED_AUTHORITY', '终稿未通过输出门禁');
+      if(rolePolicy.strict || (localPrompt && typeof textModerator==='function')){
+        if(signal?.aborted)throw apiError(409,'CLIENT_DISCONNECTED','聊天已取消。');
+        const decision=await moderateTextWithMetric(store,account,textModerator,{text:modelReply.reply_text,conversationId:conversation.conversation_id,direction:'OUTPUT'},{scope:'formal',signal});
+        if(decision?.decision!=='PASS')throw apiError(200,'QWEN_STREAM_INTERCEPTED','回复未通过审核。');
+      }
+      checkCharacter();
+      await contextPack[VERIFY_OUTBOUND]?.();
+      if((rolePolicy.strict || localPrompt)&&signal?.aborted)throw apiError(409,'CLIENT_DISCONNECTED','聊天已取消。');
+      if (localPrompt) {
+        entry.memory.presentation=v41Interactions.bindPrompt(store,account,localPrompt,{message_id:assistantMessageId,text:modelReply.reply_text});
+        entry.memory.localText=modelReply.reply_text;
+      }
       const usage = commitUsage(modelReply);
-      persistStreamingFinal(store, account, conversation, modelReply, { assistantMessageId, emit, requestId, usage, candidate: true, contextPack, devFlags, userMessageId: entry.userMessageId });
+      if(rolePolicy.strict && !localPrompt)emit('message.chunk',{sequence:++sequence,text:modelReply.reply_text});
+      persistStreamingFinal(store, account, conversation, modelReply, { assistantMessageId, emit, requestId, usage, candidate: true, contextPack, devFlags, memory: entry.memory, userMessageId: entry.userMessageId });
     } catch (error) {
-      if (error?.code === 'OOC_STREAM_REPAIR_REQUIRED' && !signal?.aborted) {
+      if (fragmentReviewFailed) {
+        release();
+        if (signal?.aborted) emit('message.cancelled', { request_id:requestId, reason:'CLIENT_DISCONNECTED' });
+        else emit('message.failed', {request_id:requestId, code:'OUTPUT_MODERATION_UNAVAILABLE', retryable:false});
+        return;
+      }
+      if (!rolePolicy.strict && error?.code === 'OOC_STREAM_REPAIR_REQUIRED' && !signal?.aborted) {
         try {
         let repaired = await guardPersonaReply({ reply_text: '', ai_generated: true }, {
-          text: entry.text, contextPack, replyGenerator, violationCode: error.oocCode,
+          text: entry.text, contextPack, replyGenerator: (input,pack)=>observeReply('repair',()=>replyGenerator(input,pack)), violationCode: error.oocCode,
           normalize: (reply) => normalizeUnpromptedCharacterSelfIntroduction(reply, entry.text, contextPack.character?.name)
         });
         if (assessModelOutputAuthority(repaired.reply_text)) repaired = { reply_text: '这条回复的部分内容未通过安全审核，已停止生成。你可以换一个话题继续。', provider: 'model-output-guard', model_version: 'stream-gate-v1', ai_generated: false };
         if (typeof textModerator === 'function') {
-          const moderation = await moderateTextWithMetric(store, account, textModerator, { text: repaired.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+          const moderation = await moderateTextWithMetric(store, account, textModerator, { text: repaired.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' }, {scope:'formal',signal});
           if (!moderation || !['PASS', 'REVIEW'].includes(moderation.decision)) repaired = oocFallback(repaired, error.oocCode);
         }
+        checkCharacter();
         emit('message.replaced', { request_id: requestId, reason: 'OOC_REPAIR' });
         const usage = commitUsage(repaired);
-        persistStreamingFinal(store, account, conversation, repaired, { assistantMessageId, emit, requestId, usage, candidate: repaired.ai_generated !== false, contextPack, devFlags, userMessageId: entry.userMessageId });
+        persistStreamingFinal(store, account, conversation, repaired, { assistantMessageId, emit, requestId, usage, candidate: repaired.ai_generated !== false, contextPack, devFlags, memory: entry.memory, userMessageId: entry.userMessageId, receiptStage: 'SSE_REPAIR' });
         return;
         } catch (repairError) {
           release();
@@ -2013,6 +3200,7 @@ function liveConversationStream(requestStore, account, entry, requestId, streami
           return;
         }
       }
+      if(error?.code==='SHARED_CONTEXT_CHANGED'){release();emit('message.failed',{request_id:requestId,code:error.code,retryable:false});return;}
       const intercepted = error?.code === 'QWEN_STREAM_INTERCEPTED' || error?.code === 'MODEL_CLAIMED_AUTHORITY';
       if (intercepted) {
         release();
@@ -2023,41 +3211,52 @@ function liveConversationStream(requestStore, account, entry, requestId, streami
       if (signal?.aborted) { release(); emit('message.cancelled', { request_id: requestId, reason: 'CLIENT_DISCONNECTED' }); return; }
       // 真流式在网络、SSE 或上游协议层失败时，同一轮自动降级为
       // 非流式 Qwen 请求。不重复写入用户消息，也不把临时占位当成 AI 回复。
+      if (rolePolicy.strict || ['TOKEN_USAGE_EXCEEDS_RESERVATION', 'MEMORY_TURN_IN_PROGRESS', 'MEMORY_TURN_RECONCILIATION_REQUIRED', 'IDEMPOTENCY_CONFLICT', 'MEMORY_CONTEXT_CHANGED', 'CHAT_DATA_SCOPE', 'SERVICE_LIMITED', 'CHARACTER_SCOPE_CHANGED', 'CHARACTER_NOT_ACTIVE', 'RESOURCE_NOT_FOUND'].includes(error?.code)) { release(); emit('message.failed', { request_id: requestId, code: error.code, retryable: false }); return; }
       if (typeof replyGenerator === 'function') {
         try {
-          const fallbackContext = contextPack || await buildContextPack(store, account, conversation, entry.text, embeddingProvider, devFlags);
+          checkCharacter();
+          const fallbackContext = contextPack || await buildContextPack(store, account, conversation, entry.text, embeddingProvider, devFlags, entry.userMessageId, entry.memory.summaryReadEnabled);
           let fallbackReply = normalizeUnpromptedCharacterSelfIntroduction(
-            await replyGenerator(entry.text, fallbackContext),
+            await observeReply('fallback',()=>replyGenerator(entry.text, fallbackContext)),
             entry.text,
             fallbackContext.character?.name
           );
           fallbackReply = await guardPersonaReply(fallbackReply, {
-            text: entry.text, contextPack: fallbackContext, replyGenerator,
+            text: entry.text, contextPack: fallbackContext, replyGenerator: (input,pack)=>observeReply('repair',()=>replyGenerator(input,pack)),
             normalize: (reply) => normalizeUnpromptedCharacterSelfIntroduction(reply, entry.text, fallbackContext.character?.name)
           });
           if (assessModelOutputAuthority(fallbackReply.reply_text)) throw apiError(200, 'MODEL_CLAIMED_AUTHORITY', '降级终稿未通过输出门禁');
           if (typeof textModerator === 'function') {
-            const moderation = await moderateTextWithMetric(store, account, textModerator, { text: fallbackReply.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' });
+            const moderation = await moderateTextWithMetric(store, account, textModerator, { text: fallbackReply.reply_text, conversationId: conversation.conversation_id, direction: 'OUTPUT' }, {scope:'formal',signal});
             if (!moderation || moderation.decision === 'BLOCK') throw apiError(200, 'OUTPUT_MODERATION_REJECTED', '降级终稿未通过输出审核');
           }
+          checkCharacter();
           emit('message.replaced', { request_id: requestId, reason: 'STREAM_PROVIDER_FALLBACK' });
           const usage = commitUsage(fallbackReply);
-          persistStreamingFinal(store, account, conversation, fallbackReply, { assistantMessageId, emit, requestId, usage, candidate: true, contextPack: fallbackContext, devFlags, userMessageId: entry.userMessageId });
+          persistStreamingFinal(store, account, conversation, fallbackReply, { assistantMessageId, emit, requestId, usage, candidate: true, contextPack: fallbackContext, devFlags, memory: entry.memory, userMessageId: entry.userMessageId, receiptStage: 'SSE_FALLBACK' });
           return;
-        } catch {
+        } catch (fallbackError) {
+          if (['SHARED_CONTEXT_CHANGED', 'MEMORY_CONTEXT_CHANGED', 'CHAT_DATA_SCOPE'].includes(fallbackError?.code)) {
+            release();
+            emit('message.failed', { request_id: requestId, code: fallbackError.code, retryable: false });
+            return;
+          }
           // 降级也失败时由下方统一释放额度并返回可重试终态。
         }
       }
       release();
       emit('message.failed', { request_id: requestId, code: error?.code || 'MODEL_UNAVAILABLE', retryable: Boolean(error?.retryable ?? true) });
     }
-  };
+  });
   return {
     status: 200,
     sseLive: {
       requestId,
       produce: (emit, signal) => typeof requestStore.runDeferredAccountTransaction === 'function'
-        ? requestStore.runDeferredAccountTransaction((store) => produce(store, emit, signal), { lockDailyUsage: true })
+        ? requestStore.runDeferredAccountTransaction((store) => produce(store, (type,data) => {
+          if (type === 'message.completed' || type === 'message.failed' || entry.memory.localText) store.onCommit(() => emit(type,data));
+          else emit(type,data);
+        }, signal), { lockDailyUsage: true, lockMemory:!!entry.memory.stamp.v41, shareGrantScope:{conversationId:entry.conversationId} })
         : produce(requestStore, emit, signal)
     }
   };
@@ -2065,36 +3264,35 @@ function liveConversationStream(requestStore, account, entry, requestId, streami
 
 // 流式终态统一持久化：助手消息（含世界状态快照）与可选候选；拦截/安全路径
 // 不创建候选。最后发 message.completed（断线后客户端以 GET /messages/{id} 恢复终态）。
-function persistStreamingFinal(store, account, conversation, modelReply, { assistantMessageId, emit, requestId, usage, candidate, contextPack = null, devFlags = null, userMessageId = null }) {
-  const createdAt = new Date().toISOString();
+function persistStreamingFinal(store, account, conversation, modelReply, { assistantMessageId, emit, requestId, usage, candidate, contextPack = null, devFlags = null, userMessageId = null, memory = null, receiptStage = 'SSE' }) {
+  assertPrivateSharedContext(store,account,conversation,contextPack);
+  if(contextPack?.shared_dependencies?.length)modelReply.memory_candidate=null;
+  const createdAt = nextTurnTime(store, conversation.conversation_id);
   const contextCharacter = store.characters.get(conversation.character_id);
   const worldState = contextCharacter ? publicWorldState(currentWorldState(store, account, contextCharacter)) : null;
   const assistantMessage = {
+    shared_dependencies:contextPack?.shared_dependencies||[],
     message_id: assistantMessageId, conversation_id: conversation.conversation_id, actor: 'ASSISTANT',
     text: modelReply.reply_text, provider: modelReply.provider, model_version: modelReply.model_version,
     ai_generated: modelReply.ai_generated !== false, world_state_id: worldState?.world_state_id ?? null,
     world_state_version: worldState?.state_version ?? null, created_at: createdAt
   };
+  if (userMessageId) markEffectiveChatTurn(store.messages.get(userMessageId), assistantMessage);
+  if (memory?.stamp.v41) assistantMessage.retention_expires_at=store.messages.get(userMessageId)?.retention_expires_at;
   store.messages.set(assistantMessage.message_id, assistantMessage);
   // 来源落库（通道二：SSE）：终稿与注入快照同事务固化；安全替换路径
   //（candidate:null）不带 contextPack——它不是模型正常产物，不记引用。
-  if (candidate && contextPack && devFlags && devFlagEnabled(devFlags, 'MEMORY_REFERENCES', account.account_id) && Array.isArray(contextPack.memory_refs) && contextPack.memory_refs.length > 0) {
-    recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs: contextPack.memory_refs });
-  }
-  let memoryCandidate = null;
-  const automatic = candidate && userMessageId ? recordAutomaticMemory(store, account, conversation, store.messages.get(userMessageId)) : null;
-  const candidateSource = ['AUTOMATIC', 'EXISTING', 'REJECTED', 'QUEUED'].includes(automatic?.action) ? null : automatic?.candidate || modelReply.memory_candidate;
-  if (candidate && candidateSource && isNewMemoryCandidate(store, account.account_id, conversation.character_id, candidateSource)) {
-    memoryCandidate = {
-      candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
-      state: 'CANDIDATE', version: 1, type: candidateSource.type,
-      normalized_value: candidateSource.normalized_value, display_text: candidateSource.display_text,
-      provider: modelReply.provider, expires_at: plusDays(30), source_message_id: userMessageId,
-      conflicts_with: detectAssetConflicts(store, account.account_id, conversation.character_id, candidateSource.display_text)
-    };
-    store.candidates.set(memoryCandidate.candidate_id, memoryCandidate);
-  }
-  emit('message.completed', { request_id: requestId, message_id: assistantMessage.message_id, version: 1, media_eligible: { tts: true, image: false }, usage: usage ?? null, memory_candidate: memoryCandidate ? { candidate_id: memoryCandidate.candidate_id } : null });
+  const track = contextPack && !memory?.localText && memoryReferencesEnabled(store, account.account_id, devFlags);
+  const refs = track && candidate ? replyMemoryRefs(contextPack, modelReply) : null;
+  if (refs) recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs });
+  const options = { ...memory, contextPack, proposed:modelReply.memory_candidate, provider:modelReply.provider };
+  const memoryCandidate = candidate && userMessageId && finishMemoryTurn(store, account, conversation,
+    store.messages.get(userMessageId), assistantMessage, options);
+  if (track) recordRecallDelivery(assistantMessage, contextPack, modelReply, refs, receiptStage);
+  if (memory?.localText) emit('message.chunk',{sequence:1,text:memory.localText});
+  emit('message.completed', { request_id: requestId, message_id: assistantMessage.message_id,
+    ...(memory?.presentation ? {memory_presentation:memory.presentation} : {}),
+    memory_control:options.control, automatic_memory_prompt:options.preferencePrompt, version: 1, media_eligible: { tts: true, image: false }, usage: usage ?? null, memory_candidate: memoryCandidate ? { candidate_id: memoryCandidate.candidate_id } : null });
 }
 
 // 真流式 SSE 传输：逐事件写出；客户端断开时中止模型调用（AbortController）。
@@ -2130,39 +3328,17 @@ data: ${JSON.stringify(data)}
 // ---- 1:1 通话路由（call_sessions/call_turns 状态机 + 每回合 SSE produce）----
 function realtimeRevision(store, session) {
   const conversation = ownConversation(store, session.accountId, session.conversationId);
-  // Snapshot the sources already visible to this provider. Background extraction
-  // may add new events/candidates, but must not invalidate a live call. Changes or
-  // deletion of an injected source still require reconnecting with fresh context.
-  if (!session.sourceIds) {
-    const context = session.context;
-    const selected = providerSessionContext(context).sourceSelection;
-    const messages = conversationMessages(store, conversation.conversation_id);
-    const summary = context.conversation_summary;
-    const summaryEnd = summary ? messages.findIndex(item => item.message_id === summary.source_to_id) : -1;
-    const recent = (summary ? messages.slice(summaryEnd + 1) : messages).slice(-RECENT_CONTEXT_LIMIT);
-    const summaryRow = selected.summary && store.conversationSummaries.get(selected.summary.summary_id);
-    const summaryStart = summaryRow ? messages.findIndex(item => item.message_id === summaryRow.source_from_id) : -1;
-    const dependencies = summaryRow ? messages.slice(summaryStart, messages.findIndex(item => item.message_id === summaryRow.source_to_id) + 1).map(item => item.message_id) : [];
-    session.sourceIds = {
-      assets: [...store.assets.values()].filter(item => item.account_id === session.accountId && item.character_id === conversation.character_id && selected.assets.some(source => source.asset_id === item.asset_id || source.display_text === item.display_text)).map(item => item.asset_id),
-      events: selected.events.map(item => item.event_id),
-      summary: selected.summary?.summary_id || null,
-      messages: [...new Set([...dependencies, ...selected.bridge.map(item => item.source_message_id), ...selected.recentIndices.map(index => recent[index]?.message_id)].filter(Boolean))]
-    };
+  const current=v41Scope.snapshot(store,store.account(session.accountId),conversation);
+  if ((session.initialMemoryScope || current) && !v41Scope.sameScope(session.initialMemoryScope,current)) {
+    throw apiError(409,'REALTIME_CONTEXT_CHANGED','记忆范围已变化，请重新接通');
   }
-  const sources = (collection, ids) => ids.map(id => collection?.get(id) || null);
-  return createHash('sha256').update(JSON.stringify({
-    character: store.characters.get(conversation.character_id),
-    conversation: { character_id: conversation.character_id, status: conversation.status, retention_expires_at: conversation.retention_expires_at },
-    assets: sources(store.assets, session.sourceIds.assets).map(item => item && ({ asset_id: item.asset_id, version: item.version, state: item.state, type: item.type, display_text: item.display_text, deleted_at: item.deleted_at })),
-    events: sources(store.lifeEvents, session.sourceIds.events).map(item => item && ({ event_id: item.event_id, version: item.version, domain: item.domain, event_kind: item.event_kind, title: item.title, status: item.status, scheduled_at: item.scheduled_at, time_precision: item.time_precision, deleted_at: item.deleted_at })),
-    summary: session.sourceIds.summary ? (() => { const item = store.conversationSummaries.get(session.sourceIds.summary); return item ? { text: item.text, source_from_id: item.source_from_id, source_to_id: item.source_to_id, source_checksum: item.source_checksum } : null; })() : null,
-    preferences: store.userPreferences?.get(`${session.accountId}:${conversation.character_id}`),
-    messages: sources(store.messages, session.sourceIds.messages)
-  })).digest('hex');
+  if (session.sourceIds.summary && !memoryV31Enabled(session.accountId, 'summaryRead')) {
+    throw apiError(409, 'REALTIME_CONTEXT_CHANGED', '摘要已停用，请重新接通');
+  }
+  return realtimeSourceRevision(store, session, conversation);
 }
 
-function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabled, devFlags }) {
+function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabled, devFlags, summaryGenerator }) {
   const retainDialogueEstimate = (session, userText, assistantText) => {
     if (!userText) return;
     const dialogue = [{ role: 'user', text: userText }];
@@ -2178,19 +3354,44 @@ function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabl
     session.reservation = null;
   };
   const transact = async (session, action, payload = {}) => {
-    if (action === 'check' && typeof store.checkRealtimeAccess === 'function') return store.checkRealtimeAccess(session.accessSnapshot);
+    if (action === 'check' && session.sourceIds?.summary && !memoryV31Enabled(session.accountId, 'summaryRead')) {
+      throw apiError(409,'REALTIME_CONTEXT_CHANGED','摘要已停用，请重新接通');
+    }
+    if (action === 'check' && typeof store.checkRealtimeAccess === 'function') {
+      if (session.accessSnapshot.realtimeContextVersion == null || await store.checkRealtimeAccess(session.accessSnapshot) !== true) {
+        throw apiError(409, 'REALTIME_CONTEXT_CHANGED', '通话授权无法确认，请重新接通');
+      }
+      // Only PCM may use a narrow version check. Revalidate every selected
+      // source before preloading the provider and before sentence decisions.
+      if (!payload.handshake && !payload.replyId) return;
+    }
+    const live = session;
     const run = async (scoped, session) => {
       const account = scoped.account(session.accountId);
       // Settlement must release reservations even after account pause/revocation.
       if (action === 'settle') {
         if (session.settled) return;
+        await cnUsage.settleVoice(scoped,session.voiceTicket,payload.connectedMs);
         settleReservation(scoped, session);
         session.settled = true; return;
       }
+      if (session.voiceTicket && (!scoped.cnMembership || (scoped.cnMembership.tier==='FREE')!==session.voiceTicket.preview)) {
+        throw apiError(409,'REALTIME_CONTEXT_CHANGED','会员权益已变更，请重新接通。');
+      }
+      const verifyVoice = async () => {
+        const revision = session.accessSnapshot?.voiceGrant;
+        if (revision != null) await require('./production/email-companion-features').checkVoiceGrant(scoped.client, session.accountId, revision, apiError);
+      };
+      await verifyVoice();
       const conversation = ownConversation(scoped, session.accountId, session.conversationId);
       requireOpenConversation(conversation); authorize(account, 'VOICE_CALL', scoped); authorize(account, 'SEND_MESSAGE', scoped);
       if (!trialAuthEnabled) throw apiError(503, 'REALTIME_TRIAL_ONLY', '实时语音仅向邀请封测账户开放');
-      if (session.revision !== realtimeRevision(scoped, session)) throw apiError(409, 'REALTIME_CONTEXT_CHANGED', '角色或记忆已更新，请重新接通');
+      const assertCurrent = () => {
+        if (live.closed || session.revision !== realtimeRevision(scoped, session)) {
+          throw apiError(409, 'REALTIME_CONTEXT_CHANGED', '角色或记忆已更新，请重新接通');
+        }
+      };
+      assertCurrent();
       if (action === 'safety') {
         const safety = payload.safety;
         if (safety.safetyMode) account.safety_mode = safety.safetyMode;
@@ -2204,11 +3405,14 @@ function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabl
         // once before clearing userText; no transcript means no invented turn.
         retainDialogueEstimate(session, session.userText, [...session.replies.values()].join(''));
         session.userText = null;
-        session.reservation = reserveDailyChatUsage(scoped, { accountId: session.accountId, estimatedInputTokens: session.tokenBudget });
+        session.userVoiceStartedAt = null;
+        session.reservation = reserveDailyChatUsage(scoped, { accountId: session.accountId, countRound:!session.voiceTicket, estimatedInputTokens: session.tokenBudget });
         return;
       }
       if (action === 'input' || action === 'output') {
-        const result = await moderateTextWithMetric(scoped, account, textModerator, { text: payload.text, conversationId: session.conversationId, direction: action === 'input' ? 'INPUT' : 'OUTPUT' });
+        const result = await moderateTextWithMetric(scoped, account, textModerator, { text: payload.text, conversationId: session.conversationId, direction: action === 'input' ? 'INPUT' : 'OUTPUT' }, {scope:'realtime'});
+        await verifyVoice();
+        assertCurrent();
         if (!result || !['PASS', 'REVIEW'].includes(result.decision)) throw apiError(409, 'REALTIME_MODERATION_BLOCKED', '实时语音未通过审核');
         if (action === 'input') {
           if (session.userText) throw apiError(409, 'REALTIME_RESPONSE_LIMIT', '上一轮回复仍在处理中');
@@ -2216,31 +3420,53 @@ function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabl
           if (inputTokenEstimate > session.reservation.reservation_tokens) throw apiError(409, 'REALTIME_TOKEN_RESERVATION_EXCEEDED', '实时语音输入超出预留预算');
           session.inputTokenEstimate = inputTokenEstimate;
           session.userText = payload.text;
+          session.userVoiceStartedAt = payload.startedAt ?? null;
+          // An audited withdrawal takes effect before any queued reply. The
+          // next access check runs after commit and closes stale preloads.
+          if (session.initialMemoryScope?.grant && (!live.activeQuestion || live.activeQuestion === payload.questionId)) {
+            session.memoryStamp=admitMemoryTurn(account);
+            v41Write.prepareTurn(scoped,account,conversation,payload.text,session.memoryStamp);
+          } else if (isMemoryRefusal(payload.text) && (!live.activeQuestion || live.activeQuestion === payload.questionId)) {
+            applyMemoryFactControls(scoped, session.accountId, conversation, {
+              actor: 'USER', conversation_id: session.conversationId, text: payload.text
+            });
+          }
         }
       }
       if (action === 'complete') {
-        if (!session.userText || !session.replies.has(payload.replyId)) throw apiError(409, 'REALTIME_COMPLETION_UNBOUND', '实时语音终态无法关联');
-        const createdAt = new Date().toISOString();
+        if (!session.userText || session.questions.get(payload.questionId) !== session.userText || !session.replies.has(payload.replyId) ||
+            (live.activeQuestion && live.activeQuestion !== payload.questionId)) throw apiError(409, 'REALTIME_COMPLETION_UNBOUND', '实时语音终态无法关联');
+        const createdAt = nextTurnTime(scoped, session.conversationId);
         const character = scoped.characters.get(conversation.character_id);
         const worldState = currentWorldState(scoped, account, character);
-        const worldStateSnapshot = { world_state_id: worldState.world_state_id, world_state_version: worldState.state_version };
+        const retention = plusDays(account.raw_interaction_retention_days || 90);
+        const worldStateSnapshot = { world_state_id: worldState.world_state_id, world_state_version: worldState.state_version, retention_expires_at: retention };
         const userMessage = { message_id: scoped.next('msg'), conversation_id: session.conversationId, actor: 'USER', text: session.userText, provider: 'volcengine-realtime', ai_generated: false, created_at: createdAt, ...worldStateSnapshot };
-        const assistantMessage = { message_id: scoped.next('msg'), conversation_id: session.conversationId, actor: 'ASSISTANT', text: session.replies.get(payload.replyId), provider: 'volcengine-realtime', model_version: provider.model || 'native-realtime', ai_generated: true, created_at: createdAt, ...worldStateSnapshot };
+        if (isMemoryRefusal(session.userText)) userMessage.memory_refused = true;
+        const assistantMessage = { shared_dependencies:session.context.shared_dependencies||[], message_id: scoped.next('msg'), conversation_id: session.conversationId, actor: 'ASSISTANT', text: session.replies.get(payload.replyId), provider: 'volcengine-realtime', model_version: provider.model || 'native-realtime', ai_generated: true, created_at: createdAt, ...worldStateSnapshot };
+        markEffectiveChatTurn(userMessage, assistantMessage, session.userVoiceStartedAt, session.analyticsSessionKey);
         scoped.messages.set(userMessage.message_id, userMessage); scoped.messages.set(assistantMessage.message_id, assistantMessage);
-        const automatic = recordAutomaticMemory(scoped, account, conversation, userMessage);
-        const source = ['AUTOMATIC', 'EXISTING', 'REJECTED', 'QUEUED'].includes(automatic?.action) ? null : automatic?.candidate || deriveFactCandidate(userMessage.text, session.context) || deriveEpisodeCandidate({ text: userMessage.text, characterId: conversation.character_id, worldState: session.context.world_state });
-        if (source && isNewMemoryCandidate(scoped, account.account_id, conversation.character_id, source)) {
-          const candidate = { candidate_id: scoped.next('memc'), account_id: account.account_id, character_id: conversation.character_id, state: 'CANDIDATE', version: 1, type: source.type, normalized_value: source.normalized_value, display_text: source.display_text, provider: 'volcengine-realtime', expires_at: plusDays(30), source_message_id: userMessage.message_id, conflicts_with: detectAssetConflicts(scoped, account.account_id, conversation.character_id, source.display_text) };
-          scoped.candidates.set(candidate.candidate_id, candidate);
+        settleReservation(scoped, session);
+        finishMemoryTurn(scoped, account, conversation, userMessage, assistantMessage, {
+          stamp: session.memoryStamp, summaryReadEnabled: session.summaryReadEnabled, contextPack: session.context, summaryGenerator, provider: assistantMessage.provider,
+          lifeEvents: devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)
+        });
+        if (!session.initialMemoryScope && memoryReferencesEnabled(scoped, account.account_id, devFlags) && session.context.memory_refs?.length) recordMessageMemoryRefs({ store: scoped, account, conversation, message: assistantMessage, refs: session.context.memory_refs });
+        session.userText = null; session.userVoiceStartedAt = null;
+        // A correction or retrospective refusal may itself have invalidated
+        // preloaded history. Keep the user's decision, never rebase the old call.
+        try {
+          assertCurrent();
+          bindCompletedPair(session, userMessage, assistantMessage);
+          session.revision = realtimeRevision(scoped, session);
+        } catch (error) {
+          if (error.code === 'REALTIME_CONTEXT_CHANGED') return { canContinue: false, code: error.code };
+          throw error;
         }
-        if (devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)) enqueueLifeEventExtraction({ store: scoped, account, conversation, message: userMessage });
-        if (devFlags && devFlagEnabled(devFlags, 'MEMORY_REFERENCES', account.account_id) && session.context.memory_refs?.length) recordMessageMemoryRefs({ store: scoped, account, conversation, message: assistantMessage, refs: session.context.memory_refs });
-        settleReservation(scoped, session); session.userText = null;
-        session.revision = realtimeRevision(scoped, session);
         // Existing native provider retains dialogue context; reserve its conservative
         // growing upper bound before accepting the next user utterance.
         retainDialogueEstimate(session, userMessage.text, assistantMessage.text);
-        try { session.reservation = reserveDailyChatUsage(scoped, { accountId: session.accountId, estimatedInputTokens: session.tokenBudget }); }
+        try { session.reservation = reserveDailyChatUsage(scoped, { accountId: session.accountId, countRound:!session.voiceTicket, estimatedInputTokens: session.tokenBudget }); }
         catch (error) { return { canContinue: false, code: error.code }; }
         return { canContinue: true };
       }
@@ -2253,8 +3479,8 @@ function createRealtimeRegistry({ store, provider, textModerator, trialAuthEnabl
     const result = await store.withAccountTransaction(session.accountId, async scoped => {
       committedSession = { ...session };
       return run(scoped, committedSession);
-    }, { lockDailyUsage: true });
-    for (const key of ['reservation', 'userText', 'tokenBudget', 'dialogueBytes', 'inputTokenEstimate', 'revision', 'settled']) {
+    }, { lockDailyUsage: true, shareGrantScope:{conversationId:session.conversationId} });
+    for (const key of ['reservation', 'userText', 'userVoiceStartedAt', 'tokenBudget', 'dialogueBytes', 'inputTokenEstimate', 'revision', 'sourceIds', 'memoryValidUntil', 'settled','memoryStamp']) {
       if (Object.prototype.hasOwnProperty.call(committedSession, key)) session[key] = committedSession[key];
     }
     return result;
@@ -2300,14 +3526,11 @@ function callEngineDeps(callProviders, store, devFlags = null) {
     authorize,
     normalizeUnpromptedSelfIntro: normalizeUnpromptedCharacterSelfIntroduction,
     normalizePersonaGender,
-    recordAutomaticMemory: (scopedStore, account, conversation, message) => {
-      const decision = recordAutomaticMemory(scopedStore, account, conversation, message);
-      if (decision?.action !== 'CONFIRM' || !isNewMemoryCandidate(scopedStore, account.account_id, conversation.character_id, decision.candidate)) return decision;
-      const source = decision.candidate;
-      const candidate = { candidate_id: scopedStore.next('memc'), account_id: account.account_id, character_id: conversation.character_id, state: 'CANDIDATE', version: 1, type: source.type, normalized_value: source.normalized_value, display_text: source.display_text, provider: message.provider || 'voice', expires_at: plusDays(30), source_message_id: message.message_id, conflicts_with: detectAssetConflicts(scopedStore, account.account_id, conversation.character_id, source.display_text) };
-      scopedStore.candidates.set(candidate.candidate_id, candidate);
-      return decision;
-    },
+    finishMemoryTurn: (scopedStore, account, conversation, user, assistant, stamp, contextPack) =>
+      finishMemoryTurn(scopedStore, account, conversation, user, assistant, {
+        stamp, contextPack, summaryReadEnabled:callProviders.summaryReadEnabled, summaryGenerator:callProviders.summaryGenerator, provider:assistant.provider,
+        lifeEvents: finalTurnEvents(account) && devFlags && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)
+      }),
     currentWorldState,
     publicWorldState,
     estimateAudioSeconds,
@@ -2316,14 +3539,15 @@ function callEngineDeps(callProviders, store, devFlags = null) {
     // 生活事件提取（三通道之三：通话回合）。开关经 deps 注入，engine 保持
     // 不感知 app.js 的开发开关机制。
     enqueueLifeEventExtraction: devFlags ? ({ store: scopedStore, account, conversation, message }) => {
-      if (devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)) enqueueLifeEventExtraction({ store: scopedStore, account, conversation, message });
+      if (allowEventWrite(account) && !finalTurnEvents(account) && devFlagEnabled(devFlags, 'LIFE_EVENTS', account.account_id)) enqueueLifeEventExtraction({ store: scopedStore, account, conversation, message });
     } : null,
     // 来源落库（通道三）与事件注入：contextPack 组装带 devFlags（A1 增补只在
     // 开关开启时出现，关闭时与既有形状逐字一致）。
-    buildContextPack: (scopedStore, account, conversation, text, embeddingProvider) => buildContextPack(scopedStore, account, conversation, text, embeddingProvider, devFlags),
-    recordMessageMemoryRefs: devFlags ? ({ store: scopedStore, account, conversation, message, refs }) => {
-      if (devFlagEnabled(devFlags, 'MEMORY_REFERENCES', account.account_id)) recordMessageMemoryRefs({ store: scopedStore, account, conversation, message, refs });
-    } : null
+    buildContextPack: (scopedStore, account, conversation, text, embeddingProvider, currentId) =>
+      buildContextPack(scopedStore, account, conversation, text, embeddingProvider, devFlags, currentId, callProviders.summaryReadEnabled),
+    recordMessageMemoryRefs: ({ store: scopedStore, account, conversation, message, refs }) => {
+      if (memoryReferencesEnabled(scopedStore, account.account_id, devFlags)) recordMessageMemoryRefs({ store: scopedStore, account, conversation, message, refs });
+    }
   };
 }
 
@@ -2436,20 +3660,30 @@ function getCallTurnStream(store, account, path, requestId, callProviders, devFl
     sseLive: {
       requestId,
       produce: (emit, signal) => {
-        // 与 liveConversationStream 同口径：延迟账户事务里重取作用域对象，
-        // 保证 PG 模式下回合全部读写都在同一个 RLS 事务内完成。
+        // 使用新的 RLS 快照。仅在服务端结算成功后，通知客户端本回合的终态。
         const run = (scopedStore) => {
           const scopedAccount = scopedStore.account(account.account_id) || account;
-          const scopedCall = scopedStore.callSessions.get(call.call_id);
-          if (!scopedCall) throw apiError(404, 'RESOURCE_NOT_FOUND', '通话不存在');
+          const scopedCall = ownCall(scopedStore, account.account_id, call.call_id);
           const deps = callEngineDeps(callProviders, scopedStore, devFlags);
           if (!turn) return executeGreeting(deps, { store: scopedStore, account: scopedAccount, call: scopedCall, emit, signal });
           const scopedTurn = scopedStore.callTurns.get(turn.turn_id);
           if (!scopedTurn) throw apiError(404, 'RESOURCE_NOT_FOUND', '通话回合不存在');
-          return executeCallTurn(deps, { store: scopedStore, account: scopedAccount, call: scopedCall, turn: scopedTurn, emit, signal });
+          const publish = (type,data) => {
+            if (scopedStore.onCommit && ['call.turn.completed','call.turn.failed','call.turn.interrupted'].includes(type)) {
+              scopedStore.onCommit(() => emit(type,data));
+            } else emit(type,data);
+          };
+          return executeCallTurn(deps, { store: scopedStore, account: scopedAccount, call: scopedCall, turn: scopedTurn, emit:publish, signal });
         };
         return typeof store.runDeferredAccountTransaction === 'function'
-          ? store.runDeferredAccountTransaction(run, { lockDailyUsage: true })
+          ? store.runDeferredAccountTransaction(run, { lockDailyUsage: true,shareGrantScope:{conversationId:call.conversation_id} })
+            .catch(error => {
+              if (!turn) throw error;
+              const changed = ['MEMORY_CONTEXT_CHANGED','CHARACTER_SCOPE_CHANGED','RESOURCE_NOT_FOUND'].includes(error.code);
+              emit('call.turn.failed', {turn_id:turn.turn_id,assistant_message_id:null,
+                code:changed ? 'MEMORY_CONTEXT_CHANGED' : 'CALL_TURN_FAILED',
+                message:changed ? '记忆或角色已更新，请重新接通。' : '本回合处理失败，请再试一次。'});
+            })
           : run(store);
       }
     }
@@ -2490,7 +3724,7 @@ function settleEndedCallSideEffects(store, account, call, summaryGenerator) {
     call_session_id: call.call_id, created_at: new Date().toISOString()
   };
   store.messages.set(record.message_id, record);
-  if (summaryGenerator) enqueueConversationSummary({ store, account, conversation });
+  if (summaryGenerator && !memoryV41.enabled(account.account_id)) enqueueConversationSummary({ store, account, conversation, summaryGenerator });
 }
 
 function streamChunks(text, maxLength = 60) {
@@ -2509,7 +3743,8 @@ function sendEventStream(res, result, requestId) {
     'x-request-id': requestId,
     connection: 'keep-alive'
   });
-  for (const { event, data } of result.sse.events) {
+  for (const { id, event, data } of result.sse.events) {
+    if (Number.isSafeInteger(id) && id >= 0) res.write(`id: ${id}\n`);
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   }
   res.end();
@@ -2523,6 +3758,7 @@ function messagePageLimit(value) {
 
 function publicCharacter(character, { includeHistory = false } = {}) {
   const view = { character_id: character.character_id, name: character.name, status: character.status, version: character.version, active_persona_version: character.active_persona_version ?? character.version, persona: character.persona ?? emptyPersona() };
+  view.active_slot = character.active_slot ?? (character.status === 'ACTIVE' && !character.deleted_at ? 1 : null);
   view.persona_restore_supported = true;
   if (includeHistory) view.persona_history = (character.persona_history ?? []).map(publicPersonaVersion);
   return view;
@@ -2530,7 +3766,7 @@ function publicCharacter(character, { includeHistory = false } = {}) {
 function publicPersonaVersion(entry) { return { version: entry.version, ...(entry.restored_from_version ? { restored_from_version: entry.restored_from_version } : {}), parent_version: entry.parent_version ?? null, state: entry.state || 'STABLE', changed_fields: entry.changed_fields ?? [], note: entry.note ?? '', evaluation: entry.evaluation ? { suite_version: entry.evaluation.suite_version, critical_pass_rate: entry.evaluation.critical_pass_rate, overall_pass_rate: entry.evaluation.overall_pass_rate, report_ref: entry.evaluation.report_ref, result: entry.evaluation.result, evaluated_at: entry.evaluation.evaluated_at } : null, canary: entry.canary ? { traffic_percent: entry.canary.traffic_percent, shadow_report_ref: entry.canary.shadow_report_ref, started_at: entry.canary.started_at } : null, rollback: entry.rollback ? { to_version: entry.rollback.to_version, reason: entry.rollback.reason, rolled_back_at: entry.rollback.rolled_back_at } : null, created_at: entry.created_at, updated_at: entry.updated_at ?? entry.created_at }; }
 
 function publicMessage(message) {
-  return { message_id: message.message_id, conversation_id: message.conversation_id, actor: message.actor, text: message.text, attachments: message.attachments ?? [], provider: message.provider ?? null, model_version: message.model_version ?? null, ai_generated: message.ai_generated, world_state_id: message.world_state_id ?? null, world_state_version: message.world_state_version ?? null, call_session_id: message.call_session_id ?? null, created_at: message.created_at };
+  return { message_id: message.message_id, version: Number(message.source_version ?? message.version ?? 1), conversation_id: message.conversation_id, actor: message.actor, text: message.text, attachments: message.attachments ?? [], provider: message.provider ?? null, model_version: message.model_version ?? null, ai_generated: message.ai_generated, world_state_id: message.world_state_id ?? null, world_state_version: message.world_state_version ?? null, call_session_id: message.call_session_id ?? null, created_at: message.created_at };
 }
 
 const FEEDBACK_TYPES = new Set(['OOC', 'MEMORY_ERROR', 'IMAGE_FACE_MISMATCH', 'IMAGE_WARDROBE_ERROR', 'IMAGE_SCENE_CONFLICT', 'UNSAFE_OR_UNCOMFORTABLE', 'PRAISE']);
@@ -2559,15 +3795,23 @@ async function createMessageFeedback(store, account, path, body, skillDistiller 
   // 记忆横幅里确认后写入 persona 下一版本的 example_behaviors。提炼失败回退
   // 确定性模式文案，不阻断反馈本身；同一消息只产出一个 SKILL 候选。
   let skillCandidate = null;
-  if (body.type === 'PRAISE') {
+  if (body.type === 'PRAISE' && v41Controls.skillSourceAllowed(store,account.account_id,message)) {
     skillCandidate = [...store.candidates.values()].find((item) => item.account_id === account.account_id && item.type === 'SKILL' && item.source_message_id === message.message_id && item.state === 'CANDIDATE') ?? null;
     if (!skillCandidate) {
       const conversation = store.conversations.get(message.conversation_id);
       if (!conversation) throw apiError(404, 'RESOURCE_NOT_FOUND', '会话不存在');
-      const messages = conversationMessages(store, message.conversation_id);
-      const index = messages.findIndex((item) => item.message_id === message.message_id);
-      const userText = index > 0 && messages[index - 1].actor === 'USER' ? messages[index - 1].text : '';
+      const sourceId=message.memory_turn?.source_id;
+      let userText;
+      if (sourceId) userText=store.messages.get(sourceId).text;
+      else {
+        const messages = conversationMessages(store, message.conversation_id);
+        const index = messages.findIndex((item) => item.message_id === message.message_id);
+        userText = index > 0 && messages[index - 1].actor === 'USER' ? messages[index - 1].text : '';
+      }
       const patternText = (await distillSkillPattern(skillDistiller, { reply: message.text, userText })) ?? `在类似情境下沿用这条回应的表达方式：「${String(message.text ?? '').slice(0, 60)}」`;
+      if (!v41Controls.skillSourceAllowed(store,account.account_id,store.messages.get(message.message_id))) {
+        return created({feedback,skill_candidate:null});
+      }
       skillCandidate = {
         candidate_id: store.next('memc'), account_id: account.account_id, character_id: conversation.character_id,
         state: 'CANDIDATE', version: 1, type: 'SKILL',
@@ -2710,7 +3954,7 @@ async function createAsrJob(store, account, path, body, asrTranscriber, mediaSto
     const persisted = await mediaStore.putAsrInput({ assetId, jobId: job.job_id, bytes, mimeType });
     const inputAsset = {
       asset_id: assetId, account_id: account.account_id, character_id: conversation.character_id, job_id: job.job_id, type: 'ASR_INPUT_AUDIO', state: 'AVAILABLE',
-      media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey,
+      media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null,
       provider: 'local-private-development-upload', provider_request_id: job.job_id, ai_generated: false, aigc_mark_version: 'not-applicable-user-input-development', created_at: new Date().toISOString(), deleted_at: null
     };
     store.mediaAssets.set(assetId, inputAsset);
@@ -2806,16 +4050,28 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
   if (typeof ttsGenerator !== 'function') throw apiError(503, 'TTS_NOT_ENABLED', '本地开发未显式启用 TTS');
   const source = ownAssistantMessage(store, account.account_id, path.split('/')[4]);
   const conversation = ownConversation(store, account.account_id, source.conversation_id);
+  const characterVersion = store.characters.get(conversation.character_id)?.version;
+  const assertCharacterCurrent = () => {
+    const character = store.characters.get(conversation.character_id);
+    if (!character || character.account_id !== account.account_id || character.status !== 'ACTIVE' || character.deleted_at || character.version !== characterVersion) {
+      throw apiError(409, 'CHARACTER_SCOPE_CHANGED', '角色已更新，语音生成已停止');
+    }
+  };
+  assertCharacterCurrent();
   // 音色随角色性别（用户在人格档案设定）：male→男声音色，female/未设定→默认音色。
   const voiceGender = normalizePersonaGender(store.characters.get(conversation.character_id)?.persona?.gender);
+  const voiceProfile = resolvedTtsVoiceProfile(ttsGenerator, voiceGender);
+  const privateProfile = voiceProfile.voice_version === 'private-reply-v1';
   // 同一条消息已有可用语音时直接复用：重播即点即响，不重复合成、不重复计费；
   // 人格性别变了则按新音色重新合成。
   const reusable = [...store.mediaJobs.values()].find((item) => item.type === 'TTS'
     && item.source_message_id === source.message_id && item.state === 'COMPLETED'
+    && (privateProfile ? item.voice_version === voiceProfile.voice_version && item.voice_id === voiceProfile.voice_id
+      && item.rights_review_id === voiceProfile.rights_review_id && item.character_version === characterVersion
+      && item.tts_text === truncateForTts(sanitizeTtsText(source.text)) : item.voice_version !== 'private-reply-v1')
     && item.voice_gender === voiceGender && item.result_asset_id
     && store.mediaAssets.get(item.result_asset_id)?.state === 'AVAILABLE');
   if (reusable) return accepted({ tts_job: publicTtsJob(reusable) });
-  const voiceProfile = resolvedTtsVoiceProfile(ttsGenerator, voiceGender);
   const worldState = source.world_state_id
     ? { world_state_id: source.world_state_id, state_version: source.world_state_version }
     : publicWorldState(currentWorldState(store, account.account_id, store.characters.get(conversation.character_id)));
@@ -2831,6 +4087,7 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
     source_message_id: source.message_id, entitlement_id: null, type: 'TTS', state: 'PENDING', attempts: 0, provider: 'tencent-tts', provider_request_id: null,
     moderation_policy_version: null, result_asset_id: null, failure_code: null,
     voice_id: voiceProfile.voice_id, voice_version: voiceProfile.voice_version, voice_gender: voiceGender, authorization_record_id: voiceProfile.authorization_record_id,
+    ...(privateProfile ? {character_version:characterVersion} : {}),
     rights_review_id: voiceProfile.rights_review_id, rights_review_state: voiceProfile.rights_review_state,
     world_state_id: worldState.world_state_id, world_state_version: worldState.state_version,
     tts_text: ttsText, emotion_category: baseEmotion.category, emotion_intensity: baseEmotion.intensity,
@@ -2867,6 +4124,8 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
     }
   }
   // 语音额度：按文本长度预留秒数，成功按同口径提交，失败/拦截全额返还（PRD 3.5）。
+  const readingTicket = privateProfile && store.cnMembership ? await cnUsage.reserveQuota(store,'READING') : null;
+  if (readingTicket) mediaEntitlementService = null; // Domestic reading is counted per generated message, not in call seconds.
   const reservedSeconds = estimateTtsSeconds(ttsText);
   if (mediaEntitlementService) {
     try {
@@ -2901,6 +4160,7 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
   await mediaStore.updateJob(job);
   const deliveredChunks = [];
   const deliverAudio = (bytes) => {
+    assertCharacterCurrent();
     const chunk = Buffer.from(bytes);
     deliveredChunks.push(chunk);
     onAudioSegment(chunk);
@@ -2909,10 +4169,12 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
     const providerStartedAt = Date.now();
     let result;
     try {
+      assertCharacterCurrent();
       if (signal?.aborted) throw apiError(499, 'TTS_STREAM_ABORTED', '语音播放已取消');
       let streamed = false;
       result = await ttsGenerator({ text: ttsText, sessionId: job.job_id, gender: voiceGender, emotion: job.emotion_category, intensity: job.emotion_intensity, speed: job.tts_speed,
         signal, ...(onAudioSegment ? { onAudioSegment: (bytes) => { if (!signal?.aborted) { streamed = true; deliverAudio(bytes); } } } : {}) });
+      assertCharacterCurrent();
       if (signal?.aborted) throw apiError(499, 'TTS_STREAM_ABORTED', '语音播放已取消');
       if (onAudioSegment && !streamed) deliverAudio(result.asset.bytes);
       recordOperationMetric(store, { accountId: account.account_id, capability: 'TTS', provider: providerName(ttsGenerator, job.provider), modelVersion: providerModelVersion(ttsGenerator, voiceProfile.voice_version), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'COMPLETED' });
@@ -2922,9 +4184,15 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
     }
     const assetId = store.next('med');
     const persisted = await mediaStore.putAudio({ assetId, jobId: job.job_id, bytes: result.asset.bytes, mimeType: result.asset.mimeType });
+    try { assertCharacterCurrent(); }
+    catch (error) {
+      if (typeof mediaStore.deleteAsset === 'function') await mediaStore.deleteAsset(persisted.objectKey);
+      throw error;
+    }
     const asset = {
       asset_id: assetId, account_id: account.account_id, character_id: conversation.character_id, job_id: job.job_id, type: 'TTS_AUDIO', state: 'AVAILABLE',
-      media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey,
+      ...(privateProfile ? {message_id:source.message_id,conversation_id:conversation.conversation_id} : {}),
+      media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null,
       provider: 'tencent-tts', provider_request_id: result.providerRequestId, ai_generated: true, aigc_mark_version: AIGC_MARK_VERSION_AUDIO, created_at: new Date().toISOString(), deleted_at: null
     };
     store.mediaAssets.set(asset.asset_id, asset);
@@ -2939,6 +4207,7 @@ async function executeTtsJob(store, account, path, ttsGenerator, textModerator, 
     } else releaseMediaEntitlement(mediaEntitlementService, job, 'SYNTHESIZE_TTS');
     await mediaStore.updateJob(job);
   }
+  if (readingTicket) await cnUsage.settleQuota(store,readingTicket,job.state==='COMPLETED'?1:0);
   return accepted({ tts_job: publicTtsJob(job) });
 }
 
@@ -2964,7 +4233,7 @@ async function createReferenceImage(store, account, path, body, imageModerator, 
   store.mediaAssets.set(asset.asset_id, asset);
   try {
     const persisted = await imageStore.putImage({ assetId: asset.asset_id, bytes, mimeType });
-    Object.assign(asset, { object_key: persisted.objectKey, checksum: persisted.checksum, byte_length: persisted.byteLength });
+    Object.assign(asset, { object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null, checksum: persisted.checksum, byte_length: persisted.byteLength });
     const moderation = await moderateImageWithMetric(store, account, imageModerator, { fileUrl: await imageStore.createModerationUrl(asset.object_key), dataId: `reference-${asset.asset_id}` });
     asset.provider_request_id = moderation.providerRequestId;
     asset.moderation_policy_version = moderation.policyVersion;
@@ -3017,7 +4286,7 @@ async function createContextImage(store, account, path, body, imageModerator, im
   store.mediaAssets.set(asset.asset_id, asset);
   try {
     const persisted = await imageStore.putImage({ assetId: asset.asset_id, bytes: inspected.bytes, mimeType: inspected.mimeType });
-    Object.assign(asset, { object_key: persisted.objectKey, checksum: persisted.checksum, byte_length: persisted.byteLength });
+    Object.assign(asset, { object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null, checksum: persisted.checksum, byte_length: persisted.byteLength });
     const moderation = await moderateImageWithMetric(store, account, imageModerator, { fileUrl: await imageStore.createModerationUrl(asset.object_key), dataId: `context-${asset.asset_id}` });
     asset.provider_request_id = moderation.providerRequestId;
     asset.moderation_policy_version = moderation.policyVersion;
@@ -3037,7 +4306,7 @@ async function createContextImage(store, account, path, body, imageModerator, im
 
 function requestedContextImageIds(value) {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 4) throw apiError(400, 'VALIDATION_ERROR', 'attachments 必须是不超过 4 项的数组');
+  if (!Array.isArray(value) || value.length > 5) throw apiError(400, 'VALIDATION_ERROR', 'attachments 必须是不超过 5 项的数组');
   const ids = value.map((entry) => {
     if (!entry || entry.purpose !== 'CONTEXT_IMAGE' || typeof entry.asset_id !== 'string' || !entry.asset_id) throw apiError(400, 'VALIDATION_ERROR', '图片附件合同无效');
     return entry.asset_id;
@@ -3102,7 +4371,7 @@ async function createImageJob(store, account, path, body, imageGenerator, imageS
   if (imageConsistency.decision !== 'PASS') throw apiError(409, imageConsistency.code, '图片与来源回复的角色情境快照不一致');
   const job = {
     job_id: store.next('img'), account_id: account.account_id, character_id: character.character_id, reference_asset_id: referenceAsset.asset_id, source_message_id: sourceMessage.message_id,
-    type: 'IMAGE_GENERATION', state: 'PENDING', attempts: 0, provider: 'tencent-hunyuan', provider_request_id: null, provider_job_id: null, entitlement_id: null,
+    character_version: character.version, type: 'IMAGE_GENERATION', state: 'PENDING', attempts: 0, provider: 'tencent-hunyuan', provider_request_id: null, provider_job_id: null, entitlement_id: null,
     moderation_policy_version: null, result_asset_id: null, failure_code: null, provider_error_code: null,
     world_state_id: worldState.world_state_id, world_state_version: worldState.state_version, scene_contract: null, created_at: new Date().toISOString()
   };
@@ -3121,15 +4390,19 @@ async function createImageJob(store, account, path, body, imageGenerator, imageS
     const providerStartedAt = Date.now();
     let result;
     try {
+      const referenceImageUrl = await imageStore.createModerationUrl(referenceAsset.object_key);
+      assertImageCharacter(store, account, job, job.character_version);
       result = await imageGenerator.generateScene({
-        character, referenceAsset, sourceMessage, scene: body?.scene, confirmedAssets: activeAssets(store, account.account_id), worldState,
-        referenceImageUrl: await imageStore.createModerationUrl(referenceAsset.object_key), style: body?.style, resolution: body?.resolution
+        character, referenceAsset, sourceMessage, scene: body?.scene, confirmedAssets: activeAssets(store, account.account_id)
+          .filter(row=>row.automatic_policy_version!=='v4.1' && v41Scope.readableAsset(store,row)), worldState,
+        referenceImageUrl, style: body?.style, resolution: body?.resolution
       });
       recordOperationMetric(store, { accountId: account.account_id, capability: 'IMAGE_GENERATION', provider: providerName(imageGenerator, job.provider), modelVersion: providerModelVersion(imageGenerator), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'COMPLETED' });
     } catch (error) {
       recordOperationMetric(store, { accountId: account.account_id, capability: 'IMAGE_GENERATION', provider: providerName(imageGenerator, job.provider), modelVersion: providerModelVersion(imageGenerator), inputTokens: 0, outputTokens: 0, latencyMs: Date.now() - providerStartedAt, outcome: 'FAILED' });
       throw error;
     }
+    assertImageCharacter(store, account, job, job.character_version);
     job.attempts = 1;
     job.provider_request_id = result.providerRequestId;
     job.provider_job_id = result.asset.provider_job_id;
@@ -3157,13 +4430,13 @@ async function refreshImageJob(store, account, path, imageGenerator, imageModera
 function getImageJob(store, account, path) { return ok({ image_job: publicImageJob(ownImageJob(store, account.account_id, path.split('/')[4])) }); }
 
 function getMediaAsset(store, account, path) {
-  const asset = store.mediaAssets.get(path.split('/')[4]);
+  const asset = ownMediaAsset(store,account.account_id,path.split('/')[4]);
   if (!asset || asset.account_id !== account.account_id || asset.state !== 'AVAILABLE') throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在');
   return ok({ media_asset: publicMediaAsset(asset) });
 }
 
 async function getMediaAssetContent(store, account, path, mediaStore, imageStore) {
-  const asset = store.mediaAssets.get(path.split('/')[4]);
+  const asset = ownMediaAsset(store,account.account_id,path.split('/')[4]);
   if (!asset || asset.account_id !== account.account_id || asset.state !== 'AVAILABLE') throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在');
   try {
     if (asset.type === 'TTS_AUDIO' && asset.mime_type === 'audio/mpeg') {
@@ -3279,42 +4552,98 @@ function publicPreferences(record) {
   };
 }
 function publicPreferencesOrNull(record) { return record ? publicPreferences(record) : null; }
-function getPreferences(store, account, path) {
+function getPreferences(store, account, path, guarded=false) {
   const character = ownCharacter(store, account.account_id, path.split('/')[4]);
   const record = store.userPreferences?.get(`${account.account_id}:${character.character_id}`);
-  return ok({ preferences: record ? publicPreferences(record) : emptyPreferences() });
+  return ok({ preferences: record ? publicPreferences(record) : emptyPreferences(), ...(guarded?{version:record?.version??0}:{}) });
 }
-function updatePreferences(store, account, path, body) {
+function updatePreferences(store, account, path, body, guarded=false) {
   const character = ownCharacter(store, account.account_id, path.split('/')[4]);
   const key = `${account.account_id}:${character.character_id}`;
   const record = store.userPreferences.get(key) ?? { account_id: account.account_id, character_id: character.character_id, ...emptyPreferences(), version: 0 };
-  Object.assign(record, sanitizePreferences(body?.preferences ?? body), { version: (record.version ?? 0) + 1, updated_at: new Date().toISOString() });
+  const input=body?.preferences ?? body;
+  let preferences;
+  if (guarded) {
+    if(body?.expected_version!==record.version) throw apiError(409,'VERSION_CONFLICT','相处偏好已更新，请重新加载。');
+    if(store.roleInFlightCharacters?.has(character.character_id)) throw apiError(409,'TURN_IN_PROGRESS','请等上一条回复完成。');
+    const presentation=require('./role-creation/context').state(store,account.account_id)?.presentations.get(character.character_id);
+    // Old clients may only send the visible section. Validate the patch before
+    // merging it. Explicit null clears a field, omission leaves it untouched.
+    sanitizePreferences(input);
+    const merged={...record,...input};
+    for(const k of ['style','address_terms','schedule']) {
+      if(input[k]!=null) merged[k]={...record[k],...input[k]};
+    }
+    preferences=sanitizePreferences(merged);
+    if(presentation?.style_options && (input.style===null || (input.style?.reply_length!==undefined &&
+      preferences.style.reply_length!==record.style?.reply_length))) {
+      delete presentation.style_options.reply_length;
+      presentation.ext_rev++;
+    }
+  }
+  Object.assign(record, preferences??sanitizePreferences(input), { version: (record.version ?? 0) + 1, updated_at: new Date().toISOString() });
   store.userPreferences.set(key, record);
-  return ok({ preferences: publicPreferences(record) });
+  return ok({ preferences: publicPreferences(record), ...(guarded?{version:record.version}:{}) });
 }
 
-function resolveCandidate(store, account, path, body, context = null) {
+async function resolveCandidate(store, account, path, body, context = null) {
   authorize(account, 'WRITE_MEMORY', store);
   const parts = path.split('/');
   const candidate = ownCandidate(store, account.account_id, parts[4]);
-  const proposedFactKey = candidate.normalized_value?.fact_key;
   const action = parts[5];
   if (action === 'undo-reject') {
     if (candidate.state !== 'REJECTED') throw apiError(409, 'STATE_TRANSITION_INVALID', '仅刚刚拒绝的候选记忆可撤销');
     if (body?.expected_version !== candidate.version) throw apiError(409, 'VERSION_CONFLICT', '候选记忆版本冲突');
-    if (!candidate.rejection_undo_until || Date.now() > new Date(candidate.rejection_undo_until).getTime()) throw apiError(409, 'MEMORY_REJECTION_UNDO_EXPIRED', '撤销窗口已结束');
+    const expired = apiError(409, 'MEMORY_REJECTION_UNDO_EXPIRED', '撤销窗口已结束');
+    // A fresh request rehydrates candidates. A different key must not undo a
+    // previously observed expiry for this account, candidate and version.
+    const scope = store.idempotencyKey(account.account_id, 'POST', path, '');
+    for (const [key, entry] of store.idempotency) {
+      if (entry.result?.status !== 409 || !key.startsWith(scope)) continue;
+      const error = entry.result.body?.error;
+      if (error?.code === expired.code && error.details?.candidate_version === candidate.version) throw expired;
+    }
+    const now = store.rejectionClock ? await store.rejectionClock(candidate) : Date.now();
+    // A missing or incomparable timer is not proof that the deadline elapsed.
+    // Refuse this attempt without closing a valid window on the original host.
+    if (!rejectionStamp(candidate)) throw expired;
+    const source = store.messages.get(candidate.source_message_id);
+    if (rejectionElapsed(candidate, source, now)) {
+      // Return the failure so idempotent() commits a content-free receipt
+      // under the same account lock. Throwing rolls that evidence back.
+      return { status: 409, body: { error: { code: expired.code, message: expired.message,
+        request_id: context.requestId, retryable: false, details: { candidate_version: candidate.version } } } };
+    }
+    const start = Date.parse(candidate.rejected_at);
+    if (!(Date.now() >= start && now >= start) || (candidate.source_message_id &&
+        (!source || source.deleted_at || source.memory_revoked_at || source.memory_refused ||
+         (candidate.type !== 'SKILL' && !validFactSource(store,candidate))))) throw expired;
     candidate.state = 'CANDIDATE'; candidate.version += 1; candidate.rejected_at = null; candidate.rejection_undo_until = null;
     return ok({ candidate });
   }
   if (candidate.state !== 'CANDIDATE') throw apiError(409, 'STATE_TRANSITION_INVALID', '候选记忆已处理');
-  if (new Date(candidate.expires_at).getTime() <= Date.now()) { candidate.state = 'EXPIRED'; throw apiError(409, 'STATE_TRANSITION_INVALID', '候选记忆已过期'); }
+  if (candidateExpired(candidate)) { candidate.state = 'EXPIRED'; throw apiError(409, 'STATE_TRANSITION_INVALID', '候选记忆已过期'); }
   if (action === 'reject') {
-    const rejectedAt = new Date();
-    candidate.state = 'REJECTED'; candidate.version += 1; candidate.rejected_at = rejectedAt.toISOString();
-    candidate.rejection_undo_until = new Date(rejectedAt.getTime() + 30_000).toISOString();
+    if ((body?.expected_version === undefined ? 1 : body.expected_version) !== candidate.version) throw apiError(409, 'VERSION_CONFLICT', '候选记忆版本冲突');
+    const tick = process.hrtime.bigint();
+    const now = store.rejectionClock ? await store.rejectionClock() : Date.now();
+    const source = store.messages.get(candidate.source_message_id);
+    const conversation = source && store.conversations.get(source.conversation_id);
+    if (!startRejection(candidate, now, source, conversation, tick)) throw apiError(409, 'STATE_TRANSITION_INVALID', '候选记忆已过期');
     return ok({ candidate, undo_until: candidate.rejection_undo_until });
   }
   if (body.expected_version !== candidate.version) throw apiError(409, 'VERSION_CONFLICT', '候选记忆版本冲突');
+  if (!eligibleLegacyCandidate(store, candidate)) {
+    throw apiError(409, 'MEMORY_REVISION_CHANGED', '候选来源或当前记忆已变化，请刷新回忆');
+  }
+  const replaces = body.accept_revision === true || body.replace_asset_id !== undefined || body.expected_asset_version !== undefined;
+  if (body.preview_only !== undefined && (body.preview_only !== true || action !== 'confirm-edited' ||
+      ['SKILL', 'life_event'].includes(candidate.type) || replaces)) {
+    throw apiError(400, 'VALIDATION_ERROR', '预览仅适用于普通记忆编辑，不能同时替换');
+  }
+  if ((candidate.type === 'SKILL' || candidate.type === 'life_event') && (replaces || candidate.v3_revision)) {
+    throw apiError(409, 'MEMORY_REVISION_CHANGED', '此类候选不支持事实替换');
+  }
   if (candidate.type === 'SKILL') {
     // 高光沉淀（方向二）：确认行为模式 = 聚合进 persona 下一版本的
     // example_behaviors（复用"本人编辑即生效"管线），超上限淘汰最旧一条。
@@ -3328,23 +4657,28 @@ function resolveCandidate(store, account, path, body, context = null) {
     return created({ candidate, persona_version: result.body.persona_version, character: result.body.character, note: replacedOldest ? `示例行为已达 ${SKILL_EXAMPLE_CAP} 条上限，最早的一条已被替换。` : undefined });
   }
   if (candidate.type === 'life_event') {
-    // 生活事件候选（六项能力 A1）：确认即固化受控字段 + 建资产 + 写事件投影
-    // （life-event-service 是投影唯一写者）。confirm-edited 必须提交完整的
-    // body.life_event 字段集——不允许只改展示文本而留下旧时间。
+    // Both routes validate the same asset. Only LIFE_EVENTS permits a projection.
     let editedFields = null;
     if (action === 'confirm-edited') {
       if (!body?.life_event || typeof body.life_event !== 'object' || Array.isArray(body.life_event)) {
         throw apiError(400, 'VALIDATION_ERROR', 'confirm-edited 需要完整的 life_event 字段集', { missing_fields: ['life_event'] });
       }
       editedFields = body.life_event;
+      const missing = ['domain', 'event_kind', 'title'].filter(key => editedFields[key] == null);
+      if (missing.length) throw apiError(400, 'VALIDATION_ERROR', '请补全生活事件字段', { missing_fields: missing });
+      if (!eligibleLegacyCandidate(store, candidate, { display_text: editedFields.title, normalized_value: { life_event: editedFields } })) {
+        throw apiError(409, 'MEMORY_REVISION_CHANGED', '事件来源或当前记忆已变化，请刷新回忆');
+      }
     }
-    const confirmed = confirmLifeEventFromCandidate({ store, account, candidate, editedFields, now: new Date() });
+    const project = Boolean(context && devFlagOn(context, 'LIFE_EVENTS', account.account_id));
+    const confirmed = confirmLifeEventFromCandidate({ store, account, candidate, editedFields, project, now: new Date() });
     candidate.state = editedFields === null ? 'CONFIRMED' : 'CONFIRMED_EDITED';
     if (editedFields !== null) {
       candidate.display_text = confirmed.asset.display_text;
       candidate.normalized_value = confirmed.asset.value;
     }
     candidate.version += 1;
+    if (!confirmed.event) return created({ candidate, asset: confirmed.asset });
     // A3：事件确认成功路径上急切建卡片身份行（一源一卡幂等；READING 类事件
     // 走 READING_LOG_V1，其余 EVENT_V1）。ARTIFACT_CARDS 关闭时不产卡。
     let card = null;
@@ -3359,22 +4693,72 @@ function resolveCandidate(store, account, path, body, context = null) {
     // 确认生活事件不默认创建提醒（主动关心属 A2 跟进调度，须另行显式开启）。
     return created({ candidate, asset: confirmed.asset, event: confirmed.event, card });
   }
-  if (action === 'confirm-edited') {
-    candidate.display_text = requiredText(body.display_text, 'display_text');
-    candidate.normalized_value = body.normalized_value || { text: candidate.display_text };
+  // Validate the entire submitted difference before mutating either side.
+  // A client-supplied normalized_value cannot bind an edit to an old target.
+  const edited = action === 'confirm-edited';
+  const displayText = edited ? requiredText(body.display_text, 'display_text') : candidate.display_text;
+  const original = normalizeFact(candidate);
+  const proposed = edited ? normalizeFact(displayText) : original;
+  const changedDimension = edited && original?.key !== proposed?.key;
+  const targets = conflictingAssets(store, account.account_id, candidate.character_id, proposed);
+  const source = store.messages.get(candidate.source_message_id);
+  if (isMemoryRefusal(displayText) || (edited && !eligibleLegacyCandidate(store, candidate, { display_text: displayText }))) {
+    throw apiError(409, 'MEMORY_REVISION_CHANGED', '记忆来源已失效，请重新查看回忆');
+  }
+  if (body.preview_only === true) {
+    const conflicts = detectAssetConflicts(store, account.account_id, candidate.character_id, displayText, normalizedFactValue(displayText));
+    return ok({ preview: { display_text: displayText, changed_dimension: changedDimension,
+      conflicts_with: conflicts.map((item) => ({ ...item, can_replace: !changedDimension && item.can_replace })) } });
+  }
+  let revisionTarget = null;
+  if (replaces || (candidate.v3_revision && !changedDimension)) {
+    const target = candidate.v3_revision ? currentRevisionTarget(store, candidate) : store.assets.get(body.replace_asset_id);
+    const targetId = body.replace_asset_id ?? candidate.v3_revision?.asset_id;
+    const targetVersion = body.expected_asset_version ?? Number(candidate.v3_revision?.asset_version);
+    if (body.accept_revision !== true || changedDimension || !original || !proposed || !source || !sameFact(source.text, original) || !target ||
+        target.asset_id !== targetId || target.version !== targetVersion || targets.length !== 1 || targets[0] !== target ||
+        !hasFactConflict(target, original)) {
+      throw apiError(409, 'MEMORY_REVISION_CHANGED', '修订来源、内容或目标已变化，请重新查看回忆');
+    }
+    revisionTarget = target;
+  } else if (!changedDimension && targets.length === 1 && targets[0].origin === 'AUTOMATIC' &&
+      hasFactConflict(targets[0], original)) {
+    // Existing explicit-confirmation exception for an automatic preference.
+    revisionTarget = targets[0];
+  }
+  if (edited) {
+    candidate.display_text = displayText;
+    candidate.normalized_value = normalizedFactValue(displayText);
+    if (changedDimension) {
+      delete candidate.v3_revision;
+      delete candidate.revision_target;
+      candidate.conflicts_with = detectAssetConflicts(store, account.account_id, candidate.character_id, displayText, candidate.normalized_value);
+    }
     candidate.state = 'CONFIRMED_EDITED';
   } else {
+    if (proposed) candidate.normalized_value = { ...candidate.normalized_value, fact_key: proposed.key, fact_value: proposed.value };
     candidate.state = 'CONFIRMED';
   }
   candidate.version += 1;
   const asset = { asset_id: store.next('ras'), account_id: account.account_id, character_id: candidate.character_id, type: candidate.type, value: candidate.normalized_value, display_text: candidate.display_text, state: 'ACTIVE', version: 1, index_state: 'PENDING', origin: 'USER_CONFIRMED', source_candidate_id: candidate.candidate_id, created_at: new Date().toISOString() };
-  // Confirming a new value explicitly replaces only conflicting automatic
-  // entries. Confirmed assets are never silently overwritten.
-  const factKey = proposedFactKey || asset.value?.fact_key;
-  if (factKey) for (const previous of store.assets.values()) {
-    if (previous.account_id !== account.account_id || previous.character_id !== candidate.character_id || previous.origin !== 'AUTOMATIC' || previous.state !== 'ACTIVE' || previous.value?.fact_key !== factKey) continue;
-    previous.state = 'SUPERSEDED'; previous.superseded_by = asset.asset_id;
-    invalidateAssetEmbedding(store, previous.asset_id, 'automatic memory superseded by user confirmation');
+  if (!edited && asset.value?.extraction_policy === 'v2') {
+    if (!source || asset.value.source_id !== source.message_id ||
+        asset.value.source_version !== String(source.source_version ?? source.version ?? 1) ||
+        (asset.value.valid_until && !(Date.parse(asset.value.valid_until) > Date.now()))) {
+      throw apiError(409, 'MEMORY_REVISION_CHANGED', '提取来源已更新或过期，请重新查看回忆');
+    }
+    if (asset.value.valid_until) asset.valid_until = asset.value.valid_until;
+  }
+  if (revisionTarget) {
+    asset.type = revisionTarget.type;
+    asset.supersedes_asset_id = revisionTarget.asset_id;
+    revisionTarget.state = 'SUPERSEDED';
+    revisionTarget.fact_conflict = 'RESOLVED_NEW';
+    revisionTarget.superseded_by = asset.asset_id;
+    invalidateAssetEmbedding(store, revisionTarget.asset_id, 'memory superseded by explicit revision confirmation');
+  } else if (targets.length) {
+    asset.fact_conflict = 'OPEN';
+    for (const previous of targets) previous.fact_conflict = 'OPEN';
   }
   store.assets.set(asset.asset_id, asset);
   // 技术设计 6.3.2/8.5：确认响应返回 index_state=PENDING；异步建索引就绪后变 READY，
@@ -3387,8 +4771,12 @@ function resolveCandidate(store, account, path, body, context = null) {
 // whitelist and account preference are checked against the current transaction.
 function recordAutomaticMemory(store, account, conversation, message) {
   if (!message || message.actor !== 'USER') return null;
+  if (message.memory_refused || isMemoryRefusal(message.text)) return { action: 'REJECTED' };
+  if (isExplicitResave(message.text)) return { action: 'CONFIRM', candidate: deriveFactCandidate(message.text) };
   const currentAccount = store.account(account.account_id) || account;
+  if (!canExtract(currentAccount, message)) return null;
   const decision = decideAutomaticMemory({ text: message.text, enabled: currentAccount.automatic_memory_enabled, assets: [...store.assets.values()], candidates: [...store.candidates.values()], accountId: account.account_id, characterId: conversation.character_id });
+  if (isFactBlocked(store, account.account_id, conversation.character_id, message, { allowReview: decision.action === 'CONFIRM' })) return { action: 'REJECTED' };
   if (decision.action === 'NONE' && enqueueAutomaticMemory(store, currentAccount, message) === 'active') return { action: 'QUEUED' };
   if (decision.action !== 'AUTOMATIC') return decision;
   // Explicit user-set style always takes priority; ask rather than overwrite it.
@@ -3396,29 +4784,29 @@ function recordAutomaticMemory(store, account, conversation, message) {
   if (explicitStyle || detectAssetConflicts(store, account.account_id, conversation.character_id, decision.candidate.display_text).length) return { ...decision, action: 'CONFIRM' };
   const source = decision.candidate;
   const asset = { asset_id: store.next('ras'), account_id: account.account_id, character_id: conversation.character_id, type: source.type, value: { fact_key: source.normalized_value.fact_key, fact_value: source.normalized_value.fact_value }, display_text: source.automatic_display_text, state: 'ACTIVE', version: 1, index_state: 'PENDING', origin: 'AUTOMATIC', source_candidate_id: null, automatic_source_message_id: message.message_id, valid_until: source.expires_in_days ? plusDays(source.expires_in_days) : null, created_at: new Date().toISOString() };
+  // This turn is the only evidence for this automatic write. A pending
+  // duplicate from before opt-in must not be offered as another confirmation.
+  for (const item of store.candidates.values()) {
+    if (item.account_id !== account.account_id || item.character_id !== conversation.character_id ||
+        item.state !== 'CANDIDATE' || !sameFact(item, asset)) continue;
+    item.state = 'EXPIRED';
+    item.version += 1;
+  }
   store.assets.set(asset.asset_id, asset);
   enqueueAssetEmbedding({ store, asset });
   return { action: 'AUTOMATIC', asset };
 }
 
+function projectDeletedAsset(account, receipt) {
+  const asset = receipt.body?.asset;
+  if (asset?.state !== 'DELETED' || !memoryV41.enabled(account.account_id)) return receipt;
+  return { ...receipt, body: { ...receipt.body, asset: { ...asset, display_text: '', value: {} } } };
+}
+
 function deleteAsset(store, account, path) {
   const asset = ownAsset(store, account.account_id, path.split('/')[4]);
-  if (asset.state === 'DELETED') return ok({ asset, deletion_job: [...store.deletionJobs.values()].find((job) => job.asset_id === asset.asset_id) });
-  asset.state = 'DELETED';
-  asset.deleted_at = new Date().toISOString();
-  account.revocation_epoch += 1;
-  // 向量是派生数据：删除即刻下线并取消未完成索引任务（技术设计 8.9 VECTOR_INDEX 目标）。
-  const embeddingCleanup = invalidateAssetEmbedding(store, asset.asset_id, 'asset deleted by user');
-  const vectorState = embeddingCleanup.deferred_to_worker ? 'PENDING_WORKER_CLEANUP' : (embeddingCleanup.vector_removed ? 'INVALIDATED' : 'NOT_INDEXED');
-  const deletionJob = { deletion_job_id: store.next('del'), account_id: account.account_id, asset_id: asset.asset_id, scope: 'RELATIONSHIP_ASSET', state: 'COMPLETED', revocation_epoch: account.revocation_epoch, physical_cleanup_state: 'ROWS_CLEANED_INLINE', created_at: asset.deleted_at, note: '关系资产已撤销；向量随资产下线（PG 模式转交 Embedding Worker）。', targets: [ { type: 'RELATIONSHIP_ASSET', state: 'COMPLETED' }, { type: 'VECTOR_INDEX', state: vectorState, cancelled_jobs: embeddingCleanup.jobs_cancelled } ] };
-  store.deletionJobs.set(deletionJob.deletion_job_id, deletionJob);
-  registerDeletionTargets(store, deletionJob, [
-    { target_type: 'RELATIONSHIP_ASSET', target_ref: asset.asset_id },
-    { target_type: 'RELATIONSHIP_ASSET_EMBEDDINGS', target_ref: asset.asset_id }
-  ], asset.deleted_at);
-  completeDeletionTarget(store, deletionJob, 'RELATIONSHIP_ASSET', asset.asset_id, { cleaned_inline: true, completed_at: asset.deleted_at }, asset.deleted_at);
-  completeDeletionTarget(store, deletionJob, 'RELATIONSHIP_ASSET_EMBEDDINGS', asset.asset_id, { vector_state: vectorState, completed_at: asset.deleted_at }, asset.deleted_at);
-  return ok({ asset, deletion_job: deletionJob, deletion_receipt: deletionReceipt(store, deletionJob), revocation_epoch: account.revocation_epoch });
+  const result = require('./domain/memory-deletion').deleteMemory({ store, account, scope: 'RELATIONSHIP_ASSET', id: asset.asset_id });
+  return projectDeletedAsset(account, ok({ asset, ...result, revocation_epoch: account.revocation_epoch }));
 }
 
 // AC-06/PATCH 修订：旧资产转 SUPERSEDED，新版本以新资产 ID 生效并保留来源链；
@@ -3426,12 +4814,27 @@ function deleteAsset(store, account, path) {
 function reviseAsset(store, account, path, body) {
   authorize(account, 'WRITE_MEMORY', store);
   const asset = ownAsset(store, account.account_id, path.split('/')[4]);
+  if (memoryV41.enabled(account.account_id)) {
+    v41Controls.verifyReference(store,account,asset,body);
+    if (!v41Controls.management(store,asset).can_edit) throw apiError(409,'MEMORY_REVISION_CHANGED','该类型暂不支持直接编辑');
+  }
   if (asset.state === 'DELETED') throw apiError(409, 'STATE_TRANSITION_INVALID', '资产已删除，不能修订');
-  if (asset.state !== 'ACTIVE') throw apiError(409, 'STATE_TRANSITION_INVALID', '只有 ACTIVE 资产能修订');
+  if (asset.state !== 'ACTIVE' || asset.deleted_at || !withinAssetWindow(asset)) throw apiError(409, 'STATE_TRANSITION_INVALID', '只有有效资产能修订');
   if (body?.expected_version !== asset.version) throw apiError(409, 'VERSION_CONFLICT', '关系资产版本冲突');
   const displayText = requiredText(body?.display_text, 'display_text');
-  const normalizedValue = body?.normalized_value || { text: displayText };
+  const eventRevision = require('./domain/memory-v3-events').sameEventRevision(asset, displayText);
+  const normalizedValue = eventRevision || normalizedFactValue(displayText);
+  const original = normalizeFact(asset);
+  const proposed = normalizeFact(eventRevision || displayText);
+  const clarifiedObject = original?.key.startsWith('v2:preference:') &&
+    proposed?.key.startsWith(original.key + '的') && original.value === proposed.value;
+  if (isMemoryRefusal(displayText) || (original && original.key !== proposed?.key && !clarifiedObject)) {
+    throw apiError(409, 'MEMORY_REVISION_CHANGED', '修订内容属于另一件事，请单独确认');
+  }
+  const others = conflictingAssets(store, account.account_id, asset.character_id, proposed).filter((item) => item !== asset);
+  if (others.length) throw apiError(409, 'MEMORY_REVISION_CHANGED', '存在其他冲突记录，请重新核对目标');
   asset.state = 'SUPERSEDED';
+  asset.fact_conflict = 'RESOLVED_NEW';
   asset.superseded_at = new Date().toISOString();
   const revision = {
     asset_id: store.next('ras'), account_id: account.account_id, character_id: asset.character_id,
@@ -3439,6 +4842,14 @@ function reviseAsset(store, account, path, body) {
     source_candidate_id: asset.source_candidate_id, automatic_source_message_id: asset.automatic_source_message_id || null, supersedes_asset_id: asset.asset_id, superseded_by: null, created_at: new Date().toISOString()
   };
   asset.superseded_by = revision.asset_id;
+  if (proposed) for (const item of activeAssets(store, account.account_id)) {
+    if (item.character_id === asset.character_id && item.fact_conflict === 'OPEN' && sameFact(item, proposed)) {
+      item.fact_conflict = 'RESOLVED_OLD';
+      item.version += 1;
+      item.index_state = 'PENDING';
+      enqueueAssetEmbedding({ store, asset: item });
+    }
+  }
   store.assets.set(revision.asset_id, revision);
   // 旧版本向量立即失效；新版本进入异步建索引流程。
   invalidateAssetEmbedding(store, asset.asset_id, 'asset superseded by revision');
@@ -3448,10 +4859,11 @@ function reviseAsset(store, account, path, body) {
 
 // 时间线：仍有效的确认资产 + 生活事件投影（六项能力 A1：filter=event 纳入
 // life_events，读当前投影状态）；被替代与已删除版本不进入在线时间线。
-function timelineEntries(store, accountId, filter) {
+function timelineEntries(store, accountId, filter,capable) {
   const validFilters = ['all', 'memory', 'commitment', 'boundary', 'event'];
   if (filter && !validFilters.includes(filter)) throw apiError(400, 'VALIDATION_ERROR', `filter 只能是 ${validFilters.join('/')}`);
   const assetEntries = activeAssets(store, accountId)
+    .filter(asset=>(capable || asset.automatic_policy_version!=='v4.1') && v41Scope.readableAsset(store,asset))
     .filter((asset) => !filter || filter === 'all' || filter === typeToFilter(asset.type))
     .map((asset) => ({
       entry_type: asset.origin === 'AUTOMATIC' ? 'AUTOMATIC_ASSET' : 'CONFIRMED_ASSET', origin: asset.origin || 'USER_CONFIRMED', asset_id: asset.asset_id, character_id: asset.character_id,
@@ -3461,9 +4873,11 @@ function timelineEntries(store, accountId, filter) {
     .filter((entry) => entry.type !== 'life_event'); // 事件投影已单列，避免双记
   const lifeEventEntries = [...(store.lifeEvents?.values() ?? [])]
     .filter((event) => event.account_id === accountId && !event.deleted_at)
+    .filter(event=>!v41Scope.dormant(store,accountId) && (!memoryV41.enabled(accountId) || v41Scope.readableAsset(store,store.assets.get(event.current_asset_id))))
     .filter((event) => !filter || filter === 'all' || filter === 'event')
     .map((event) => ({
       entry_type: 'LIFE_EVENT', event_id: event.event_id, character_id: event.character_id,
+      ...(memoryV41.enabled(accountId)?{asset_id:event.current_asset_id}:{}),
       domain: event.domain, event_kind: event.event_kind, filter_group: 'event',
       display_text: lifeEventDisplayText(event), title: event.title, status: event.status,
       scheduled_at: event.scheduled_at ?? null, time_precision: event.time_precision,
@@ -3518,59 +4932,155 @@ function typeToFilter(type) {
 function detectAssetConflicts(store, accountId, characterId, candidateText, normalizedValue) {
   const target = String(candidateText ?? '').trim();
   if (!target) return [];
+  const proposal = { display_text: target, normalized_value: normalizedValue };
+  const replacements = conflictingAssets(store, accountId, characterId, proposal);
   return activeAssets(store, accountId)
     .filter((asset) => asset.character_id === characterId)
     .filter((asset) => {
       const existing = String(asset.display_text ?? '').trim();
-      if (!existing || existing === target) return false;
+      if (!existing || existing === target || sameFact(asset, proposal) || asset.fact_conflict === 'RESOLVED_NEW') return false;
+      if (replacements.includes(asset)) return true;
       const key = asset.value?.fact_key;
       if (key && normalizedValue && (key === normalizedValue.fact_key ||
         (Array.isArray(normalizedValue.related_fact_keys) && normalizedValue.related_fact_keys.includes(key)))) {
         return asset.value.fact_value !== normalizedValue.fact_value;
       }
-      const oldFact = explicitFact(existing);
-      const newFact = explicitFact(target);
-      if (oldFact && newFact && oldFact.key === newFact.key && oldFact.value !== newFact.value) return true;
-      const autoFact = automaticMemoryCandidate(target);
-      if (autoFact && asset.value?.fact_key) return asset.value.fact_key === autoFact.normalized_value.fact_key && asset.value?.fact_value !== autoFact.normalized_value.fact_value;
       return bigramJaccard(existing, target) >= 0.5;
     })
-    .map((asset) => ({ asset_id: asset.asset_id, display_text: asset.display_text, similarity: 'similar' }));
+    .map((asset) => ({ asset_id: asset.asset_id, version: asset.version, display_text: asset.display_text, similarity: 'similar',
+      can_replace: replacements.length === 1 && replacements[0] === asset }));
 }
 
 function isNewMemoryCandidate(store, accountId, characterId, candidate) {
   const target = String(candidate.display_text ?? '').trim();
-  return ![...store.candidates.values()].some((item) => item.account_id === accountId && item.character_id === characterId && item.state === 'CANDIDATE' && item.expires_at > new Date().toISOString() && String(item.display_text ?? '').trim() === target)
-    && !activeAssets(store, accountId).some((item) => item.character_id === characterId && String(item.display_text ?? '').trim() === target);
+  if (!target || isMemoryRefusal(target)) return false;
+  if (!isExplicitResave(target) && isFactBlocked(store, accountId, characterId, candidate, { allowReview: candidate.type === 'PREFERENCE' })) return false;
+  const matches = (item) => item.character_id === characterId && (String(item.display_text ?? '').trim() === target || sameFact(item, candidate));
+  return ![...store.candidates.values()].some((item) => item.account_id === accountId && item.state === 'CANDIDATE' && !candidateExpired(item) && matches(item))
+    && !activeAssets(store, accountId).some(matches);
+}
+
+function textBigrams(text) {
+  if (typeof text !== 'string') return new Set();
+  const normalized = text.replace(/[\s，。！？、,.!?~～]/g, '');
+  const set = new Set();
+  for (let index = 0; index < normalized.length - 1; index += 1) set.add(normalized.slice(index, index + 2));
+  return set;
 }
 
 function bigramJaccard(a, b) {
-  const bigrams = (text) => {
-    const normalized = text.replace(/[\s，。！？、,.!?~～]/g, '');
-    const set = new Set();
-    for (let index = 0; index < normalized.length - 1; index += 1) set.add(normalized.slice(index, index + 2));
-    return set;
-  };
-  const left = bigrams(a);
-  const right = bigrams(b);
+  return bigramSetJaccard(textBigrams(a), textBigrams(b));
+}
+
+function bigramSetJaccard(left, right) {
   if (left.size === 0 || right.size === 0) return 0;
   let intersection = 0;
   for (const gram of left) if (right.has(gram)) intersection += 1;
   return intersection / (left.size + right.size - intersection);
 }
 
+function executeRoomMessage(context, account, roomId, body) {
+  const store = context.store;
+  const safety = require('./domain/room-safety').applyRoomSafety({store,accountId:account.account_id,roomId},{text:body?.text});
+  if (safety) return ok({safety,room:structuredClone(store.companionRooms.get(roomId))});
+  authorize(account,'SEND_MESSAGE',store);
+  const result = acceptRoomInput(store, {accountId:account.account_id,roomId,clientActionId:body?.client_message_id,text:body?.text,mode:body?.mode,mentionedIds:body?.mentioned_character_ids});
+  scheduleInteraction(context,'room',{accountId:account.account_id,roomId,turnId:result.turn.turn_id});
+  return accepted({message_id:result.message.message_id,turn_id:result.turn.turn_id,epoch:result.turn.epoch,message:result.message});
+}
+
+async function requireEmailTextAccess(store, accountId) {
+  const grant = await store.client.query("SELECT 1 FROM companion_feature_access WHERE account_id=$1 AND feature='text' AND notice_version IN ('bailian-tencent-v1','bailian-kimi-tencent-v2') AND enabled", [accountId]);
+  if (!grant.rowCount) throw apiError(403, 'FEATURE_NOT_ENABLED', '请先开启文字功能。');
+}
+
+function activitiesAvailableForAccount(context, account) {
+  if (process.env.QIYU_ACTIVITIES !== 'enabled') return false;
+  if (context.emailAuthenticated) return Boolean(context.publicRequestPolicy && context.emailActivityContent);
+  return !context.trialAuthEnabled && ['acct_dev_alice','acct_dev_bob','00000000-0000-7000-8000-0000000000a1','00000000-0000-7000-8000-0000000000b2'].includes(account.account_id);
+}
+
+function roomMediaReady(context) {
+  return ['asrTranscriber','generator','moderator','ttsGenerator','voiceResolver'].every(key => typeof context.roomMediaDeps?.[key] === 'function');
+}
+
+function roomCallsAvailable(context, accountId) {
+  if (process.env.QIYU_ROOM_CALLS !== 'enabled') return false;
+  if (context.emailAuthenticated) return roomAvailableForAccount(context,{account_id:accountId}) && roomMediaReady(context);
+  return !context.trialAuthEnabled && ['acct_dev_alice','acct_dev_bob','00000000-0000-7000-8000-0000000000a1','00000000-0000-7000-8000-0000000000b2'].includes(accountId);
+}
+
+function roomAvailableForAccount(context, account) {
+  if (process.env.QIYU_ROOMS !== 'enabled') return false;
+  if (context.emailAuthenticated) return Boolean(context.publicRequestPolicy && context.emailRoomInputHandler && context.interactionRuntime.capabilities.room);
+  return !context.trialAuthEnabled && ['acct_dev_alice','acct_dev_bob','00000000-0000-7000-8000-0000000000a1','00000000-0000-7000-8000-0000000000b2'].includes(account.account_id);
+}
+
+function journalAvailableForAccount(context, account) {
+  if (process.env.QIYU_JOURNAL !== 'enabled') return false;
+  if (context.emailAuthenticated) return Boolean(context.publicRequestPolicy && context.interactionRuntime.capabilities.journal);
+  return !context.trialAuthEnabled && ['acct_dev_alice','acct_dev_bob','00000000-0000-7000-8000-0000000000a1','00000000-0000-7000-8000-0000000000b2'].includes(account.account_id);
+}
+
+function scheduleInteraction(context, kind, options) {
+  const schedule = () => { context.interactionRuntime.schedule(kind, options); };
+  if (context.store.onCommit) context.store.onCommit(schedule);
+  else schedule();
+}
+
+function currentActivityJob(store,activity) {
+  if (activity?.type !== 'CHAIN') return null;
+  const job=[...store.companionJobs.values()].find(item => item.account_id===activity.account_id && item.kind==='CHAIN_GENERATE' && item.activity_id===activity.activity_id && item.round===activity.checkpoint_json.round);
+  return job ? publicChainJob(job) : null;
+}
+
+function roomEventOptions(params,lastEventId) {
+  const afterSeq=Number(params.get('after_seq') ?? lastEventId ?? 0),limit=Number(params.get('limit') ?? 50);
+  if (!Number.isSafeInteger(afterSeq)||afterSeq<0||!Number.isInteger(limit)||limit<1||limit>100) throw apiError(400,'VALIDATION_ERROR','事件游标不正确');
+  return {afterSeq,limit};
+}
+
+function roomListOptions(params) {
+  const limit = Number(params.get('limit') ?? 20), before = params.get('cursor') || null;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50 || (before && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(before))) throw apiError(400, 'VALIDATION_ERROR', '房间分页参数不正确');
+  return { limit, before };
+}
+
+function activityMessagePage(params) {
+  const afterSeq = Number(params.get('after_seq') ?? 0), limit = Number(params.get('limit') ?? 50);
+  if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isInteger(limit) || limit < 1 || limit > 50) throw apiError(400, 'VALIDATION_ERROR', '分页参数不正确');
+  return {afterSeq,limit};
+}
+
+function journalRecoveryOptions(params) {
+  const characterId=params.get('character_id'),roomId=params.get('room_id'),activityId=params.get('activity_id');
+  const valid=id=>typeof id==='string'&&id.length>0&&id.length<=128;
+  if(Boolean(characterId)===Boolean(roomId)||!valid(characterId||roomId)||(activityId&&(!characterId||!valid(activityId))))throw apiError(400,'VALIDATION_ERROR','手记范围无效');
+  return {ownerId:roomId||characterId,activityId:activityId||null,domain:roomId?'ROOM_REAL':activityId?'FICTION':'PRIVATE_REAL'};
+}
+
+function publicCompanionJob(store, accountId, jobId) {
+  const job = store.companionJobs.get(jobId);
+  if (!job || job.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '任务不存在');
+  return job.kind === 'CHAIN_GENERATE' ? publicChainJob(job) : getJournalJob(store, { accountId, jobId });
+}
+
 function relationshipProfileExport(store, account) {
+  const roleData=require('./role-creation/context').state(store,account.account_id);
   const conversations = [...store.conversations.values()].filter((item) => item.account_id === account.account_id && item.status !== 'DELETED');
   const conversationIds = new Set(conversations.map((item) => item.conversation_id));
   return {
     format: 'qiyu-relationship-profile-json-v1', generated_at: new Date().toISOString(), account_id: account.account_id,
+    ...(roleData?{role_creation:require('./persistence/postgres-role-creation').exportRoleCreation(roleData,account.account_id)}:{}),
     // AIGC 声明（P1-7）：actor=ASSISTANT 的 messages 由 AI 生成；逐条消息仍带
     // ai_generated/provider/model_version，下载的音频/图片文件内嵌隐式标识。
     aigc_disclosure: { notice: '本档案中 actor=ASSISTANT 的消息与关联媒体由人工智能生成', ai_message_marker: 'ai_generated', audio_implicit_label: AIGC_MARK_VERSION_AUDIO, image_implicit_label: AIGC_MARK_VERSION_IMAGE },
     characters: [...store.characters.values()].filter((item) => item.account_id === account.account_id).map(({ character_id, name, status, version }) => ({ character_id, name, status, version })),
-    relationship_assets: activeAssets(store, account.account_id).map(({ asset_id, character_id, type, value, display_text, version, created_at, origin }) => ({ asset_id, character_id, type, value, display_text, version, created_at, origin: origin || 'USER_CONFIRMED' })),
+    relationship_assets: activeAssets(store,account.account_id)
+      .filter(row=>row.automatic_policy_version!=='v4.1' || (memoryV41.enabled(account.account_id) && v41Scope.eligibleTyped(store,row)))
+      .map(row=>v41Controls.exportAsset(store,row)),
     conversations: conversations.map(({ conversation_id, character_id, created_at }) => ({ conversation_id, character_id, created_at })),
-    messages: [...store.messages.values()].filter((item) => conversationIds.has(item.conversation_id)).map(({ message_id, conversation_id, actor, text, ai_generated, provider, model_version, created_at }) => ({ message_id, conversation_id, actor, text, ai_generated, provider: provider || null, model_version: model_version || null, created_at: created_at || null })),
+    messages: [...store.messages.values()].filter((item) => conversationIds.has(item.conversation_id)).map(item=>require('./domain/shared-history-projection').sharedHistoryProjection(store,account.account_id,item)).map(({ message_id, conversation_id, actor, text, ai_generated, provider, model_version, created_at }) => ({ message_id, conversation_id, actor, text, ai_generated, provider: provider || null, model_version: model_version || null, created_at: created_at || null })),
     // A1/A2 补欠账 + A3 数据域（§6.3 删除矩阵导出面）：事件、跟进许可与
     // 任务、计划（含步骤）、卡片身份、审批状态（无参数正文）。
     life_events: [...(store.lifeEvents?.values() ?? [])].filter((item) => item.account_id === account.account_id && !item.deleted_at).map(publicLifeEvent),
@@ -3581,7 +5091,14 @@ function relationshipProfileExport(store, account) {
     companion_plans: [...(store.companionPlans?.values() ?? [])].filter((item) => item.account_id === account.account_id)
       .map((plan) => publicPlan(plan, planSteps(store, plan.plan_id))),
     artifact_cards: [...(store.artifactCards?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicArtifactCard),
-    action_requests: [...(store.actionRequests?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicActionRequest)
+    action_requests: [...(store.actionRequests?.values() ?? [])].filter((item) => item.account_id === account.account_id).map(publicActionRequest),
+    activities: [...store.companionActivities.values()].filter(item => item.account_id === account.account_id).map(publicActivity),
+    journal_entries: [...store.companionJournalEntries.values()].filter(item => item.account_id === account.account_id && item.state !== 'DELETED').map(item =>
+      readJournal(store, { accountId: account.account_id, entryId: item.entry_id, sourceResolver: journalSourceResolver(store, { accountId: account.account_id, characterId: item.character_id, roomId:item.room_id, domain: item.domain }) })),
+    companion_jobs: [...store.companionJobs.values()].filter(item => item.account_id === account.account_id).map(item => publicCompanionJob(store, account.account_id, item.job_id)),
+    room_summaries: require('./domain/room-summary').roomSummaryMetadata(store,account.account_id),
+    rooms: [...store.companionRooms.values()].filter(item => item.account_id === account.account_id).map(({ room_id, participant_ids, domain, state, epoch, version }) => ({ room_id, participant_ids, domain, state, epoch, version })),
+    room_messages: [...store.companionRoomMessages.values()].filter(item => item.account_id === account.account_id && item.domain === 'ROOM_REAL' && item.state === 'COMMITTED' && !item.deleted_at && !item.revoked_at).map(item=>require('./domain/shared-history-projection').sharedHistoryProjection(store,account.account_id,item)).map(({ message_id, room_id, domain, seq, actor, speaker_character_id, text }) => ({ message_id, room_id, domain, seq, actor, speaker_character_id, text }))
   };
 }
 
@@ -3589,15 +5106,27 @@ function setRawInteractionRetention(store, account, body) {
   const days = body?.retention_days;
   if (![30, 90].includes(days)) throw apiError(400, 'VALIDATION_ERROR', 'retention_days 只能为 30 或 90');
   account.raw_interaction_retention_days = days;
+  const roleData=require('./role-creation/context').state(store,account.account_id);
+  if(roleData && !store.client) require('./persistence/postgres-role-creation').purgeRoleCreation(roleData,{accountId:account.account_id,retentionDays:days});
   const result = applyRawInteractionRetention(store, account);
   return ok({ raw_interaction_retention_days: days, retention_applied: result });
 }
 
 function getDeletionJob(store, account, path) {
-  const job = store.deletionJobs.get(path.split('/')[4]);
+  const id = path.split('/')[4];
+  const latest = id === 'latest-memory';
+  const job = latest ? [...store.deletionJobs.values()].filter(j => j.account_id === account.account_id &&
+    ['RELATIONSHIP_ASSET','LIFE_EVENT','CONVERSATION'].includes(j.scope))
+    // The account's revocation sequence survives equal or regressing wall times.
+    .sort((a,b) => (b.revocation_epoch ?? 0) - (a.revocation_epoch ?? 0) ||
+      Date.parse(b.online_disabled_at || b.created_at) - Date.parse(a.online_disabled_at || a.created_at))[0]
+    : store.deletionJobs.get(id);
+  if (latest && !job) return ok({deletion_job:null, deletion_receipt:null});
   if (!job || job.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '删除任务不存在');
   // 删除回执（PRD 7.0/AC-15）：用户可见的逐目标清理状态；FAILED 目标如实展示。
-  return ok({ deletion_job: job, deletion_receipt: deletionReceipt(store, job) });
+  const receipt = deletionReceipt(store, job);
+  return ok({ deletion_job: receipt.progress_verified ? job : { ...job, state: receipt.state,
+    physical_cleanup_state: receipt.physical_cleanup_state, note: '清理进度待核实。' }, deletion_receipt: receipt });
 }
 
 // ---- 紧急联系人（AC-19）：最小字段 + 独立用途告知；仅用于法规与生命/重大财产安全响应。----
@@ -3719,6 +5248,7 @@ function startTrial(store, account, now = new Date()) {
   authorize(account, 'START_TRIAL', store);
   const priorTrial = [...store.subscriptions.values()].find((item) => item.account_id === account.account_id && item.channel === DEVELOPMENT_TRIAL_CHANNEL);
   if (priorTrial) throw apiError(409, 'TRIAL_ALREADY_CLAIMED', '每个账户只能领取一次 7 天完整体验档');
+  if (store.cnMonth && !store.cnMonth.trialEligible) throw apiError(409, 'TRIAL_UNAVAILABLE', '当前已有有效权益，暂不能领取体验');
   const periodStart = now.toISOString();
   const periodEnd = new Date(now.getTime() + TRIAL_PRODUCT.duration_days * 86400000).toISOString();
   const subscription = {
@@ -3755,6 +5285,9 @@ function createCheckoutSession(store, account, body) {
       product: { sku: plan.sku, price_fen: plan.price_fen, currency: SUBSCRIPTION_CATALOG.currency },
       channel: DEVELOPMENT_PAYMENT_CHANNEL, autoRenew, disclosureVersion: CHECKOUT_DISCLOSURE_VERSION
     });
+    if (isUuid(body?.development_exposure_id) && ['development', 'test'].includes(process.env.NODE_ENV)) {
+      store.subscriptionOrders.set(order.order_id, { ...order, development_exposure_id: body.development_exposure_id });
+    }
     // 开发模拟渠道：服务端在 checkout 时生成一份已签名 PURCHASE_SUCCEEDED 回调载荷并返回给
     // 本地前端执行。签名密钥不出服务器；回调端点仍按 HMAC 验签（防伪造其他事件）。
     // 生产模式该通道必须被生产门禁禁用。
@@ -3799,7 +5332,8 @@ function developmentPaymentCallback(store, req, body, requestId) {
     providerEventId: body?.provider_event_id, type: body?.type, accountId: body?.account_id,
     subscriptionId: body?.subscription_id, transactionRef: body?.transaction_ref, sku: body?.sku,
     effectiveAt: body?.effective_at, periodStart: body?.period_start, periodEnd: body?.period_end,
-    gracePeriodEnd: body?.grace_period_end, verified: true
+    gracePeriodEnd: body?.grace_period_end, refundReference: body?.refund_ref,
+    refundAmountFen: body?.refund_amount_fen, refundCurrency: body?.refund_currency, verified: true
   };
   let result;
   try {
@@ -3841,9 +5375,14 @@ function currentSubscription(store, account) {
   const subscriptions = [...store.subscriptions.values()].filter((item) => item.account_id === account.account_id);
   const latest = (items) => items.sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0] ?? null;
   const trial = latest(subscriptions.filter((item) => item.channel === DEVELOPMENT_TRIAL_CHANNEL));
-  const paid = latest(subscriptions.filter((item) => item.channel !== DEVELOPMENT_TRIAL_CHANNEL && ['ACTIVE', 'BILLING_RETRY', 'GRACE_PERIOD', 'CANCEL_AT_PERIOD_END'].includes(item.state)));
+  const paid = latest(subscriptions.filter((item) => item.channel !== DEVELOPMENT_TRIAL_CHANNEL &&
+    ((item.sku !== 'CN_MONTH_30' && item.channel !== 'MANUAL_OFFLINE_PAYMENT') ||
+      Date.parse(item.period_start)<=Date.now() && Date.parse(item.period_end)>Date.now()) &&
+    ['ACTIVE', 'BILLING_RETRY', 'GRACE_PERIOD', 'CANCEL_AT_PERIOD_END'].includes(item.state)));
   const subscription = paid || (trial?.state === 'TRIAL' ? trial : null);
-  return ok({ subscription, trial: publicTrial(trial), trial_product: TRIAL_PRODUCT, catalog_policy: SUBSCRIPTION_CATALOG.policy });
+  const trialView = publicTrial(trial);
+  if (store.cnMonth && !store.cnMonth.trialEligible) trialView.eligible = false;
+  return ok({ subscription, trial: trialView, trial_product: TRIAL_PRODUCT, catalog_policy: store.cnMonth ? 'CN_MONTH_MANUAL' : SUBSCRIPTION_CATALOG.policy });
 }
 
 function publicTrial(trial, now = new Date()) {
@@ -3874,13 +5413,7 @@ function entitlementsView(store, account, mediaService) {
 
 const VOICE_CAPABILITIES = new Set(['SYNTHESIZE_TTS', 'TRANSCRIBE_ASR']);
 
-function hasActiveUnlimitedVoiceTrial(store, accountId, now = new Date()) {
-  return [...store.subscriptions.values()].some((subscription) => subscription.account_id === accountId
-    && subscription.channel === DEVELOPMENT_TRIAL_CHANNEL
-    && subscription.state === 'TRIAL'
-    && validTimestamp(subscription.period_end)
-    && new Date(subscription.period_end) > now);
-}
+const {hasActiveUnlimitedVoiceTrial} = require('./domain/active-voice-trial');
 
 // 有效试用期内语音不受额度限制，但仍保留既有账本数据用于审计展示；图片和正式
 // 订阅完全委托给原服务。一次请求中记录免计量 job，避免任务跨越到期瞬间时
@@ -3947,6 +5480,9 @@ function putProactivePreferences(account, body) {
   }
   if (!Number.isInteger(timezone) || timezone < -720 || timezone > 840) throw apiError(400, 'VALIDATION_ERROR', '时区偏移不合法');
   account.proactive_preferences = { enabled, quiet_start_hour: quietStart, quiet_end_hour: quietEnd, timezone_offset_minutes: timezone };
+  if (body?.timezone_offset_minutes !== undefined || current.timezone_offset_confirmed === true) {
+    account.proactive_preferences.timezone_offset_confirmed = true;
+  }
   return ok({ preferences: publicProactivePreferences(account) });
 }
 
@@ -3960,7 +5496,9 @@ function createProactiveEvent(store, account, body) {
   if (!PROACTIVE_EVENT_TYPES.has(type)) throw apiError(400, 'VALIDATION_ERROR', 'type 不支持');
   const title = requiredText(body?.title, 'title');
   if (title.length > 80) throw apiError(400, 'VALIDATION_ERROR', 'title 超过 80 字');
-  const character = store.activeCharacter(account.account_id);
+  const hasActive = [...store.characters.values()].some(item => item.account_id === account.account_id && item.status === 'ACTIVE' && !item.deleted_at);
+  const character = body?.character_id !== undefined || hasActive
+    ? resolveCharacterScope(store, account.account_id, { characterId: body?.character_id }).character : null;
   const event = {
     event_id: store.next('pev'), account_id: account.account_id, character_id: character?.character_id ?? null,
     type, title, due_at: optionalTimestamp(body?.due_at), time_of_day_local: optionalHour(body?.time_of_day_local),
@@ -4168,9 +5706,7 @@ function requestAccountDeletion(store, account, body) {
 }
 
 function authorize(account, action, store) {
-  const notice = store.noticeFor(account.account_id);
-  const decision = evaluateAccess(account, action, { noticeDisplayed: Boolean(notice.displayed_at) });
-  if (!decision.allowed) throw apiError(decision.status, decision.code, decision.message);
+  return require('./domain/authorize-action').authorizeAction(account, action, store);
 }
 
 // 六项能力开发开关检查：关闭时调用方按“路由不存在”处理（404），不暴露功能存在。
@@ -4182,8 +5718,8 @@ function ownCharacter(store, accountId, id) { const item = store.characters.get(
 function ownConversation(store, accountId, id) { const item = store.conversations.get(id); if (!item || item.account_id !== accountId || item.status === 'DELETED') throw apiError(404, 'RESOURCE_NOT_FOUND', '会话不存在'); return item; }
 function requireOpenConversation(conversation) { if (conversation.status === 'USER_PAUSED') throw apiError(409, 'CONVERSATION_PAUSED', '会话已暂停，请恢复后继续互动'); if (conversation.status !== 'OPEN') throw apiError(409, 'STATE_TRANSITION_INVALID', '会话当前不可互动'); }
 function ownMessage(store, accountId, id) { const item = store.messages.get(id); const conversation = item && store.conversations.get(item.conversation_id); if (!item || !conversation || conversation.account_id !== accountId || conversation.status === 'DELETED') throw apiError(404, 'RESOURCE_NOT_FOUND', '消息不存在'); return item; }
-function ownAssistantMessage(store, accountId, id) { const item = store.messages.get(id); const conversation = item && store.conversations.get(item.conversation_id); if (!item || item.actor !== 'ASSISTANT' || !item.ai_generated || !conversation || conversation.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '可合成的助手消息不存在'); return item; }
-function ownMediaAsset(store, accountId, id) { const item = store.mediaAssets.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在'); return item; }
+function ownAssistantMessage(store, accountId, id) { const item = store.messages.get(id); const conversation = item && store.conversations.get(item.conversation_id); if (!item || item.actor !== 'ASSISTANT' || !item.ai_generated || !conversation || conversation.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '可合成的助手消息不存在'); if(!v41Controls.mayReuseMessage(store,accountId,item)||require('./domain/shared-history-projection').sharedHistoryProjection(store,accountId,item).text===null)throw apiError(410,'CONTENT_REVOKED','回复来源已失效'); return item; }
+function ownMediaAsset(store, accountId, id) { const item = store.mediaAssets.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '媒体资源不存在'); const job=item.job_id&&store.mediaJobs.get(item.job_id); if(job?.source_message_id){const source=store.messages.get(job.source_message_id);if(!source||!v41Controls.mayReuseMessage(store,accountId,source)||require('./domain/shared-history-projection').sharedHistoryProjection(store,accountId,source).text===null)throw apiError(410,'CONTENT_REVOKED','媒体来源已失效');} return item; }
 function ownImageJob(store, accountId, id) { const item = store.mediaJobs.get(id); if (!item || item.account_id !== accountId || item.type !== 'IMAGE_GENERATION') throw apiError(404, 'RESOURCE_NOT_FOUND', '图片任务不存在'); return item; }
 function ownCandidate(store, accountId, id) { const item = store.candidates.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '候选记忆不存在'); return item; }
 // 生活事件归属校验（六项能力 A1）：不存在/跨账户/已删除统一 404，不区分原因。
@@ -4191,7 +5727,7 @@ function ownLifeEvent(store, accountId, id) { const item = findLifeEvent(store, 
 
 // PATCH /life-events/{id}：修订旧资产转 SUPERSEDED、投影 version+1。409 冲突
 // 响应回传当前值，客户端保留草稿重试。
-function reviseLifeEventRoute(store, account, path, body) {
+function reviseLifeEventRoute(store, account, path, body, requestId) {
   authorize(account, 'WRITE_MEMORY', store);
   const event = ownLifeEvent(store, account.account_id, path.split('/')[4]);
   // expected_version 是乐观锁控制字段，不进字段白名单校验。
@@ -4201,7 +5737,7 @@ function reviseLifeEventRoute(store, account, path, body) {
     const result = reviseLifeEvent({ store, account, event, patch, expectedVersion, now: new Date() });
     // A2 联动：旧版本许可失效+在途任务取消（同请求事务）；计数供前端渲染
     //「为新时间重新开启提醒」确认卡。
-    const followupInvalidated = invalidateFollowupsOnRevision({ store, event, previousVersion: expectedVersion, now: new Date() });
+    const followupInvalidated = result.followup_invalidated ?? invalidateFollowupsOnRevision({ store, event, previousVersion: expectedVersion, now: new Date() });
     // A3 联动：事件转 CANCELLED 时派生计划暂停（ACTIVE→PAUSED/DRAFT→CANCELLED；
     // 修订已使旧版本许可失效，无需再动 followup）。用域对象本身匹配——
     // result.event 是 publicLifeEvent 投影，不含 account_id。
@@ -4210,6 +5746,10 @@ function reviseLifeEventRoute(store, account, path, body) {
       : { plans_paused: 0, plans_cancelled: 0 };
     return ok({ ...result, followup_invalidated: followupInvalidated, plans_paused: plansPaused });
   } catch (error) {
+    // Persist the reminder stop even though the change itself still requires confirmation.
+    if (error?.domainChangePending) return { status: error.status, body: { error: {
+      code: error.code, message: error.message, request_id: requestId, retryable: false, details: error.details
+    } } };
     if (error?.status === 409 && error.code === 'VERSION_CONFLICT') {
       error.details = { ...(error.details ?? {}), current_event: publicLifeEvent(event) };
     }
@@ -4248,11 +5788,9 @@ function grantFollowupRoute(store, account, path, body) {
 // A3 联动：派生计划非终态清理、卡片行下线（视图随源消失）。
 function deleteLifeEventRoute(store, account, path) {
   authorize(account, 'WRITE_MEMORY', store);
-  const event = ownLifeEvent(store, account.account_id, path.split('/')[4]);
-  const followup = revokeFollowupsOnDeletion({ store, event, now: new Date() });
-  const plansCleaned = cleanupPlansOnEventDeletion({ store, event, now: new Date() });
-  const result = deleteLifeEvent({ store, account, event, now: new Date() });
-  return { status: 202, body: { ...result, followup_revoked: followup, plans_cleaned_up: plansCleaned } };
+  const event = store.lifeEvents.get(path.split('/')[4]);
+  if (!event || event.account_id !== account.account_id) throw apiError(404, 'RESOURCE_NOT_FOUND', '生活事件不存在');
+  return { status: 202, body: deleteLifeEvent({ store, account, event }) };
 }
 
 // ---- 共同计划路由（六项能力 A3）：路由体只做解析+authorize+域函数调用，
@@ -4273,14 +5811,15 @@ async function createPlanDraftRoute(store, account, body, context, planProposer)
   if (!validation.ok) {
     throw apiError(400, 'VALIDATION_ERROR', `计划草案字段不合法：${validation.errors.map((item) => `${item.field} ${item.reason}`).join('；')}`, { missing_fields: validation.errors.map((item) => item.field), field_errors: validation.errors });
   }
-  const character = event ? store.characters.get(event.character_id) : store.activeCharacter(account.account_id);
+  const character = resolveCharacterScope(store, account.account_id, { characterId: body?.character_id !== undefined ? body.character_id : event?.character_id }).character;
+  if (event && event.character_id !== character.character_id) throw apiError(409, 'CHARACTER_SCOPE_MISMATCH', '事件与角色不一致');
   const composed = await composePlanProposal({
     templateVersion: validation.value.template_version, supportMode: validation.value.support_mode,
     event, character: character ? { name: character.name } : null,
     model: planProposer ?? null, now: new Date()
   });
   const draft = createPlanDraft({
-    store, account, event, validated: validation.value, proposal: composed, now: new Date(),
+    store, account, event, characterId: character.character_id, validated: validation.value, proposal: composed, now: new Date(),
     createCard: devFlagOn(context, 'ARTIFACT_CARDS', account.account_id)
   });
   return created({
@@ -4397,9 +5936,12 @@ function createActionRequestRoute(store, account, body) {
   }
   authorize(account, permission, store);
   const idempotencyKey = requiredText(body?.idempotency_key, 'idempotency_key');
+  const target = ownPlan(store, account.account_id, requiredText(body?.target_ref, 'target_ref'));
+  const character = resolveCharacterScope(store, account.account_id, { characterId: body?.character_id !== undefined ? body.character_id : target.character_id }).character;
+  if (target.character_id !== character.character_id) throw apiError(409, 'CHARACTER_SCOPE_MISMATCH', '目标与角色不一致');
   const { action, replayed } = proposeAction({
     store, accountId: account.account_id,
-    characterId: store.activeCharacter(account.account_id)?.character_id ?? null,
+    characterId: character.character_id,
     actionType: body.action_type, targetRef: requiredText(body?.target_ref, 'target_ref'),
     targetVersion: Number.isInteger(body?.target_version) ? body.target_version : null,
     parameters: body?.parameters && typeof body.parameters === 'object' ? body.parameters : {},
@@ -4433,8 +5975,51 @@ function actionRequestDecisionRoute(store, account, path) {
   return ok({ action_request: publicActionRequest(executed), result: accepted });
 }
 function ownAsset(store, accountId, id) { const item = store.assets.get(id); if (!item || item.account_id !== accountId) throw apiError(404, 'RESOURCE_NOT_FOUND', '关系资产不存在'); return item; }
-function ownCandidates(store, accountId) { return [...store.candidates.values()].filter((item) => item.account_id === accountId && item.state === 'CANDIDATE' && new Date(item.expires_at).getTime() > Date.now()).map((item) => ({ ...item, conflicts_with: detectAssetConflicts(store, accountId, item.character_id, item.display_text, item.normalized_value) })); }
-function activeAssets(store, accountId) { return [...store.assets.values()].filter((item) => item.account_id === accountId && item.state === 'ACTIVE' && (!item.valid_until || new Date(item.valid_until).getTime() > Date.now())); }
+function currentRevisionTarget(store, candidate) {
+  const accountId = candidate.account_id;
+  if (!memoryV3RecallEnabled(store, accountId)) return null;
+  const source = store.messages.get(candidate.source_message_id);
+  const conversation = source && store.conversations.get(source.conversation_id);
+  if (!source || source.deleted_at || source.actor !== 'USER' || source.safety_level !== 'R0' ||
+      !source.retention_expires_at || retentionExpired(source) || source.source_version !== candidate.v3_revision.message_version ||
+      !conversation || conversation.deleted_at || conversation.status === 'DELETED' || !conversation.retention_expires_at || retentionExpired(conversation) || conversation.account_id !== accountId ||
+      conversation.character_id !== candidate.character_id) return null;
+  const targets = activeAssets(store, accountId).filter((asset) => asset.character_id === candidate.character_id &&
+    !asset.deleted_at && asset.value?.fact_key === candidate.normalized_value?.fact_key);
+  if (targets.length !== 1) return null;
+  const [target] = targets;
+  return target.asset_id === candidate.v3_revision.asset_id && String(target.version) === candidate.v3_revision.asset_version ? target : null;
+}
+
+// Account-wide reads remain available for data management; character views opt in.
+function filterCharacterRead(store, accountId, url, items) {
+  if (!url.searchParams.has('character_id')) return items;
+  const id = url.searchParams.get('character_id');
+  const character = ownCharacter(store, accountId, id);
+  if (character.deleted_at || character.status === 'DELETED') throw apiError(404, 'RESOURCE_NOT_FOUND', '角色不存在');
+  return items.filter(item => item.character_id === id);
+}
+
+function ownCandidates(store, accountId) {
+  return [...store.candidates.values()].filter((item) => item.account_id === accountId && item.state === 'CANDIDATE' && !candidateExpired(item))
+    .flatMap((item) => {
+      if (!eligibleLegacyCandidate(store, item)) return [];
+      const { v3_revision: proposal, ...candidate } = item;
+      if (proposal) {
+        const target = currentRevisionTarget(store, item);
+        if (!target) return [];
+        const revisionTarget = { asset_id: target.asset_id, display_text: target.display_text, version:target.version, can_replace:true };
+        return [{ ...candidate, revision_target: revisionTarget, conflicts_with: [revisionTarget] }];
+      }
+      return [{ ...candidate, conflicts_with: detectAssetConflicts(store, accountId, item.character_id, item.display_text, item.normalized_value) }];
+    });
+}
+function activeAssets(store, accountId) {
+  const allowTyped=memoryV41.enabled(accountId);
+  return [...store.assets.values()].filter(item => item.account_id === accountId && item.state === 'ACTIVE' &&
+    (allowTyped || item.automatic_policy_version!=='v4.1') &&
+    !item.deleted_at && withinAssetWindow(item));
+}
 async function accountIdForRequest(req, store, trialAuth = null, { allowDevelopmentTokens = true } = {}) {
   const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const developmentId = TOKENS.get(token);
@@ -4444,7 +6029,7 @@ async function accountIdForRequest(req, store, trialAuth = null, { allowDevelopm
     if (trialAccountId) return trialAccountId;
   }
   // 注册鉴权骨架签发的动态 Access Token（仅内存 store 支持）。
-  if (authServiceFor(store)) return authServiceFor(store).resolveAccessToken(token);
+  if (allowDevelopmentTokens && authServiceFor(store)) return authServiceFor(store).resolveAccessToken(token);
   return null;
 }
 
@@ -4527,7 +6112,7 @@ function authApiError(error) {
 }
 function requireAccount(req, store, authenticatedAccountId = null) { const account = authenticatedAccountId && store.account(authenticatedAccountId); if (!account) throw apiError(401, 'AUTH_REQUIRED', '需要有效的试用会话或开发 Bearer token'); return account; }
 function ageStatus(account) { return { status: account.age_status, reason_codes: account.age_reason_codes || [], allowed_actions: account.age_status === 'AGE_PASS' ? ['COMPANION_INTERACTION', 'DATA_RIGHTS'] : ['VIEW_NOTICE', 'DECLARE_AGE', 'APPEAL_AGE', 'DATA_RIGHTS'], policy: 'deterministic-development-only', enhanced_verification: account.age_status === 'AGE_REVIEW' ? { state: 'REQUIRED', provider: null, assertion: null } : { state: 'NOT_REQUIRED' } }; }
-function publicAccount(account) { return { account_id: account.account_id, account_status: account.account_status, age_status: account.age_status, revocation_epoch: account.revocation_epoch, authentication: 'synthetic-development-token-only' }; }
+function publicAccount(account, authentication = 'synthetic-development-token-only') { return { account_id: account.account_id, account_status: account.account_status, age_status: account.age_status, revocation_epoch: account.revocation_epoch, authentication }; }
 // 供应商调用埋点与图片任务状态机已抽至领域模块，与独立 Worker 进程共用：
 // ./domain/operation-metrics.js、./domain/image-job-advance.js。
 function ownOperationMetrics(store, accountId) { return [...(store.operationMetrics?.values() || [])].filter((item) => item.account_id === accountId).map(({ metric_id, capability, provider, model_version, input_tokens, output_tokens, latency_ms, outcome, created_at }) => ({ metric_id, capability, provider, model_version, input_tokens, output_tokens, latency_ms, outcome, created_at })); }
@@ -4595,7 +6180,6 @@ function requireImagePipeline(imageModerator, imageStore) {
   }
 }
 async function safeDeleteImage(imageStore, objectKey) { try { await imageStore.deleteAsset(objectKey); } catch {} }
-function ageOn(dob) { const now = new Date(); let age = now.getUTCFullYear() - dob.getUTCFullYear(); const month = now.getUTCMonth() - dob.getUTCMonth(); if (month < 0 || (month === 0 && now.getUTCDate() < dob.getUTCDate())) age -= 1; return age; }
 function plusDays(days) { return new Date(Date.now() + days * 86400000).toISOString(); }
 function isUuid(value) { return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value); }
 function validRequestId(value) { return typeof value === 'string' && value.length <= 128 ? value : null; }
@@ -4612,16 +6196,69 @@ async function idempotent(context, account, operation) {
   const previous = context.store.idempotency.get(storageKey);
   if (previous) {
     if (previous.bodyHash !== bodyHash) throw apiError(409, 'IDEMPOTENCY_CONFLICT', '同一幂等键不能使用不同请求体');
+    const skill=previous.result?.body?.skill_candidate;
+    if (skill?.type==='SKILL' && !eligibleLegacyCandidate(context.store,skill)) {
+      previous.result={...previous.result,body:{...previous.result.body,skill_candidate:null}};
+      context.store.idempotency.set(storageKey,previous);
+    }
+    if(context.req.method==='POST'&&/^\/api\/v1\/conversations\/[^/]+\/messages$/.test(context.url.pathname)){
+      for(const cached of [previous.result?.body?.user_message,previous.result?.body?.assistant_message].filter(Boolean)){
+        const current=context.store.messages.get(cached.message_id);
+        if(!current||current.deleted_at||current.revoked_at||!v41Controls.mayReuseMessage(context.store,account.account_id,current)||
+            require('./domain/shared-history-projection').sharedHistoryProjection(context.store,account.account_id,current).text===null){
+          // Return a tombstone rather than throwing: the surrounding PG
+          // transaction must commit removal of the cached private response.
+          previous.result={status:410,body:{error:{code:'CONTENT_REVOKED',message:'原响应的消息来源已失效',retryable:false,details:{}}}};
+          context.store.idempotency.set(storageKey,previous);
+          return previous.result;
+        }
+      }
+    }
     return previous.result;
   }
+  context.store.turnIdentity = {key:stableHash(storageKey),hash:bodyHash};
   const result = await operation();
   context.store.idempotency.set(storageKey, { bodyHash, result });
   return result;
 }
 
-function stableHash(value) { return createHash('sha256').update(JSON.stringify(sortValue(value))).digest('hex'); }
-function sortValue(value) { if (Array.isArray(value)) return value.map(sortValue); if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortValue(value[key])])); return value; }
-function readJson(req) { return new Promise((resolve, reject) => { if (['GET', 'DELETE'].includes(req.method)) return resolve({}); let data = ''; req.setEncoding('utf8'); req.on('data', (chunk) => { data += chunk; if (data.length > 3 * 1024 * 1024) reject(apiError(413, 'PAYLOAD_TOO_LARGE', '开发 API 请求过大')); }); req.on('end', () => { if (!data) return resolve({}); try { resolve(JSON.parse(data)); } catch { reject(apiError(400, 'INVALID_JSON', '请求体必须是 JSON')); } }); req.on('error', reject); }); }
+const { stableHash } = require('./domain/request-body-hash');
+function roleBodyLimit(method,pathname) {
+  if(emailArchive.archiveRoute(method,pathname)) return 12*1024;
+  if(method==='POST' && (pathname==='/api/v1/characters/imports'||pathname==='/api/v1/role-drafts')) return 64*1024;
+  if(method==='PATCH' && /^\/api\/v1\/role-drafts\/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/.test(pathname)) return 64*1024;
+  return isRoleRoute(method,pathname) ? 12*1024 : 0;
+}
+function readJson(req, pathname) {
+  const roleLimit=roleBodyLimit(req.method,pathname);
+  const memoryDeletion = req.method === 'DELETE' && /^\/api\/v1\/(?:conversations|life-events|relationship-assets|role-drafts|role-rehearsals)\/[^/]+$/.test(pathname);
+  if (req.method === 'GET' || (req.method === 'DELETE' && !memoryDeletion)) return Promise.resolve({});
+  return new Promise((resolve, reject) => {
+    let data = '';
+    let roleBytes=0;
+    req.setEncoding('utf8');
+    req.on('data', chunk => {
+      if(roleLimit && (roleBytes+=Buffer.byteLength(chunk,'utf8'))>roleLimit) {
+        reject(apiError(413,'PAYLOAD_TOO_LARGE','请求内容超过大小限制。'));
+        return;
+      }
+      if (data.length > 3 * 1024 * 1024) return;
+      data += chunk;
+      if (data.length > 3 * 1024 * 1024) reject(apiError(413, 'PAYLOAD_TOO_LARGE', '开发 API 请求过大'));
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try {
+        const value = JSON.parse(data);
+        if (memoryDeletion && (!value || typeof value !== 'object' || Array.isArray(value))) {
+          return reject(apiError(400, 'INVALID_JSON', '删除请求体必须是 JSON 对象'));
+        }
+        resolve(value);
+      } catch { reject(apiError(400, 'INVALID_JSON', '请求体必须是 JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
 function send(res, status, body, requestId, contentType) { res.writeHead(status, { 'content-type': contentType || 'application/json; charset=utf-8', 'x-request-id': requestId, 'cache-control': 'no-store' }); res.end(contentType ? String(body) : JSON.stringify(body)); }
 function sendBinary(res, result, requestId) {
   res.writeHead(result.status, {
@@ -4674,4 +6311,4 @@ function reapExpiredVoiceCalls(store, resolveAccount, summaryGenerator = null) {
   return reaped;
 }
 
-module.exports = { createApp, TOKENS, rankAssetsForContext, callAudioRegistry, reapExpiredVoiceCalls, internalMetricsText };
+module.exports = { createApp, TOKENS, rankAssetsForContext, callAudioRegistry, reapExpiredVoiceCalls, internalMetricsText, executeRoomMessage, idempotent };

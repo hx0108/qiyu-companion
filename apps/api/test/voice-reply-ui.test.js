@@ -106,7 +106,7 @@ test('微信 XWEB 等 MediaRecorder 不可用的内核：按住说话降级 Audi
   // 根因（2026-09-14）：微信裁掉 webm/opus、ogg/opus 编码器，selectRecordingMimeType
   // 返回 null 后旧代码直接 toast「不支持录音」，零请求发出（nginx 零 asr-jobs 记录）。
   // getUserMedia 能开麦就必须能录：PCM 直采绕开 MediaRecorder 容器与 decodeAudioData。
-  assert.match(mediaInput, /export async function createPcmWavRecorder\(stream\)/);
+  assert.match(mediaInput, /export async function createPcmWavRecorder\(stream, \{ maxDurationSeconds \} = \{\}\)/);
   assert.match(mediaInput, /createScriptProcessor/);
   assert.match(mediaInput, /renderMonoWav/);
   assert.match(mediaInput, /encodePcm16Wav/);

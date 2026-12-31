@@ -1,4 +1,5 @@
 'use strict';
+const legacy = require('./legacy-memory-worker-scope');
 
 // 确认关系资产的 Embedding 生命周期（技术设计 6.3.2/7.7/12.4）：
 // 确认/修订 → index_state=PENDING → Outbox 事件 → 异步建索引 → READY；
@@ -34,7 +35,10 @@ function deterministicEmbedding(text) {
 }
 
 function enqueueAssetEmbedding({ store, asset, now = new Date() } = {}) {
-  if (!asset || asset.state !== 'ACTIVE') return null;
+  // This queue has no purpose, grant or interval snapshot. It cannot establish
+  // permission for V4.1 content, even after an account leaves the rollout.
+  if (!asset || asset.state !== 'ACTIVE' || asset.automatic_policy_version === 'v4.1' ||
+      legacy.blocked(store, asset.account_id)) return null;
   const existing = [...store.assetEmbeddingJobs.values()].find((job) => job.asset_id === asset.asset_id && job.asset_version === asset.version && ['PENDING', 'PROCESSING'].includes(job.state));
   if (existing) return existing;
   const job = Object.freeze({
@@ -62,16 +66,25 @@ async function runNextAssetEmbeddingJob({ store, embeddingProvider = determinist
     .filter((item) => item.state === 'PENDING' && !item.exhausted_at && item.next_attempt_at <= now.toISOString())
     .sort((a, b) => (a.created_at < b.created_at ? -1 : 1))[0];
   if (!job) return { state: 'IDLE' };
-  store.assetEmbeddingJobs.set(job.job_id, Object.freeze({ ...job, state: 'PROCESSING', attempt_count: job.attempt_count + 1, last_error: null }));
-  try {
-    const asset = store.assets.get(job.asset_id);
-    // Commit-time checks：向量是派生数据，删除/修订/撤销若发生在建索引期间必须落败。
-    if (!asset || asset.state !== 'ACTIVE' || asset.version !== job.asset_version) {
-      const cancelled = Object.freeze({ ...store.assetEmbeddingJobs.get(job.job_id), state: 'CANCELLED', completed_at: now.toISOString(), last_error: 'asset was deleted, superseded, or changed before embedding' });
-      store.assetEmbeddingJobs.set(job.job_id, cancelled);
-      return { state: 'CANCELLED', job_id: job.job_id };
+  const claim = Object.freeze({ ...job, state: 'PROCESSING', attempt_count: job.attempt_count + 1, last_error: null });
+  store.assetEmbeddingJobs.set(job.job_id, claim);
+  const asset = store.assets.get(job.asset_id);
+  const eligible = () => store.assetEmbeddingJobs.get(job.job_id) === claim && asset &&
+    store.assets.get(job.asset_id) === asset && asset.state === 'ACTIVE' && !asset.deleted_at &&
+    asset.version === job.asset_version && asset.account_id === job.account_id && asset.character_id === job.character_id &&
+    asset.automatic_policy_version !== 'v4.1' && !legacy.blocked(store, job.account_id);
+  const cancel = () => {
+    if (store.assetEmbeddingJobs.get(job.job_id) === claim) {
+      store.assetEmbeddingJobs.set(job.job_id, Object.freeze({ ...claim, state: 'CANCELLED',
+        completed_at: now.toISOString(), last_error: 'EMBEDDING_SOURCE_UNAVAILABLE' }));
     }
+    return { state: 'CANCELLED', job_id: job.job_id };
+  };
+  try {
+    // Commit-time checks：向量是派生数据，删除/修订/撤销若发生在建索引期间必须落败。
+    if (!eligible()) return cancel();
     const vector = await embeddingProvider(asset.display_text);
+    if (!eligible()) return cancel();
     if (!Array.isArray(vector) || vector.length !== expectedDimensions || vector.some((value) => !Number.isFinite(value))) {
       throw new TypeError('embedding provider returned an invalid vector');
     }
@@ -87,6 +100,7 @@ async function runNextAssetEmbeddingJob({ store, embeddingProvider = determinist
     store.assetEmbeddingJobs.set(job.job_id, completed);
     return { state: 'COMPLETED', job_id: job.job_id, asset_id: asset.asset_id, model_version: modelVersion };
   } catch (error) {
+    if (!eligible()) return cancel();
     const current = store.assetEmbeddingJobs.get(job.job_id);
     if (current.attempt_count >= MAX_EMBEDDING_JOB_ATTEMPTS) {
       const exhaustedAt = now.toISOString();
@@ -122,7 +136,9 @@ function replayAssetEmbeddingDeadLetter({ store, jobId, reviewerId, reasonHash, 
   const job = store.assetEmbeddingJobs.get(jobId);
   if (!job || !job.exhausted_at) return { state: 'NOT_EXHAUSTED', dead_letter: deadLetter };
   const asset = store.assets.get(job.asset_id);
-  if (!asset || asset.state !== 'ACTIVE' || asset.version !== job.asset_version) return { state: 'SOURCE_REVOKED', dead_letter: deadLetter };
+  if (!asset || asset.state !== 'ACTIVE' || asset.deleted_at || asset.version !== job.asset_version ||
+      asset.account_id !== job.account_id || asset.character_id !== job.character_id ||
+      asset.automatic_policy_version === 'v4.1' || legacy.blocked(store, job.account_id)) return { state: 'SOURCE_REVOKED', dead_letter: deadLetter };
   const replayedAt = now.toISOString();
   store.assetEmbeddingJobs.set(jobId, Object.freeze({ ...job, state: 'PENDING', exhausted_at: null, completed_at: null, next_attempt_at: replayedAt, last_error: 'manual embedding DLQ replay requested' }));
   const updated = Object.freeze({ ...deadLetter, state: 'REPLAYED', replay_count: deadLetter.replay_count + 1, last_replayed_at: replayedAt, last_replayed_by: reviewerId, last_replay_reason_sha256: reasonHash });

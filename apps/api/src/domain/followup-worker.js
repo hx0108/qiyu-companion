@@ -17,6 +17,22 @@ const FOLLOWUP_BATCH_LIMIT = 50;
 const FOLLOWUP_LEASE_SECONDS = 300;
 const MAX_FOLLOWUP_ATTEMPTS = 3;
 
+// A legacy title has no reliable topic proof. Do not compose or publish
+// for that role while a memory restriction or temporary session is active.
+function canFollowUp(store, job) {
+  const scope = store.memoryV41State?.get(job.account_id);
+  if (store.memoryV41GuardedId === job.account_id || scope?.paused) return false;
+  for (const item of scope?.controls?.values() ?? []) {
+    if (item.active && item.character_id === job.character_id) return false;
+  }
+  for (const [id, item] of scope?.modes ?? []) {
+    if (item.mode !== 'TEMPORARY') continue;
+    const conversation = store.conversations.get(id);
+    if (!conversation || conversation.character_id === job.character_id) return false;
+  }
+  return true;
+}
+
 // 领取到期任务：PENDING 且 due_at/next_attempt_at 已到，或 LEASED 且租约过期
 //（Worker 崩溃后的重启恢复）。CAS 置 LEASED（attempts+1、租约字段）。
 function claimDueFollowupJobs(store, now = new Date(), { workerId = 'followup-worker', limit = FOLLOWUP_BATCH_LIMIT } = {}) {
@@ -24,6 +40,7 @@ function claimDueFollowupJobs(store, now = new Date(), { workerId = 'followup-wo
   const candidates = [...store.followupJobs.values()]
     .filter((job) => job.state === 'PENDING' && job.next_attempt_at <= nowIso && job.due_at <= nowIso)
     .concat([...store.followupJobs.values()].filter((job) => job.state === 'LEASED' && job.lease_expires_at && job.lease_expires_at <= nowIso))
+    .filter(job => canFollowUp(store,job))
     .sort((left, right) => (left.next_attempt_at < right.next_attempt_at ? -1 : 1))
     .slice(0, limit);
   const claimed = [];
@@ -51,6 +68,40 @@ async function runNextFollowupJob({ store, composer = null, workerId = 'followup
 // 发布事务核心（内存模式同步执行；语义与 PG repository.publish 对齐）。
 async function publishFollowupJob({ store, job, composer, workerId, now = new Date() }) {
   const nowIso = now.toISOString();
+  const character = store.characters.get(job.character_id);
+  const characterVersion = character?.version;
+  const validCharacter = () => {
+    const current = store.characters.get(job.character_id);
+    return current && current.account_id === job.account_id && current.status === 'ACTIVE' && !current.deleted_at && current.version === characterVersion;
+  };
+  const cancelCharacter = () => {
+    transitionFollowupJob(store, job.job_id, ['LEASED'], { state: 'CANCELLED', lease_owner: null, lease_expires_at: null, last_error: 'character scope changed' });
+    return { state: 'CANCELLED', job_id: job.job_id, reason: 'CHARACTER_SCOPE_CHANGED' };
+  };
+  if (!validCharacter()) return cancelCharacter();
+  const ownsLease = () => {
+    const lease = store.followupJobs.get(job.job_id);
+    return lease?.state === 'LEASED' && lease.lease_owner === workerId && lease.attempts === job.attempts;
+  };
+  if (!ownsLease()) return { state: 'SUPERSEDED', job_id: job.job_id };
+  const cancelRestricted = () => {
+    transitionFollowupJob(store, job.job_id, ['LEASED'], {
+      state:'CANCELLED', lease_owner:null, lease_expires_at:null, last_error:'memory restricted'
+    });
+    return {state:'CANCELLED',job_id:job.job_id,reason:'MEMORY_RESTRICTED'};
+  };
+  if (!canFollowUp(store,job)) return cancelRestricted();
+  const before = store.lifeEvents.get(job.event_id);
+  const permission = store.followupGrants.get(job.grant_id);
+  if (!before || before.deleted_at || (before.domain !== undefined && before.domain !== 'REAL_LIFE') || before.status === 'CANCELLED' ||
+      before.account_id !== job.account_id || before.character_id !== job.character_id || before.version !== job.event_version ||
+      permission?.state !== 'ACTIVE' || permission.account_id !== job.account_id || permission.character_id !== job.character_id ||
+      permission.event_id !== job.event_id || permission.event_version !== job.event_version) {
+    const reason = evaluateFollowupPublish({ event: before, grant: permission, job, account: store.accounts.get(job.account_id), now }).reason || 'EVENT_OR_GRANT_UNAVAILABLE';
+    bumpFollowupSuppression(store, 'CANCEL', reason);
+    transitionFollowupJob(store, job.job_id, ['LEASED'], { state: 'CANCELLED', lease_owner: null, lease_expires_at: null, last_error: 'cancel: ' + reason });
+    return { state: 'CANCELLED', job_id: job.job_id, reason };
+  }
   // 1) 事务外措辞（模型可秒级耗时，租约兜底）。
   let composed;
   try {
@@ -64,6 +115,9 @@ async function publishFollowupJob({ store, job, composer, workerId, now = new Da
   } catch {
     composed = { text: null, provider: 'error' };
   }
+  if (!ownsLease()) return { state: 'SUPERSEDED', job_id: job.job_id };
+  if (!validCharacter()) return cancelCharacter();
+  if (!canFollowUp(store,job)) return cancelRestricted();
   // 2) 短事务：重读当前快照 → 决策。
   const event = store.lifeEvents.get(job.event_id) ?? null;
   const grant = store.followupGrants.get(job.grant_id) ?? null;

@@ -12,17 +12,20 @@
 //   5) 内容权利清理（可选：配置 QIYU_CONTENT_RIGHTS_CLEANUP_DATABASE_URL
 //      专用角色连接后，COS 物理删除随本进程持续消费，无需人工定时脚本）。
 //
-// 模型依赖：摘要任务需要 Qwen（QIYU_LLM_PROVIDER=qwen + QWEN_API_KEY），
-// 未配置时摘要队列跳过；Embedding 用确定性开发嵌入，无外呼、无密钥。
+// 摘要另需 QIYU_MEMORY_SUMMARY_POLICY_VERSION 和 QIYU_MEMORY_SUMMARY_DAILY_CALL_LIMIT。
+// 未配置用途或预算时不外呼。两种摘要入口均要求数据库可切换至摘要专用角色。
 //
 // 用法：DATABASE_URL=... node scripts/run-workers.js [--once] [--interval-ms 5000]
 
 const { createPersistenceFromEnvironment } = require('../src/persistence/composition');
 const { createQwenConversationSummaryGenerator, createQwenEmbeddingProvider, createQwenFollowupComposer, createQwenLifeEventExtractor } = require('../src/providers/qwen-adapter');
-const { runNextConversationSummaryJob } = require('../src/domain/conversation-summary-worker');
+const { runMemoryDeletionCleanup } = require('../src/persistence/postgres-memory-deletion');
+const { ConversationSummaryWorker } = require('../src/workers/conversation-summary-worker');
+const { PostgresConversationSummaryRepository } = require('../src/persistence/postgres-conversation-summary-repository');
 const { runNextLifeEventExtractionJob } = require('../src/domain/life-event-extraction-worker');
 const { runAutomaticMemoryBatch } = require('../src/domain/automatic-memory-v2');
-const { createQwenAutomaticMemoryExtractor } = require('../src/providers/qwen-adapter');
+const { createQwenAutomaticMemoryExtractor, createQwenMemoryConsolidator } = require('../src/providers/qwen-adapter');
+const { runNextMemoryConsolidation } = require('../src/domain/memory-v3-consolidation');
 const { PostgresFollowupRepository } = require('../src/persistence/postgres-followup-repository');
 const { deterministicEmbedding, DEVELOPMENT_EMBEDDING_MODEL_VERSION } = require('../src/domain/asset-embedding-worker');
 const { advanceImageJob } = require('../src/domain/image-job-advance');
@@ -40,6 +43,9 @@ const { fetchTencentGeneratedImage } = require('../src/media/tencent-image-resul
 const { scheduleAccountNotifications } = require('../src/domain/notification-scheduler');
 const { reapExpiredVoiceCalls } = require('../src/app');
 const pg = require('pg');
+const trialBehaviorPurgeSql = require('node:fs').readFileSync(
+  require('node:path').join(__dirname, 'purge-expired-trial-behavior.sql'), 'utf8'
+);
 
 function parseArgs(argv) {
   return {
@@ -77,9 +83,16 @@ async function main() {
   if (['shadow', 'active'].includes(automaticMemoryMode) && !automaticMemoryExtractor) {
     throw new Error('自动记忆 V2 需要配置现有 Qwen 对话模型');
   }
+  const consolidate = process.env.QIYU_MEMORY_V3_WRITE !== 'off' && ['shadow', 'active'].includes(process.env.QIYU_MEMORY_V3_MODE)
+    ? createQwenMemoryConsolidator() : null;
   // 语义向量（P1-4）：Qwen 配置时用供应商语义向量建索引；否则确定性开发嵌入。
   const embeddingProvider = createQwenEmbeddingProvider(process.env) || null;
   const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
+  const summaryPool = summaryGenerator && process.env.QIYU_CONVERSATION_SUMMARY_DATABASE_URL
+    ? new pg.Pool({ connectionString: process.env.QIYU_CONVERSATION_SUMMARY_DATABASE_URL, max: 1 }) : null;
+  const summaryWorker = summaryGenerator ? new ConversationSummaryWorker({
+    repository: new PostgresConversationSummaryRepository({ pool: summaryPool || pool }), summaryGenerator
+  }) : null;
   const embeddingRepository = new PostgresAssetEmbeddingRepository({ pool });
   // 跟进调度（六项能力 A2）：BYPASSRLS 专用角色跨账户领取，无需账户发现；
   // composer 未配置时模板回退（投递决策仍在域层 evaluateFollowupPublish）。
@@ -106,22 +119,18 @@ async function main() {
     return result.rows.map((row) => row.account_id);
   }
 
-  async function drainAccount(accountId) {
-    let summaries = 0;
+  async function drainExtractions(accountId) {
     let extractions = 0;
     for (let round = 0; round < 20; round += 1) {
       const outcome = await store.withAccountTransaction(accountId, async (scoped) => {
-        const summaryResult = summaryGenerator ? await runNextConversationSummaryJob({ store: scoped, summaryGenerator, now: new Date() }) : { state: 'SKIPPED_NO_MODEL' };
-        if (summaryResult.state === 'COMPLETED') summaries += 1;
-        // 生活事件提取与摘要同一账户事务内逐个 drain（六项能力 A1）。
         const extractionResult = lifeEventExtractor ? await runNextLifeEventExtractionJob({ store: scoped, extractionGenerator: lifeEventExtractor, now: new Date() }) : { state: 'SKIPPED_NO_MODEL' };
         if (extractionResult.state === 'COMPLETED') extractions += 1;
         if (extractionResult.state === 'FAILED') console.warn(`[worker] 账户 ${accountId} 提取任务 ${extractionResult.job_id} 已重试耗尽（FAILED 留表待人工处理）`);
-        return summaryResult.state === 'IDLE' && (extractionResult.state === 'IDLE' || extractionResult.state === 'SKIPPED_NO_MODEL');
+        return extractionResult.state === 'IDLE' || extractionResult.state === 'SKIPPED_NO_MODEL';
       });
       if (outcome) break;
     }
-    return { summaries, extractions };
+    return { extractions };
   }
 
   // 图片任务推进：与 HTTP refresh 共用 ./domain/image-job-advance 状态机。
@@ -172,23 +181,28 @@ async function main() {
     return outcomes.some(Boolean);
   }
 
+  let nextTrialBehaviorPurge = 0;
   async function tick() {
     let worked = 0;
-    const summaryAccounts = await discoverAccounts(`
-      SELECT DISTINCT account_id FROM (
-        SELECT account_id FROM conversation_summary_jobs WHERE state = 'PENDING' AND exhausted_at IS NULL AND next_attempt_at <= CURRENT_TIMESTAMP
-        UNION
-        SELECT account_id FROM life_event_extraction_jobs WHERE state = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP
-      ) pending`);
-    for (const accountId of summaryAccounts) {
-      const done = await drainAccount(accountId).catch((error) => {
-        console.error(`[worker] 账户 ${accountId} 摘要任务失败：`, error.message);
-        return { summaries: 0, extractions: 0 };
-      });
-      if (done.summaries > 0) {
-        console.log(`[worker] 账户 ${accountId}：摘要 +${done.summaries}`);
-        worked += done.summaries;
+    worked += await runMemoryDeletionCleanup({ store, discoverAccounts, embeddingRepository });
+    if (Date.now() >= nextTrialBehaviorPurge) {
+      try {
+        const result = await pool.query(trialBehaviorPurgeSql);
+        nextTrialBehaviorPurge = result.rowCount >= 2000 ? 0 : Date.now() + 60 * 60 * 1000;
+        worked += result.rowCount;
+        if (result.rowCount) console.log(`[worker] 封测浏览明细清理 ${result.rowCount} 项`);
+      } catch (error) {
+        nextTrialBehaviorPurge = Date.now() + 5 * 60 * 1000;
+        console.error('[worker] 封测浏览明细清理失败', error.code || error.name);
       }
+    }
+    const extractionAccounts = await discoverAccounts(`
+      SELECT DISTINCT account_id FROM life_event_extraction_jobs WHERE state = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP`);
+    for (const accountId of extractionAccounts) {
+      const done = await drainExtractions(accountId).catch((error) => {
+        console.error('[worker] 生活事件提取失败',error.code || error.name);
+        return { extractions: 0 };
+      });
       if (done.extractions > 0) {
         console.log(`[worker] 账户 ${accountId}：生活事件提取 +${done.extractions}`);
         worked += done.extractions;
@@ -235,6 +249,11 @@ async function main() {
       }
     }
 
+    // Expiring creation sessions remain subject to erasure even when new
+    // creations are disabled. The worker needs EXECUTE on the bounded sweep.
+    if (process.env.QIYU_ROLE_CREATION_CLEANUP === 'enabled') {
+      worked += await require('../src/persistence/postgres-role-creation').sweepRoleCreation(pool);
+    }
     const retentionAccounts = await discoverAccounts(`
       SELECT DISTINCT account_id FROM (
         SELECT c.account_id FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id
@@ -269,7 +288,7 @@ async function main() {
         if (!job) return;
         await runAccountDeletionCleanup(scoped, account, job, { mediaStore, imageStore: imageDeps?.imageStore || null });
         console.log(`[worker] 账户注销清理 ${job.deletion_job_id} → ${job.state}（${job.physical_cleanup_state}）`);
-      }).catch((error) => console.error(`[worker] 账户 ${accountId} 注销清理失败：`, error.message));
+      }, {lockMemory:true,memoryDeletionScope:true}).catch((error) => console.error(`[worker] 账户 ${accountId} 注销清理失败：`, error.message));
     }
 
     const notificationAccounts = await discoverAccounts(`
@@ -339,6 +358,42 @@ async function main() {
     }
   }
   const memoryLoop = runAutomaticMemoryLoop();
+  // Discover work under the summary role. A slow provider or an unavailable
+  // summary pool cannot hold the account transaction or block the other queues.
+  async function runSummaryLoop() {
+    if (!summaryWorker) return;
+    while (running) {
+      try {
+        for (let round=0; running && round<20; round++) {
+          const outcome = await summaryWorker.runOnce();
+          if (outcome.state === 'IDLE') break;
+          if (outcome.state === 'DISABLED') {
+            if (outcome.reason) console.warn('[worker] 摘要暂停',outcome.reason);
+            return;
+          }
+          if (outcome.state !== 'COMPLETED') console.warn('[worker] 摘要任务',outcome.state);
+        }
+      } catch (error) {
+        console.error('[worker] 摘要队列失败',error.code || error.name);
+      }
+      if (once || !running) break;
+      await new Promise(resolve=>setTimeout(resolve,intervalMs));
+    }
+  }
+  const summaryLoop = runSummaryLoop();
+  async function runMemoryConsolidationLoop() {
+    if (!consolidate) return;
+    while (running) {
+      try {
+        await runNextMemoryConsolidation({ pool, store, consolidate });
+      } catch (error) {
+        console.error('[worker] 记忆整理失败', error.code || error.name);
+      }
+      if (once || !running) break;
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+  const consolidationLoop = runMemoryConsolidationLoop();
   while (running) {
     const pending = await tick().catch((error) => { console.error('[worker] 队列发现失败：', error.message); return 0; });
     if (once) break;
@@ -346,8 +401,8 @@ async function main() {
     if (pending === 0) continue;
   }
 
-  await memoryLoop;
-  await Promise.all([pool.end(), store.pool.end(), ...(cleanupPool ? [cleanupPool.end()] : [])]);
+  await Promise.all([memoryLoop, consolidationLoop, summaryLoop]);
+  await Promise.all([pool.end(), store.pool.end(), ...(summaryPool ? [summaryPool.end()] : []), ...(cleanupPool ? [cleanupPool.end()] : [])]);
   console.log('[worker] 已退出。');
 }
 

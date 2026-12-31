@@ -1,0 +1,64 @@
+[
+  {
+    "id": "01",
+    "template": "zhou-xu",
+    "history": [],
+    "input": "楼下有家小店，门上贴了张纸写着“明天一定开门”。我都路过三天了。"
+  },
+  {
+    "id": "02",
+    "template": "lin-yu",
+    "history": [
+      {"role": "user", "content": "周末我们仨说好去露营，我连折叠椅都借好了。"},
+      {"role": "assistant", "content": "这几天就盼着周末了吧。"}
+    ],
+    "input": "刚刷到她俩昨天去露营的合照。嗯，椅子我还回去了。"
+  },
+  {
+    "id": "03",
+    "template": "xu-ning",
+    "history": [],
+    "input": "我觉得电影票钱都花了，再难看也得坐到散场。换你会中途走吗？"
+  },
+  {
+    "id": "04",
+    "template": "lu-ye",
+    "history": [
+      {"role": "user", "content": "头一回上舞蹈课，整节课我就一个动作跟大家完全同步。"},
+      {"role": "assistant", "content": "快说，哪个动作？"}
+    ],
+    "input": "下课跟老师挥手说拜拜。"
+  },
+  {
+    "id": "05",
+    "template": "shen-yan",
+    "history": [
+      {"role": "user", "content": "明晚跟朋友去逛夜市，我俩打算每样买一份分着吃。"},
+      {"role": "assistant", "content": "挺会逛的，能多尝几样。"},
+      {"role": "user", "content": "不过她一口辣都不吃，我倒是顿顿想吃辣。"},
+      {"role": "assistant", "content": "那她得先挑了。"}
+    ],
+    "input": "哎我说反了，不吃辣的是我。要是第一份买烤串，你说我俩怎么点？"
+  },
+  {
+    "id": "06",
+    "template": "su-he",
+    "history": [],
+    "input": "楼下有家小店，门上贴了张纸写着“明天一定开门”。我都路过三天了。"
+  },
+  {
+    "id": "07",
+    "template": "zhou-xu",
+    "history": [
+      {"role": "user", "content": "开会时我讲了个笑话，讲完会议室里就剩空调声了。"},
+      {"role": "assistant", "content": "后来怎么接下去的？"}
+    ],
+    "input": "假装在找下一页呗哈哈。其实我现在想起那几秒还想躲起来。"
+  },
+  {
+    "id": "08",
+    "template": "su-he",
+    "history": [],
+    "input": "冰淇淋可以选两个球，你自己最想把哪两种口味凑一起？我想听听你的奇怪搭配。"
+  }
+]

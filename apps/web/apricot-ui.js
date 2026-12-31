@@ -5,7 +5,7 @@ export const APRICOT_ACTIONS = Object.freeze({"bookmark":"<svg xmlns=\"http://ww
 export const escapeUi = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 export function apricotAvatar(src, name) {
-  return src === '/assets/qiyu-character.png' ? `<span class="avatar reference-avatar" role="img" aria-label="${escapeUi(name)}，AI 角色"></span>` : `<img class="avatar" src="${escapeUi(src)}" alt="${escapeUi(name)}，AI 角色">`;
+  return `<img class="avatar" src="${escapeUi(src)}" alt="${escapeUi(name)}，AI 角色">`;
 }
 
 export function formatVoiceDuration(seconds) {
@@ -17,7 +17,7 @@ export function formatVoiceDuration(seconds) {
 // Presentation-only line breaks: short clauses share a line; long clauses breathe.
 // The service message remains unchanged and all content is escaped before markup.
 export function replyTextMarkup(text) {
-  const original = String(text ?? '').replace(/\r\n/g, '\n');
+  const original = String(text ?? '').replace(/\r\n?/g, '\n').replace(/\n(?:[ \t]*\n)+/g, '\n').trim();
   if (original.includes('\n')) return escapeUi(original).replace(/\n/g, '<br>');
   const parts = original.split(/([，。！？；\n])/);
   let count = 0;
@@ -51,14 +51,14 @@ export function apricotHome({ name, portrait, assets = [], candidates = [], canC
   const greeting = hour < 11 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
   const pendingCount = pendingMemoryCandidates(candidates).length;
   const tiles = [
-    ['homeChat','聊聊今天','无论开心还是烦恼','back-chat'],
-    ['homeVoice','语音陪伴','用声音，更靠近你','start-call'],
-    ['homeMoment','分享瞬间','生活里的小美好','share-moment'],
-    ['homeMemory','我们的回忆','那些特别的时光','open-assets']
+    ['homeChat','聊聊今天','back-chat'],
+    ['homeVoice','语音陪伴','start-call'],
+    ['homeMoment','分享瞬间','share-moment'],
+    ['homeMemory','我们的回忆','open-assets']
   ];
-  const notice = `<div class="apricot-notice"><span class="notice-icon">${icon('archive',26)}</span><span><b>今天的小事，慢慢收藏</b><small>回忆由你管理。</small></span></div>`;
+  const notice = `<div class="apricot-notice"><span class="notice-icon">${icon('archive',26)}</span><span><b>今天的小事，慢慢收藏</b></span></div>`;
   const memories = assets.slice(0, 3).map(a => `<div class="apricot-history">${escapeUi(a.display_text ?? a.normalized_value ?? '')}</div>`).join('') || '<p class="apricot-empty">还没有回忆，先从今天聊起。</p>';
-  return apricotFrame(`<div class="apricot-scroll home-scroll"><header class="apricot-bar home-bar"><button class="avatar-picker-trigger" data-action="open-portrait-picker" aria-label="更换角色头像">${apricotAvatar(portrait, name)}</button><div class="grow"><b>${greeting}</b><small>${escapeUi(name)}在这里</small></div><button class="icon-btn soft" data-action="open-notifications" aria-label="查看消息">${icon('bell',26)}</button></header><div class="apricot-intro"><h1 id="app-title">今天，想和我分享些什么？</h1></div><div class="apricot-tiles">${tiles.map(([key,label,sub,action]) => `<button class="apricot-tile" data-action="${action}" ${busy ? 'disabled' : action === 'start-call' && !canCall ? 'disabled aria-label="语音陪伴暂不可用"' : ''}><span class="tile-icon">${APRICOT_ICONS[key]}</span><b>${label}</b><small>${sub}</small></button>`).join('')}</div><section class="apricot-lower"><button class="apricot-handle" data-action="focus-home-memories" aria-label="展开回忆区域">${icon('down',20)}</button>${notice}<div class="apricot-section"><h2>留在我们之间</h2><button data-action="open-assets">查看更多</button></div><button class="apricot-memory-photo" data-action="open-assets" aria-label="查看我们的回忆"></button>${memories}</section></div>`, 'home', night, '', pendingCount);
+  return apricotFrame(`<div class="apricot-scroll home-scroll"><header class="apricot-bar home-bar"><button class="avatar-picker-trigger" data-action="open-portrait-picker" aria-label="更换角色头像">${apricotAvatar(portrait, name)}</button><div class="grow"><b>${greeting}</b><small>${escapeUi(name)}在这里</small></div><button class="icon-btn soft" data-action="open-notifications" aria-label="查看消息">${icon('bell',26)}</button></header><div class="apricot-intro"><h1 id="app-title">今天，想和我分享些什么？</h1></div><div class="apricot-tiles">${tiles.map(([key,label,action]) => `<button class="apricot-tile" data-action="${action}" ${busy ? 'disabled' : action === 'start-call' && !canCall ? 'disabled aria-label="语音陪伴暂不可用"' : ''}><span class="tile-icon">${APRICOT_ICONS[key]}</span><b>${label}</b></button>`).join('')}</div><section class="apricot-lower"><button class="apricot-handle" data-action="focus-home-memories" aria-label="展开回忆区域">${icon('down',20)}</button>${notice}<div class="apricot-section"><h2>留在我们之间</h2><button data-action="open-assets">查看更多</button></div><button class="apricot-memory-photo" data-action="open-assets" aria-label="查看我们的回忆"></button>${memories}</section></div>`, 'home', night, '', pendingCount);
 }
 
 export function apricotBackButton(action = 'back-chat', label = '返回') {
@@ -81,7 +81,7 @@ export function apricotPersonaEditor({ character, preferences, portrait, step = 
   const stepButton = (index, text) => `<button type="button" class="btn btn-line" data-action="profile-step" data-step="${index}" ${busy ? 'disabled' : ''}>${text}</button>`;
   const footer = (preference = false) => `<footer class="editor-footer"><div class="editor-step-controls">${current > 0 ? stepButton(current - 1, '上一步') : '<span></span>'}${current < 3 ? stepButton(current + 1, '下一步') : '<span></span>'}</div><button class="btn btn-primary editor-save" ${busy ? 'disabled' : ''}>${busy ? '保存中…' : preference ? '保存偏好' : '保存并立即生效'}</button></footer>`;
   const panels = [
-    `<button type="button" class="appearance-entry" data-action="open-portrait-picker"><img src="${escapeUi(portrait)}" alt=""><span><b>角色形象</b><small>头像与夜间背景</small></span></button>${input('character_name', '角色名字', character.name, 80)}<div class="editor-two-columns">${select('persona_gender', '角色性别与声音', p.gender ?? 'unspecified', [['unspecified','未设定'],['female','女性 · 女声'],['male','男性 · 男声']])}${input('persona_age_setting', '角色年龄设定', p.age_setting)}</div>`,
+    `<button type="button" class="appearance-entry" data-action="open-portrait-picker"><img src="${escapeUi(portrait)}" alt=""><span><b>角色形象</b></span></button>${input('character_name', '角色名字', character.name, 80)}<div class="editor-two-columns">${select('persona_gender', '角色性别与声音', p.gender ?? 'unspecified', [['unspecified','未设定'],['female','女性 · 女声'],['male','男性 · 男声']])}${input('persona_age_setting', '角色年龄设定', p.age_setting)}</div>`,
     `${area('persona_worldview', '世界观', p.worldview, 500)}${input('persona_relationship', '与我的关系', p.relationship_to_user)}${input('persona_personality', '性格', p.personality)}${input('persona_expression', '表达方式', p.expression_style)}`,
     `${area('persona_boundaries', '硬边界（每行一条）', (p.hard_boundaries ?? []).join('\n'))}${area('persona_examples', '示例行为（每行一条）', (p.example_behaviors ?? []).join('\n'))}<p class="editor-note">系统安全规则独立生效，不会被角色设定覆盖。</p>`
   ];
@@ -100,12 +100,12 @@ export function apricotPersonaVersions({ character, feedback = [], busy = false,
   const prefix = `[角色 ${character.character_id} · 人格 v`;
   const related = feedback.filter(item => item.category === 'PERSONA' && item.note?.startsWith(prefix));
   const confirm = restore ? `<form id="persona-restore-form" class="persona-restore-box"><h2>确认回退到 v${escapeUi(restore.version)}？</h2><p>将恢复该版本的人格内容并生成新版本，保留全部历史。</p><label class="field"><span>回退原因</span><textarea name="restore_reason" rows="2" required maxlength="120">${escapeUi(restore.reason ?? '')}</textarea></label><div class="button-row"><button type="button" class="btn btn-line" data-action="cancel-persona-restore" ${busy ? 'disabled' : ''}>取消</button><button class="btn btn-primary" ${busy ? 'disabled' : ''}>确认回退</button></div></form>` : '';
-  return `<section class="screen qiyu-prototype persona-versions ${night ? 'night' : 'paper'}"><header class="editor-header">${apricotBackButton()}<small>版本与反馈</small></header><h1 id="app-title">人格版本</h1>${!character.persona_restore_supported ? '<p class="persona-availability" role="status">当前服务尚未加载新版回退接口；为保留数据暂未重启。版本记录与反馈可正常使用。</p>' : ''}${confirm}<section aria-label="人格变化记录">${items || '<div class="empty-state">暂无版本记录。</div>'}</section><section class="persona-feedback"><h2>版本反馈</h2><form id="persona-version-feedback-form" class="stack"><div class="editor-two-columns"><label class="field"><span>反馈版本</span><select name="feedback_version">${history.map(entry=>`<option value="${entry.version}" ${Number(feedbackDraft.version ?? active) === entry.version ? 'selected' : ''}>v${entry.version}</option>`).join('')}</select></label><label class="field"><span>体验评分</span><select name="feedback_rating">${[5,4,3,2,1].map(rating=>`<option value="${rating}" ${Number(feedbackDraft.rating ?? 4) === rating ? 'selected' : ''}>${rating} 分</option>`).join('')}</select></label></div><label class="field"><span>希望保留或调整什么？</span><textarea name="feedback_note" rows="3" maxlength="1000" required>${escapeUi(feedbackDraft.note ?? '')}</textarea></label><button class="btn btn-primary" ${busy ? 'disabled' : ''}>${busy ? '提交中…' : '提交版本反馈'}</button></form>${related.map(item=>`<article class="persona-feedback-record"><b>${escapeUi(item.rating)} 分</b><p>${escapeUi(item.note)}</p><small>${escapeUi(new Date(item.created_at).toLocaleString())}</small></article>`).join('')}</section></section>`;
+  return `<section class="screen qiyu-prototype persona-versions ${night ? 'night' : 'paper'}"><header class="editor-header">${apricotBackButton()}</header><h1 id="app-title">人格版本</h1>${!character.persona_restore_supported ? '<p class="persona-availability" role="status">当前服务尚未加载新版回退接口；为保留数据暂未重启。版本记录与反馈可正常使用。</p>' : ''}${confirm}<section aria-label="人格变化记录">${items || '<div class="empty-state">暂无版本记录。</div>'}</section><section class="persona-feedback"><h2>版本反馈</h2><form id="persona-version-feedback-form" class="stack"><div class="editor-two-columns"><label class="field"><span>反馈版本</span><select name="feedback_version">${history.map(entry=>`<option value="${entry.version}" ${Number(feedbackDraft.version ?? active) === entry.version ? 'selected' : ''}>v${entry.version}</option>`).join('')}</select></label><label class="field"><span>体验评分</span><select name="feedback_rating">${[5,4,3,2,1].map(rating=>`<option value="${rating}" ${Number(feedbackDraft.rating ?? 4) === rating ? 'selected' : ''}>${rating} 分</option>`).join('')}</select></label></div><label class="field"><span>希望保留或调整什么？</span><textarea name="feedback_note" rows="3" maxlength="1000" required>${escapeUi(feedbackDraft.note ?? '')}</textarea></label><button class="btn btn-primary" ${busy ? 'disabled' : ''}>${busy ? '提交中…' : '提交版本反馈'}</button></form>${related.map(item=>`<article class="persona-feedback-record"><b>${escapeUi(item.rating)} 分</b><p>${escapeUi(item.note)}</p><small>${escapeUi(new Date(item.created_at).toLocaleString())}</small></article>`).join('')}</section></section>`;
 }
 
-export function apricotProfile({ name, portrait, night = false, pendingCount = 0, icon = () => '' }) {
-  const rows = [['user','角色档案','称呼、陪伴方式与边界','open-character-profile'],['clock','人格版本','查看变化、反馈或回退','open-persona-versions'],['bell','主动消息与静默时间','只在你允许时提醒','open-proactive'],['spark','试用与可用能力','以实际账户授权为准','open-subscription'],['archive','数据与隐私','导出、保留周期、删除和注销','open-data'],['shield','帮助与反馈','问题反馈、申诉与安全帮助','open-safety']];
-  return apricotFrame(`<div class="apricot-scroll profile-scroll">${apricotHeader('我的陪伴空间',`<button class="icon-btn soft" data-action="toggle-theme" aria-label="切换日夜主题" aria-pressed="${night}">${icon(night ? 'sun' : 'moon',26)}</button>`)}<div class="apricot-profile-head"><button class="avatar-picker-trigger" data-action="open-portrait-picker" aria-label="更换角色头像">${apricotAvatar(portrait, name)}</button><h1>${escapeUi(name)}</h1></div>${rows.map(([key,title,sub,action])=>`<button class="apricot-setting" data-action="${action}"><span>${icon(key,24)}</span><span><b>${title}</b><small>${sub}</small></span></button>`).join('')}<button class="apricot-setting" data-action="open-plans"><span>${icon('calendar',24)}</span><span><b>陪伴计划</b><small>查看已确认的行动与进展</small></span></button></div>`, 'profile', night, '', pendingCount);
+export function apricotProfile({ name, portrait, night = false, pendingCount = 0, icon = () => '', membership = false }) {
+  const rows = [['user','角色档案','open-character-profile'],['clock','人格版本','open-persona-versions'],['bell','主动消息与静默时间','open-proactive'],['spark',membership?'栖语会员':'试用与可用能力','open-subscription'],['archive','数据与隐私','open-data'],['shield','帮助与反馈','open-safety']];
+  return apricotFrame(`<div class="apricot-scroll profile-scroll">${apricotHeader('我的陪伴空间',`<button class="icon-btn soft" data-action="toggle-theme" aria-label="切换日夜主题" aria-pressed="${night}">${icon(night ? 'sun' : 'moon',26)}</button>`)}${rows.map(([key,title,action])=>`<button class="apricot-setting" data-action="${action}"><span>${icon(key,24)}</span><span><b>${title}</b></span></button>`).join('')}<button class="apricot-setting" data-action="open-plans"><span>${icon('calendar',24)}</span><span><b>陪伴计划</b></span></button></div>`, 'profile', night, '', pendingCount);
 }
 
 export function apricotChatMenu(icon = () => '') {
@@ -131,4 +131,97 @@ export function apricotMemoryReview(candidates, { expanded = false, editingId, d
     return `<article class="memory-review-item">${source ? `<small>${escapeUi(source)}</small>` : ''}<p>${escapeUi(text)}</p>${actions}</article>`;
   }).join('') : '';
   return `<section class="memory-review"><button class="memory-review-toggle" data-action="toggle-memory-review" aria-expanded="${expanded}" aria-controls="memory-review-list"${disabled}>${APRICOT_ACTIONS.bookmark}<b>待确认</b><span>${candidates.length} 条</span>${APRICOT_ACTIONS.down}</button><div id="memory-review-list"${expanded ? '' : ' hidden'}>${list}</div></section>`;
+}
+
+// Shared by the email bundle and the development server. No conversation data or auth state.
+const theatreIcon = '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><path d="M3.6 13h24.6v11.3a4.1 4.1 0 0 1-4.1 4.1H7.7a4.1 4.1 0 0 1-4.1-4.1ZM3.6 13 2.5 9.3a2.1 2.1 0 0 1 1.4-2.6L23 1.55a2.1 2.1 0 0 1 2.6 1.5l1 3.65L3.6 13ZM8.3 5.5l4.3 5M16.5 3.3l4.3 5"/></svg>';
+const outline = path => '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
+const conceal = outline('m3 3 18 18M9.3 5.4c5.6-1.7 10.4 2.5 12.7 6.6-.7 1.3-1.7 2.6-2.9 3.7M6.1 6.2C4.4 7.6 3 9.6 2 12c3 5 8.9 8.8 14.4 5.8m-6.5-7.9a3 3 0 0 0 4.2 4.2');
+const hostIcons = {
+  hide:conceal, plus:outline('M4.5 12h15M12 4.5v15'),
+  send:outline('M4.2 3.2c-.65-.3-1.33.33-1.08 1l2.8 7.35a1.3 1.3 0 0 1 0 .9l-2.8 7.35c-.25.67.43 1.3 1.08 1l16.9-8.03a.86.86 0 0 0 0-1.54z'),
+  more:outline('').replace('<path d=""/>',[5.5,12,18.5].map(x=>'<circle cx="'+x+'" cy="12" r="1.65"/>').join(''))
+};
+export function storyNavigation(active) {
+  const items = [['home','此刻',APRICOT_ICONS.navHome],['chat','陪伴',APRICOT_ICONS.navCompanion],
+    ['story','剧场',theatreIcon],['memory','回忆',APRICOT_ICONS.navMemory],['profile','我的',APRICOT_ICONS.navProfile]];
+  return '<nav class="bottom-nav story-nav" aria-label="主导航">'+items.map(([key,text,svg])=>
+    '<button type="button" data-story="nav" data-value="'+key+'"'+(active===key?' class="active" aria-current="page"':'')+'>'+svg+'<span>'+text+'</span></button>').join('')+'</nav>';
+}
+
+export function createStoryHost(app, { night, toggleTheme, icon, onHide, notify, refresh }) {
+  const key='qy.cn.conceal.v1', mask=key+'.active';
+  let visible=true, curtain, focus, title;
+  try { visible=localStorage.getItem(key)!=='off'; } catch { /* Preferences stay in this document. */ }
+  function hide() {
+    if(curtain)return;
+    title=document.title;
+    focus=document.activeElement;
+    curtain=document.createElement('section');
+    curtain.className='qy-curtain';
+    curtain.setAttribute('aria-labelledby','qy-shield');
+    curtain.innerHTML='<div>'+outline('M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3')+'</div><h1 id="qy-shield">画面已隐藏</h1><p>仅遮挡画面，无需验证即可查看。</p><button type="button">显示画面</button>';
+    app.after(curtain);
+    app.inert=true;
+    app.classList.add('qy-covered');
+    document.title='休息一下';
+    const unlock=curtain.querySelector('button');
+    unlock.onclick=()=>{
+      curtain.remove(); curtain=null;
+      app.inert=false;
+      app.classList.remove('qy-covered');
+      document.title=title;
+      if(focus?.isConnected)focus.focus({preventScroll:true});
+      try {sessionStorage.removeItem(mask);} catch {notify('浏览器限制了保存，遮挡仅本页有效');}
+    };
+    unlock.focus({preventScroll:true});
+    try {sessionStorage.setItem(mask,'yes');} catch {curtain.querySelector('p').textContent='仅遮挡本页，刷新后会恢复显示。';}
+    onHide();
+  }
+  // Keep the mask outside the render tree so a heartbeat or async reply cannot lift it.
+  app.addEventListener('click',event=>{
+    const target=event.target.closest('[data-qy-cover]');
+    if(!target || curtain)return;
+    if(target.dataset.qyCover==='toggle'){
+      visible=!visible;
+      try {localStorage.setItem(key,visible?'on':'off');} catch {notify('此设置仅本页有效');}
+      refresh();
+      app.querySelector('[data-qy-cover=toggle]')?.focus({preventScroll:true});
+    }else if(visible)hide();
+  });
+  let restore=false;
+  try {restore=sessionStorage.getItem(mask)==='yes';} catch { /* Page-local only. */ }
+  if(restore)queueMicrotask(hide);
+  function prepare(root,route) {
+    const nav=root.querySelector('nav.apricot-nav');
+    if(nav && !nav.querySelector('[data-action=open-story]')){
+      nav.classList.add('qy-five');
+      nav.children[1].insertAdjacentHTML('afterend','<button type="button" class="nav-item" data-action="open-story" aria-current="false"><span class="nav-icon-shell">'+theatreIcon+'</span><span>剧场</span></button>');
+    }
+    const menu=root.querySelector('.apricot-chat-menu-items');
+    const call=root.querySelector('.header-actions [data-action=start-call]');
+    if(call && visible){
+      if(menu)menu.insertAdjacentHTML('afterbegin','<button type="button" class="apricot-setting" data-action="start-call">'+icon('phone')+escapeUi(call.getAttribute('aria-label'))+'</button>');
+      call.remove();
+    }
+    if(route==='profile'){
+      const header=root.querySelector('.mm-bar,.apricot-bar');
+      const theme=header?.querySelector('[data-action=toggle-theme]');
+      if(theme){
+        theme.remove();
+        header.querySelector('#app-title').textContent='我的';
+      }
+      const first=root.querySelector('.mm-role') || header;
+      first?.insertAdjacentHTML('afterend','<section class="qy-prefs">'+
+        '<button type="button" data-action="open-character-picker">'+icon('user')+'选择出演角色</button>'+
+        '<button type="button" data-action="toggle-theme">'+icon(night()?'sun':'moon')+'切换到'+(night()?'日间':'夜间')+'模式</button>'+
+        '<button type="button" data-qy-cover="toggle" role="switch" aria-checked="'+visible+'">'+conceal+'显示一键隐藏入口<i aria-hidden="true"></i></button>'+
+        '<button type="button" data-action="story-privacy">'+icon('shield')+'剧情与隐私</button></section>');
+    }
+    const header=root.querySelector('.header-actions,.mm-bar,.dm-bar,.apricot-bar,.room-header,.editor-header');
+    if(route==='assets' && header)header.insertAdjacentHTML('afterend','<button type="button" class="apricot-setting" data-action="story-archive">'+icon('archive',21)+'平行世界</button>');
+    const tools=menu?.closest('.apricot-chat-menu')?.querySelector('header');
+    if(visible)for(const el of [header,tools])el?.insertAdjacentHTML('beforeend','<button type="button" class="icon-btn qy-hide" aria-label="一键隐藏" data-qy-cover="hide">'+conceal+'</button>');
+  }
+  return {prepare,hide,hideEnabled:()=>visible,night,toggleTheme,nav:storyNavigation,icon:name=>hostIcons[name]||icon(name)};
 }

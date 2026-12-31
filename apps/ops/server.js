@@ -8,11 +8,14 @@ const port = Number(process.env.QIYU_OPS_PORT || 4311);
 const apiBase = new URL(process.env.QIYU_OPS_API_BASE_URL || 'http://127.0.0.1:4310');
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/analytics', ['analytics.html', 'text/html; charset=utf-8']],
+  ['/analytics.js', ['analytics.js', 'text/javascript; charset=utf-8']],
+  ['/analytics.css', ['analytics.css', 'text/css; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']]
 ]);
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://ops.local');
     if (url.pathname.startsWith('/_api/internal/')) return proxy(req, res, url);
@@ -24,8 +27,10 @@ http.createServer(async (req, res) => {
   } catch (error) {
     reply(res, 502, 'Ops console unavailable', 'text/plain; charset=utf-8');
   }
-}).listen(port, '127.0.0.1', () => {
-  console.log(`[ops] development console http://127.0.0.1:${port}; api=${apiBase.origin}`);
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(`[ops] development console http://127.0.0.1:${server.address().port}; api=${apiBase.origin}`);
 });
 
 function proxy(req, res, incoming) {

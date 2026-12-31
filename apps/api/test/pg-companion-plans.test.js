@@ -49,7 +49,7 @@ async function seedFixture() {
     await client.query(`INSERT INTO conversations (conversation_id, account_id, character_id, status, retention_expires_at) VALUES ($1, $2, $3, 'ACTIVE', CURRENT_TIMESTAMP + INTERVAL '90 days') ON CONFLICT (conversation_id) DO NOTHING`, [ALICE_CONVERSATION, ALICE, ALICE_CHARACTER]);
     await client.query(
       `INSERT INTO life_events (event_id, account_id, character_id, current_asset_id, domain, event_kind, title, scheduled_at, timezone, status, version)
-       VALUES ($1, $2, $3, '88888888-8888-7000-8000-888888888888', 'REAL_LIFE', 'INTERVIEW', 'PG 计划验证面试', '2026-12-02T02:00:00Z', 'Asia/Shanghai', 'PLANNED', 1)
+       VALUES ($1, $2, $3, '88888888-8888-7000-8000-888888888888', 'REAL_LIFE', 'INTERVIEW', 'PG 计划验证面试', CURRENT_TIMESTAMP + INTERVAL '3 days', 'Asia/Shanghai', 'PLANNED', 1)
        ON CONFLICT (event_id) DO NOTHING`,
       [EVENT, ALICE, ALICE_CHARACTER]
     );
@@ -261,6 +261,7 @@ test('PG A3：域层全旅程——草案→接受带 followup→暂停撤 linke
   const accepted = await store.withAccountTransaction(ALICE, (scoped) => {
     const event = scoped.lifeEvents.get(EVENT);
     const plan = scoped.companionPlans.get(draft.plan.plan_id);
+    assert.ok(Date.parse(event.scheduled_at) > Date.now(), 'BEFORE_EVENT requires an upcoming interview');
     return acceptPlan({
       store: scoped, account: scoped.account(ALICE), plan,
       validated: validateAcceptRequest({ expected_version: 1, followup: { followup_kind: 'BEFORE_EVENT' } }, { event, now: new Date() }).value,

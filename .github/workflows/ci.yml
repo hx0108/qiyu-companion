@@ -18,6 +18,17 @@ jobs:
       - run: npm run test:e2e-browser
       - run: npm run test:e2e-ui-states
       - run: npm run test:e2e-ops
+  sa-and-gallery:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: markets/me-sa/package-lock.json }
+      - run: node --test docs/screenshots/gallery.test.mjs
+      - run: npm ci
+        working-directory: markets/me-sa
+      - run: npm test
+        working-directory: markets/me-sa
   compose-config:
     runs-on: ubuntu-latest
     steps:

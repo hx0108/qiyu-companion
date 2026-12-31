@@ -1,5 +1,11 @@
 'use strict';
 
+const { markEffectiveChatTurn } = require('./effective-chat-turn');
+const { replyMemoryRefs, VERIFY_OUTBOUND, VERIFY_LOCAL } = require('./memory-reference-service');
+const { admitMemoryTurn } = require('./memory-turn');
+const v41Scope = require('./memory-v41-scope');
+const { assertPrivateSharedContext } = require('./private-shared-context');
+
 // 1:1 通话回合执行体（每回合 SSE 的 produce 体，域层实现）。
 // 形态对齐 app.js liveConversationStream：路由层负责 sseLive 包装与账户事务，
 // 这里完成 ASR→门禁→LLM 流式→逐句审核→逐段 TTS→终局结算。
@@ -48,6 +54,8 @@ function previewGreeting(store, call) {
 
 async function executeGreeting(deps, { store, account, call, emit, signal }) {
   requireDeps(deps, ['ownConversation', 'mediaStore']);
+  const greetingScope = { characterVersion: store.characters.get(call.character_id)?.version };
+  assertTurnCharacter(store, account, call, greetingScope);
   emit('call.turn.accepted', { turn_id: null, call_id: call.call_id, kind: 'greeting' });
   const conversation = deps.ownConversation(store, account.account_id, call.conversation_id);
   const greeting = previewGreeting(store, call);
@@ -60,8 +68,9 @@ async function executeGreeting(deps, { store, account, call, emit, signal }) {
   const assistantMessage = buildAssistantMessage(deps, store, account, conversation, {
     message_id: assistantMessageId, text: greeting.text, provider: 'call-greeting', model_version: 'call-greeting-v1', ai_generated: false
   }, call);
-  store.messages.set(assistantMessage.message_id, assistantMessage);
   const settled = await speech.settle();
+  assertTurnCharacter(store, account, call, greetingScope);
+  store.messages.set(assistantMessage.message_id, assistantMessage);
   emit('call.turn.completed', {
     turn_id: null, greeting: true, assistant_message_id: assistantMessage.message_id,
     tts_job_id: settled.job?.job_id ?? null, usage: null
@@ -76,25 +85,41 @@ async function executeCallTurn(deps, { store, account, call, turn, emit, signal 
   // 贯穿回合的可结算状态：任何退出路径（完成/打断/失败）都必须把已开的
   // job、预留与部分回复结清，否则预留悬挂在账本上永久占用余额。
   const ctx = {
+    characterVersion: store.characters.get(call.character_id)?.version,
     conversation: null, asrJob: null, asrReservedSeconds: 0, asrSeconds: 0,
     speech: null, emittedTexts: [], assistantMessageId: null, partialPersisted: false,
     usageReservation: null, usageSettled: false, startedAt: Date.now(), timings: {}
   };
-  const usageRelease = () => { if (ctx.usageReservation && !ctx.usageSettled) { ctx.usageSettled = true; try { releaseDailyChatUsage(store, ctx.usageReservation); } catch { /* 事务已回滚则忽略 */ } } };
+  const usageRelease = () => {
+    if (ctx.usageReservation && !ctx.usageSettled) {
+      releaseDailyChatUsage(store, ctx.usageReservation);
+      ctx.usageSettled = true;
+    }
+  };
   const usageCommit = (modelReply) => {
     if (ctx.usageReservation && !ctx.usageSettled) {
+      const usage = commitDailyChatUsage(store, ctx.usageReservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply?.usage, ctx.usageReservation.reservation_tokens) });
       ctx.usageSettled = true;
-      return commitDailyChatUsage(store, ctx.usageReservation, { billedInputTokens: inputTokensFromProviderUsage(modelReply?.usage, ctx.usageReservation.reservation_tokens) });
+      return usage;
     }
     return null;
   };
 
   try {
+    assertTurnCharacter(store, account, call, ctx);
     await runCallTurn(deps, { store, account, call, turn, emit, signal }, ctx, { usageRelease, usageCommit });
   } catch (error) {
+    // PG 回滚时由持久化层按本轮凭证补偿，禁止将旧快照写回。
+    if (ctx.dispatchPending) throw error;
+    if (ctx.refreshed) {
+      ({ account, call, turn } = ctx.refreshed);
+      store.turnUnresolved = true;
+    }
     const aborted = signal?.aborted || error?.code === 'TENCENT_TTS_STREAM_ABORTED';
-    if (!aborted && ctx.emittedTexts.length > 0) {
-      usageCommit(null);
+    if (error?.code === 'CHARACTER_SCOPE_CHANGED' && ctx.assistantMessageId) store.messages.delete(ctx.assistantMessageId);
+    if (!aborted && error?.code !== 'CHARACTER_SCOPE_CHANGED' && ctx.emittedTexts.length > 0) {
+      if (error?.code === 'TOKEN_USAGE_EXCEEDS_RESERVATION') usageRelease();
+      else usageCommit(null);
       persistPartialReply(deps, store, account, call, turn, ctx);
     } else usageRelease();
     await closeAsrJob(deps, store, ctx, aborted ? 'CALL_TURN_ABORTED' : (error?.code || 'ASR_TRANSCRIPTION_FAILED'));
@@ -126,8 +151,9 @@ async function executeCallTurn(deps, { store, account, call, turn, emit, signal 
 
 // 回合主体：正常路径内自行结算并返回；抛错交由 executeCallTurn 统一终态。
 async function runCallTurn(deps, { store, account, call, turn, emit, signal }, ctx, { usageRelease, usageCommit }) {
+  const memoryStamp = admitMemoryTurn(account);
   const now = () => new Date();
-  const conversation = deps.ownConversation(store, account.account_id, call.conversation_id);
+  let conversation = deps.ownConversation(store, account.account_id, call.conversation_id);
   deps.requireOpenConversation(conversation);
   ctx.conversation = conversation;
 
@@ -183,17 +209,20 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
   commitMediaSeconds(deps.mediaEntitlementService, { accountId: account.account_id, jobId: asrJob.job_id, capability: 'TRANSCRIBE_ASR', actualSeconds: ctx.asrReservedSeconds, reservedSeconds: ctx.asrReservedSeconds });
   await deps.mediaStore.updateJob(asrJob);
   if (signal?.aborted) throw abortError();
+  assertTurnCharacter(store, account, call, ctx);
   turn.transcript_text = asrResult.text;
   emit('call.turn.transcript', { turn_id: turn.turn_id, text: asrResult.text });
-  const userMessage = {
+  let userMessage = {
     message_id: store.next('msg'), conversation_id: call.conversation_id, actor: 'USER', text: asrResult.text,
-    provider: 'tencent-asr', ai_generated: false, call_session_id: call.call_id, created_at: now().toISOString()
+    provider: 'tencent-asr', ai_generated: false, call_session_id: call.call_id, created_at: now().toISOString(),
+    memory_turn: { ...memoryStamp, completed: false }
   };
   store.messages.set(userMessage.message_id, userMessage);
   turn.user_message_id = userMessage.message_id;
   // 生活事件提取（六项能力 A1 三通道之三）：通话转写与文字消息同一提取管线；
   // deps 未注入（开关关闭或旧调用方）时静默跳过，不阻塞通话回合。
-  if (typeof deps.enqueueLifeEventExtraction === 'function') {
+  if (typeof deps.enqueueLifeEventExtraction === 'function' &&
+      v41Scope.allowsLegacyWrite(v41Scope.snapshot(store,account,store.conversations.get(call.conversation_id)))) {
     deps.enqueueLifeEventExtraction({ store, account, conversation: { conversation_id: call.conversation_id, character_id: call.character_id }, message: userMessage });
   }
 
@@ -234,13 +263,47 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
   ctx.assistantMessageId = store.next('msg');
   transitionTurn(store, turn, 'THINKING', {}, now());
   const contextStartedAt = Date.now();
-  const contextPack = await deps.buildContextPack(store, account, conversation, asrResult.text, deps.embeddingProvider);
+  if (v41Scope.enabled(account.account_id) || v41Scope.dormant(store,account.account_id)) {
+    if(v41Scope.dormant(store,account.account_id)) memoryStamp.v41=v41Scope.snapshot(store,account,conversation);
+    else require('./memory-v41-write').prepareTurn(store,account,conversation,asrResult.text,memoryStamp,userMessage);
+    userMessage.memory_turn={...memoryStamp,completed:false};
+    userMessage.retention_expires_at=conversation.retention_expires_at;
+  }
+  const contextPack = await deps.buildContextPack(store, account, conversation, asrResult.text, deps.embeddingProvider, userMessage.message_id);
+  if (memoryStamp.v41) require('./memory-v41-interactions').claimFeedback(store,account,contextPack);
+  ctx.sharedContext=contextPack;
   ctx.timings.context = Date.now() - contextStartedAt;
-  transitionTurn(store, turn, 'SPEAKING', { assistant_message_id: ctx.assistantMessageId }, now());
-  const moodRecord = store.worldStates.get(call.character_id);
-  ctx.speech = createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId: ctx.assistantMessageId, turnId: turn.turn_id, moodRecord, onFirstAudio: () => { ctx.timings.first_audio = Date.now() - ctx.startedAt; } });
+  const beginSpeech = async () => {
+    if (ctx.dispatchPending) {
+      account = store.account(account.account_id);
+      call = store.callSessions.get(call.call_id);
+      turn = store.callTurns.get(turn.turn_id);
+      userMessage = store.messages.get(userMessage.message_id);
+      ctx.asrJob = store.mediaJobs.get(asrJob.job_id);
+      if (!account || call?.account_id !== account.account_id || call.state !== 'ACTIVE' ||
+          call.conversation_id !== conversation.conversation_id || turn?.state !== 'THINKING' ||
+          turn.call_id !== call.call_id || turn.account_id !== account.account_id ||
+          userMessage?.message_id !== turn.user_message_id || userMessage.call_session_id !== call.call_id ||
+          userMessage.deleted_at || userMessage.memory_revoked_at || ctx.asrJob?.state !== 'COMPLETED') {
+        throw Object.assign(new Error('本轮通话已变化'), { code: 'MEMORY_CONTEXT_CHANGED' });
+      }
+      conversation = deps.ownConversation(store, account.account_id, call.conversation_id);
+      deps.requireOpenConversation(conversation);
+      deps.authorize(account, 'SEND_MESSAGE', store);
+      assertTurnCharacter(store, account, call, ctx);
+      await contextPack[VERIFY_OUTBOUND]?.();
+      ctx.conversation = conversation;
+      ctx.refreshed = { account, call, turn };
+      ctx.dispatchPending = false;
+      if (signal?.aborted) throw abortError();
+    }
+    transitionTurn(store, turn, 'SPEAKING', { assistant_message_id: ctx.assistantMessageId }, now());
+    const moodRecord = store.worldStates.get(call.character_id);
+    ctx.speech = createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId: ctx.assistantMessageId, turnId: turn.turn_id, moodRecord, sharedContext:contextPack, onFirstAudio: () => { ctx.timings.first_audio = Date.now() - ctx.startedAt; } });
+  };
   let textSequence = 0;
   const onFragment = async (fragment) => {
+    assertTurnCharacter(store, account, call, ctx);
     const visibleFragment = deps.normalizeUnpromptedSelfIntro({ reply_text: fragment }, asrResult.text, contextPack.character?.name, true).reply_text;
     if (!visibleFragment) return true;
     if (assessModelOutputAuthority(visibleFragment)) return false;
@@ -250,55 +313,81 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
       // 与 live 同口径：仅 Block 拦截流式片段；Review 灰区放行。
       if (!moderation || !['PASS', 'REVIEW'].includes(moderation.decision)) return false;
     }
+    if (memoryStamp.v41) await contextPack[VERIFY_OUTBOUND]?.();
     if (ctx.timings.first_text === undefined) ctx.timings.first_text = Date.now() - ctx.startedAt;
     textSequence += 1;
     ctx.emittedTexts.push(visibleFragment);
+    assertTurnCharacter(store, account, call, ctx);
     emit('call.turn.text', { turn_id: turn.turn_id, sequence: textSequence, text: visibleFragment });
     const ttsText = truncateForTts(sanitizeTtsText(visibleFragment));
     if (ttsText) ctx.speech.speakSentence(ttsText); // 流水线：合成入队即返回，不阻塞下一句
     return true;
   };
-  let modelReply;
-  const personaStream = createPersonaStreamGuard(contextPack.character, onFragment, { userText: asrResult.text });
-  try {
-    modelReply = deps.normalizeUnpromptedSelfIntro(
-      await deps.streamingReplyGenerator.generateStream(asrResult.text, contextPack, personaStream.push, signal),
-      asrResult.text,
-      contextPack.character?.name
-    );
-    await personaStream.finish(modelReply.reply_text);
-  } catch (error) {
-    if (signal?.aborted || error?.code === 'QWEN_STREAM_INTERCEPTED') throw error;
-    const personaViolation = error?.code === 'OOC_STREAM_REPAIR_REQUIRED';
-    // Already spoken prefixes cannot be retracted: do not regenerate the whole
-    // answer after partial playback. Identity violations get a safe continuation.
-    if (ctx.emittedTexts.length > 0) {
-      if (personaViolation) {
-        const fallback = oocFallback({}, error.oocCode);
-        if (await onFragment(fallback.reply_text) === false) throw Object.assign(new Error('兜底续句未通过输出审核'), { code: 'QWEN_STREAM_INTERCEPTED' });
-        modelReply = { ...fallback, reply_text: ctx.emittedTexts.join('') };
+  const generate = async (signal, beforeSpeech) => {
+    const deliver = beforeSpeech ? async fragment => {
+      await beforeSpeech();
+      if (signal.aborted && !ctx.speech) throw abortError();
+      return onFragment(fragment);
+    } : onFragment;
+    let modelReply;
+    const personaStream = createPersonaStreamGuard(contextPack.character, deliver, { userText: asrResult.text });
+    try {
+      modelReply = deps.normalizeUnpromptedSelfIntro(
+        await deps.streamingReplyGenerator.generateStream(asrResult.text, contextPack, personaStream.push, signal),
+        asrResult.text,
+        contextPack.character?.name
+      );
+      await personaStream.finish(modelReply.reply_text);
+    } catch (error) {
+      if (signal?.aborted || ['MEMORY_CONTEXT_CHANGED', 'CHAT_DATA_SCOPE', 'CHARACTER_SCOPE_CHANGED', 'SHARED_CONTEXT_CHANGED', 'QWEN_STREAM_INTERCEPTED'].includes(error?.code)) throw error;
+      const personaViolation = error?.code === 'OOC_STREAM_REPAIR_REQUIRED';
+      // Already spoken prefixes cannot be retracted: do not regenerate the whole
+      // answer after partial playback. Identity violations get a safe continuation.
+      if (ctx.emittedTexts.length > 0) {
+        if (personaViolation) {
+          const fallback = oocFallback({}, error.oocCode);
+          if (await deliver(fallback.reply_text) === false) throw Object.assign(new Error('兜底续句未通过输出审核'), { code: 'QWEN_STREAM_INTERCEPTED' });
+          modelReply = { ...fallback, reply_text: ctx.emittedTexts.join('') };
+        } else {
+          throw error;
+        }
+      } else if (personaViolation || typeof deps.replyGenerator === 'function') {
+        await store.verifyTurnContext?.();
+        if (signal?.aborted) throw abortError();
+        let fallbackReply = personaViolation ? { reply_text: '', ai_generated: true }
+          : deps.normalizeUnpromptedSelfIntro(await deps.replyGenerator(asrResult.text, contextPack), asrResult.text, contextPack.character?.name);
+        fallbackReply = await guardPersonaReply(fallbackReply, {
+          text: asrResult.text, contextPack, replyGenerator: deps.replyGenerator,
+          violationCode: personaViolation ? error.oocCode : null,
+          normalize: (reply) => deps.normalizeUnpromptedSelfIntro(reply, asrResult.text, contextPack.character?.name)
+        });
+        if (assessModelOutputAuthority(fallbackReply.reply_text)) throw Object.assign(new Error('降级终稿未通过输出门禁'), { code: 'MODEL_CLAIMED_AUTHORITY' });
+        for (const sentence of splitSentences(fallbackReply.reply_text)) {
+          if (await deliver(sentence) === false) throw Object.assign(new Error('降级回复未通过审核'), { code: 'QWEN_STREAM_INTERCEPTED' });
+        }
+        modelReply = fallbackReply;
       } else {
         throw error;
       }
-    } else if (personaViolation || typeof deps.replyGenerator === 'function') {
-      let fallbackReply = personaViolation ? { reply_text: '', ai_generated: true }
-        : deps.normalizeUnpromptedSelfIntro(await deps.replyGenerator(asrResult.text, contextPack), asrResult.text, contextPack.character?.name);
-      fallbackReply = await guardPersonaReply(fallbackReply, {
-        text: asrResult.text, contextPack, replyGenerator: deps.replyGenerator,
-        violationCode: personaViolation ? error.oocCode : null,
-        normalize: (reply) => deps.normalizeUnpromptedSelfIntro(reply, asrResult.text, contextPack.character?.name)
-      });
-      if (assessModelOutputAuthority(fallbackReply.reply_text)) throw Object.assign(new Error('降级终稿未通过输出门禁'), { code: 'MODEL_CLAIMED_AUTHORITY' });
-      for (const sentence of splitSentences(fallbackReply.reply_text)) {
-        if (await onFragment(sentence) === false) throw Object.assign(new Error('降级回复未通过审核'), { code: 'QWEN_STREAM_INTERCEPTED' });
-      }
-      modelReply = fallbackReply;
-    } else {
-      throw error;
     }
+    return modelReply;
+  };
+  const deadlines = [conversation.retention_expires_at, contextPack.conversation_summary?.retention_expires_at,
+    ...(contextPack.automatic_assets || []).map(a => a.valid_until),
+    ...(contextPack.confirmed_assets || []).map(a => a.valid_until)].filter(Boolean).map(Date.parse);
+  if (store.runMemoryProvider) {
+    // 等待模型时可能挂断。ASR 已完成，随首阶段业务快照一并记账。
+    call.asr_seconds_used += ctx.asrSeconds;
+    ctx.asrSeconds = 0;
   }
+  const modelReply = await dispatchCallModel(store, ctx, {
+    reservation: ctx.usageReservation, conversationId: call.conversation_id, sourceId: userMessage.message_id,
+    callTurnId: turn.turn_id, expiresAt: deadlines.length ? Math.min(...deadlines) : null
+  }, signal, beginSpeech, generate);
   // 终稿复核：片段全过不代表拼接终稿安全（跨片段可能拼出新表述）。
+  assertTurnCharacter(store, account, call, ctx);
   const finalText = modelReply.reply_text;
+  if (memoryStamp.v41) await contextPack[VERIFY_OUTBOUND]?.();
   const replaced = assessModelOutputAuthority(finalText);
   const assistantMessage = buildAssistantMessage(deps, store, account, conversation, {
     message_id: ctx.assistantMessageId,
@@ -307,15 +396,16 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
     model_version: replaced ? 'stream-gate-v1' : modelReply.model_version,
     ai_generated: replaced ? false : modelReply.ai_generated !== false
   }, call);
+  assistantMessage.shared_dependencies=contextPack.shared_dependencies||[];
+  if (memoryStamp.v41) assistantMessage.retention_expires_at=userMessage.retention_expires_at;
   store.messages.set(assistantMessage.message_id, assistantMessage);
+  assistantMessage.shared_dependencies=ctx.sharedContext?.shared_dependencies||[];
   ctx.partialPersisted = true;
-  if (!replaced && typeof deps.recordAutomaticMemory === 'function') {
-    deps.recordAutomaticMemory(store, account, conversation, userMessage);
-  }
   // 来源落库（通道三：通话）：与文字/SSE 同一份注入快照语义；安全替换路径
   // （replaced=true）不是模型正常产物，不记引用。deps 未注入时静默跳过。
-  if (!replaced && typeof deps.recordMessageMemoryRefs === 'function' && Array.isArray(contextPack.memory_refs) && contextPack.memory_refs.length > 0) {
-    deps.recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs: contextPack.memory_refs });
+  const refs = replaced ? [] : replyMemoryRefs(contextPack, modelReply);
+  if (refs.length && typeof deps.recordMessageMemoryRefs === 'function') {
+    deps.recordMessageMemoryRefs({ store, account, conversation, message: assistantMessage, refs });
   }
   if (replaced) {
     textSequence += 1;
@@ -333,12 +423,55 @@ async function runCallTurn(deps, { store, account, call, turn, emit, signal }, c
   }
   const usage = usageCommit(modelReply);
   const settled = await ctx.speech.settle();
+  assertTurnCharacter(store, account, call, ctx);
   settleTurnSafely(store, call, turn, { state: 'COMPLETED', asrSeconds: ctx.asrSeconds, ttsSeconds: settled.committedSeconds, now: now() });
+  if (turn.state === 'COMPLETED' && !replaced && !signal?.aborted) {
+    markEffectiveChatTurn(userMessage, assistantMessage);
+    if (deps.finishMemoryTurn) deps.finishMemoryTurn(store, account, conversation, userMessage, assistantMessage, memoryStamp, contextPack);
+    else if (assistantMessage.ai_generated) deps.recordAutomaticMemory?.(store, account, conversation, userMessage);
+  }
   emit('call.turn.completed', {
     turn_id: turn.turn_id, user_message_id: turn.user_message_id, assistant_message_id: assistantMessage.message_id,
     tts_job_id: settled.job?.job_id ?? null, usage: usage ?? null, tts_degraded: Boolean(settled.job?.failure_code),
     timings_ms: { ...ctx.timings, total: Date.now() - ctx.startedAt }
   });
+}
+
+// 首句前只等待模型。第一段回调在此暂停读取，直到重新取得账户锁并验证
+// 最新会话。此后仍按句审核和合成，避免把首音推迟到整段模型输出结束。
+async function dispatchCallModel(store, ctx, input, signal, beginSpeech, generate) {
+  if (!store.runMemoryProvider) {
+    await beginSpeech();
+    return generate(signal);
+  }
+  const first = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const cancel = new AbortController();
+  const providerSignal = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
+  let work;
+  ctx.dispatchPending = true;
+  try {
+    await store.runMemoryProvider(input, async () => {
+      if (providerSignal.aborted) return;
+      work = generate(providerSignal, () => {
+        first.resolve();
+        return resume.promise;
+      }).then(value => ({ value }), error => ({ error }));
+      // 供应商可能在首句前失败，或只返回终稿。两种情况也必须重载后才结算。
+      await Promise.race([first.promise, work]);
+    });
+    await beginSpeech();
+    resume.resolve();
+    const outcome = await work;
+    if (providerSignal.aborted) throw abortError();
+    if ('error' in outcome) throw outcome.error;
+    return outcome.value;
+  } catch (error) {
+    cancel.abort();
+    resume.resolve();
+    await work;
+    throw error;
+  }
 }
 
 // 固定文案回合（安全态/INPUT BLOCK）：字幕+朗读+COMPLETED，不进 LLM 与日额度。
@@ -351,15 +484,27 @@ async function speakFixedReply(deps, { store, account, call, turn, emit, signal,
   emit('call.turn.text', { turn_id: turn.turn_id, sequence: 1, text });
   const assistantMessage = buildAssistantMessage(deps, store, account, ctx.conversation, { message_id: ctx.assistantMessageId, text, provider, model_version, ai_generated: false }, call);
   store.messages.set(assistantMessage.message_id, assistantMessage);
+  assistantMessage.shared_dependencies=ctx.sharedContext?.shared_dependencies||[];
   ctx.partialPersisted = true;
   ctx.speech.speakSentence(truncateForTts(sanitizeTtsText(text)));
   const settled = await ctx.speech.settle();
+  assertTurnCharacter(store, account, call, ctx);
   settleTurnSafely(store, call, turn, { state: 'COMPLETED', asrSeconds: ctx.asrSeconds, ttsSeconds: settled.committedSeconds, now: new Date() });
   emit('call.turn.completed', { turn_id: turn.turn_id, user_message_id: turn.user_message_id, assistant_message_id: assistantMessage.message_id, tts_job_id: settled.job?.job_id ?? null, usage: null, tts_degraded: Boolean(settled.job?.failure_code) });
 }
 
 // 打断时的部分回复落库：已过审已播出的片段拼接为终稿（裁决 3）。
+function assertTurnCharacter(store, account, call, ctx) {
+  ctx.sharedContext?.[VERIFY_LOCAL]?.();
+  assertPrivateSharedContext(store,account,store.conversations.get(call.conversation_id),ctx.sharedContext);
+  const character = store.characters.get(call.character_id);
+  if (!character || character.account_id !== account.account_id || character.status !== 'ACTIVE' || character.deleted_at || character.version !== ctx.characterVersion) {
+    throw Object.assign(new Error('角色已更新，通话回复已停止'), { code: 'CHARACTER_SCOPE_CHANGED' });
+  }
+}
+
 function persistPartialReply(deps, store, account, call, turn, ctx) {
+  try{assertTurnCharacter(store,account,call,ctx);}catch{return;}
   if (ctx.partialPersisted) return;
   const text = ctx.emittedTexts.join('');
   if (!text) {
@@ -373,6 +518,7 @@ function persistPartialReply(deps, store, account, call, turn, ctx) {
     ai_generated: true
   }, call);
   store.messages.set(assistantMessage.message_id, assistantMessage);
+  assistantMessage.shared_dependencies=ctx.sharedContext?.shared_dependencies||[];
   ctx.partialPersisted = true;
 }
 
@@ -394,7 +540,7 @@ async function closeAsrJob(deps, store, ctx, failureCode) {
 // 与 signal 检查向上传播，队列自身不抛）。speakSentence 只入队立即返回：第 N+1
 // 句的合成与第 N 句的播放/LLM 流水线重叠，消除句间空拍（卡顿根因）。
 // settle 幂等：会先等合成队列排空再落资产与结算。
-function createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId, turnId, moodRecord, onFirstAudio = null }) {
+function createSpeechChannel(deps, { store, account, call, emit, signal, assistantMessageId, turnId, moodRecord, sharedContext=null, onFirstAudio = null }) {
   if (typeof deps.ttsGenerator !== 'function') {
     return { notePolicyVersion() {}, speakSentence() {}, async settle() { return { job: null, committedSeconds: 0 }; } };
   }
@@ -403,6 +549,11 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
   const baseEmotion = resolveEmotion(moodRecord?.mood_code);
   const character = store.characters.get(call.character_id);
   const worldState = character ? deps.publicWorldState(deps.currentWorldState(store, account, character)) : null;
+  const speechScope = { characterVersion: character?.version, sharedContext };
+  const scopeValid = () => {
+    try { assertTurnCharacter(store, account, call, speechScope); return true; }
+    catch { failureCode = 'CHARACTER_SCOPE_CHANGED'; return false; }
+  };
   const spokenTexts = [];
   const aggregateChunks = [];
   let job = null;
@@ -438,6 +589,7 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
   };
   const synthesizeOne = async (ttsText) => {
     if (signal?.aborted) return;
+    if (!scopeValid()) return;
     if (failureCode) return; // 已降级纯文字：后续句子不再合成
     const currentJob = ensureJob();
     const sessionId = `${currentJob.job_id}_${spokenTexts.length + 1}`;
@@ -450,6 +602,7 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
     let batchTimer = null;
     const flushBatch = () => {
       if (batchTimer) { clearTimeout(batchTimer); batchTimer = null; }
+      if (!scopeValid()) { batch = []; batchBytes = 0; return; }
       if (!batch.length) return;
       const payload = Buffer.concat(batch);
       batch = [];
@@ -510,13 +663,17 @@ function createSpeechChannel(deps, { store, account, call, emit, signal, assista
       job.tts_text = spokenTexts.join('');
       job.provider_request_id = providerRequestId;
       try {
-        if (byteLength > 0) {
+        if (scopeValid() && byteLength > 0) {
           const assetId = store.next('med');
           const bytes = Buffer.concat(aggregateChunks);
           const persisted = await deps.mediaStore.putAudio({ assetId, jobId: job.job_id, bytes, mimeType: 'audio/mpeg' });
+          if (!scopeValid()) {
+            if (deps.mediaStore.deleteAsset) await deps.mediaStore.deleteAsset(persisted.objectKey);
+            throw Object.assign(new Error('角色已更新'), { code: 'CHARACTER_SCOPE_CHANGED' });
+          }
           const asset = {
             asset_id: assetId, account_id: account.account_id, character_id: call.character_id, job_id: job.job_id, type: 'TTS_AUDIO', state: 'AVAILABLE',
-            media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey,
+            media_type: 'AUDIO', mime_type: persisted.mimeType, byte_length: persisted.byteLength, checksum: persisted.checksum, object_key: persisted.objectKey, object_version: persisted.objectVersion ?? null,
             provider: 'tencent-tts', provider_request_id: providerRequestId, ai_generated: true, aigc_mark_version: AIGC_MARK_VERSION_AUDIO, created_at: new Date().toISOString(), deleted_at: null
           };
           store.mediaAssets.set(assetId, asset);

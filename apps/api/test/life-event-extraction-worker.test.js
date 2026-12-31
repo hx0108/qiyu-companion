@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DevelopmentStore } = require('../src/domain/store');
+const { bindRetentionClock, retentionExpired } = require('../src/domain/memory-validity');
 const {
   LIFE_EVENT_EXTRACTION_PROMPT_VERSION, MAX_LIFE_EVENT_JOB_ATTEMPTS, MAX_PROCESSING_PER_ACCOUNT,
   enqueueLifeEventExtraction, runNextLifeEventExtractionJob, startLifeEventExtractionWorker
@@ -123,6 +124,72 @@ test('extraction-worker: 模型调用在途期间消息被删 → 提交时丢�
   assert.equal([...store.candidates.values()].filter((item) => item.type === 'life_event').length, 0);
 });
 
+for (const kind of ['message', 'conversation']) {
+  for (const stage of ['before', 'inflight', 'retry']) {
+    test(`event extraction discards expired ${kind} at ${stage} despite slow application clock`, async t => {
+      const store = seededStore();
+      const source = kind === 'message' ? store.messages.get('msg_1') : store.conversations.get('conv_1');
+      const job = enqueue(store);
+      const start = Date.parse(job.created_at);
+      const end = start + 60_000;
+      source.retention_expires_at = new Date(end).toISOString();
+      const pool = {};
+      bindRetentionClock(store, pool, start);
+      t.mock.method(Date, 'now', () => start);
+      let calls = 0;
+      const extractionGenerator = async () => {
+        calls++;
+        if (stage === 'retry' && calls === 1) throw new Error('synthetic retry');
+        if (stage === 'inflight') bindRetentionClock(store, pool, end);
+        return { candidates: [GOOD_CANDIDATE] };
+      };
+      const run = time => runNextLifeEventExtractionJob({store, extractionGenerator, now:new Date(time)});
+      if (stage === 'retry') assert.equal((await run(start)).state, 'RETRY_SCHEDULED');
+      if (stage !== 'inflight') bindRetentionClock(store, pool, end);
+      const result = await run(start + 3000);
+      assert.deepEqual([calls, result.state, store.candidates.size], [stage === 'before' ? 0 : 1, 'CANCELLED', 0]);
+      assert.equal(store.lifeEventExtractionJobs.get(job.job_id).state, 'CANCELLED');
+    });
+  }
+  test(`an observed ${kind} deadline cannot dispatch an event after a 1ms rollback`, async t => {
+    const store = seededStore();
+    const job = enqueue(store);
+    const source = kind === 'message' ? store.messages.get('msg_1') : store.conversations.get('conv_1');
+    const end = Date.parse(job.created_at) + 60_000;
+    source.retention_expires_at = new Date(end).toISOString();
+    assert.equal(retentionExpired(source, end), true);
+    t.mock.method(Date, 'now', () => end - 1);
+    let calls = 0;
+    const result = await runNextLifeEventExtractionJob({ store, now: new Date(end - 1),
+      extractionGenerator: async () => { calls++; return { candidates: [GOOD_CANDIDATE] }; } });
+    assert.deepEqual([calls, result.state, store.candidates.size], [0, 'CANCELLED', 0]);
+  });
+}
+
+for (const expired of [true, false]) {
+  test(`Qwen retry checks source again after HTTP 503 (expired=${expired})`, async () => {
+    const store = seededStore();
+    const job = enqueue(store);
+    const end = Date.parse(job.created_at) + 60_000;
+    const source = store.conversations.get('conv_1');
+    source.retention_expires_at = new Date(end).toISOString();
+    const { createQwenLifeEventExtractor } = require('../src/providers/qwen-adapter');
+    let calls = 0;
+    const extractionGenerator = createQwenLifeEventExtractor({ QIYU_LLM_PROVIDER: 'qwen', QWEN_API_KEY: 'offline' }, {
+      fetchImpl: async () => {
+        if (++calls === 1) {
+          if (expired) assert.equal(retentionExpired(source, end), true);
+          return new Response(null, {status:503});
+        }
+        return Response.json({choices:[{message:{content:JSON.stringify({candidates:[GOOD_CANDIDATE]})}}]});
+      }
+    });
+    const result = await runNextLifeEventExtractionJob({store, extractionGenerator});
+    assert.deepEqual([calls, result.state, store.candidates.size],
+      expired ? [1, 'CANCELLED', 0] : [2, 'COMPLETED', 1]);
+  });
+}
+
 test('extraction-worker: 单账户 PROCESSING 并发上限——超限任务不被认领', async () => {
   const store = seededStore();
   // 手工占满该账户的 PROCESSING 名额
@@ -145,5 +212,6 @@ test('extraction-worker: startWorker 定时器 unref 且可停止', async () => 
   const worker = startLifeEventExtractionWorker(store, generatorWith([]), { intervalMs: 10 });
   await new Promise((resolve) => setTimeout(resolve, 30));
   worker.stop();
-  assert.equal(LIFE_EVENT_EXTRACTION_PROMPT_VERSION, 'life-event-extraction.v1');
+  assert.equal(LIFE_EVENT_EXTRACTION_PROMPT_VERSION, 'life-event-extraction.v2');
+  assert.equal(LIFE_EVENT_EXTRACTION_PROMPT_VERSION, require('../src/providers/qwen-adapter').LIFE_EVENT_EXTRACTION_PROMPT_VERSION);
 });

@@ -282,7 +282,10 @@ export class RealtimePcmPlayer {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (let index = 0; index < data.length; index += 1) data[index] = view.getInt16(index * 2, true) / 32768;
     const source = this.context.createBufferSource(); source.buffer = buffer; source.connect(this.context.destination);
-    const when = Math.max(this.context.currentTime + 0.015, this.nextStart);
+    const now = this.context.currentTime;
+    // Build 120 ms of scheduling headroom at startup or after the queue runs dry.
+    // Once playback is queued, append at the exact end of the preceding chunk.
+    const when = this.nextStart > now ? this.nextStart : now + 0.12;
     source.onended = () => this.sources.delete(source); this.sources.add(source); source.start(when);
     this.nextStart = when + buffer.duration;
     return when;

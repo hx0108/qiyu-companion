@@ -142,3 +142,26 @@ test('cancel before first audio returns the entire reserved quota', async (t) =>
   const failure = response.catch((error) => error); await startPromise; controller.abort(); await failure; await settlePromise;
   assert.equal(committed, 0); assert.equal(releases, 1);
 });
+
+test('archive and restore while TTS is running suppresses late audio and asset publication', async (t) => {
+  const { DevelopmentStore } = require('../src/domain/store');
+  const store = new DevelopmentStore();
+  let started, finish;
+  const entered = new Promise(resolve => { started = resolve; });
+  const barrier = new Promise(resolve => { finish = resolve; });
+  const { base, message } = await source(t, { store, ttsGenerator: async ({ onAudioSegment }) => {
+    started(); await barrier;
+    onAudioSegment(Buffer.from('late'));
+    return { asset: { bytes: Buffer.from('late'), mimeType: 'audio/mpeg' }, providerRequestId: 'late' };
+  } });
+  const pending = streamRequest(base, message);
+  await entered;
+  const character = [...store.characters.values()][0];
+  character.status = 'ARCHIVED'; character.version++;
+  character.status = 'ACTIVE'; character.version++;
+  finish();
+  const events = await (await pending).text();
+  assert.match(events, /CHARACTER_SCOPE_CHANGED/);
+  assert.doesNotMatch(events, /event: tts.audio/);
+  assert.equal(store.mediaAssets.size, 0);
+});

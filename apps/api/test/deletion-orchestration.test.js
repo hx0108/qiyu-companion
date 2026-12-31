@@ -35,6 +35,8 @@ function closingAccountFixture(store) {
 test('注销清理把全部数据域推进到 COMPLETED：行删除、对象删除、账户 CLOSED、回执完整', async () => {
   const store = new DevelopmentStore();
   const { account, deletionJob } = closingAccountFixture(store);
+  store.companionShareGrants ??= new Map();
+  store.companionShareGrants.set('share_1', {grant_id:'share_1',account_id:account.account_id});
   const deletedKeys = [];
   const mediaStore = { async deleteAsset(key) { deletedKeys.push(`media:${key}`); } };
   const imageStore = { async deleteAsset(key) { deletedKeys.push(`image:${key}`); } };
@@ -52,6 +54,8 @@ test('注销清理把全部数据域推进到 COMPLETED：行删除、对象删�
   assert.ok(deletionJob.backup_deadline, '备份截止期必须写入');
   assert.equal(deletionJob.receipt_version, 'qiyu-deletion-receipt-v1');
   const receipt = deletionReceipt(store, deletionJob);
+  assert.equal(store.companionShareGrants.has('share_1'),false);
+  assert.equal(receipt.targets.find(target=>target.target_type==='COMPANION_SHARE_GRANTS')?.state,'COMPLETED','共享授权必须有可重放的专项删除回执');
   assert.equal(receipt.failed_targets, 0);
   assert.equal(receipt.completed_targets, receipt.targets.length);
   assert.ok(receipt.targets.length >= 8);
@@ -109,6 +113,23 @@ test('恢复演练：未完成账本不重放（备份不得预知未生效的�
   assert.equal(report.applied_count, 0);
   assert.equal(report.skipped[0].reason, 'NOT_COMPLETED_IN_LEDGER');
   assert.equal(target.messages.has('msg_1'), true);
+});
+
+test('恢复注销前备份时清理共享授权并重建专项回执，重复重放不重复登记', async () => {
+  const store = new DevelopmentStore();
+  const account = store.account('acct_dev_alice');
+  store.companionShareGrants ??= new Map();
+  store.companionShareGrants.set('restored_share', {grant_id:'restored_share',account_id:account.account_id});
+  const job = {deletion_job_id:'external_account_deletion',account_id:account.account_id,scope:'ACCOUNT',state:'COMPLETED'};
+  const options = {ledgerJobs:[job],openAccount:(_id,operation)=>operation(store,account),apply:true};
+  const first = await replayDeletionLedger(options);
+  assert.equal(first.applied_count,1);
+  assert.equal(store.companionShareGrants.has('restored_share'),false);
+  const receipt = deletionReceipt(store,store.deletionJobs.get(job.deletion_job_id));
+  assert.equal(receipt.targets.find(item=>item.target_type==='COMPANION_SHARE_GRANTS')?.state,'COMPLETED');
+  const count = store.deletionTargets.size;
+  await replayDeletionLedger(options);
+  assert.equal(store.deletionTargets.size,count);
 });
 
 test('会话删除账本在请求内如实登记为完成；重放会话删除幂等', async () => {

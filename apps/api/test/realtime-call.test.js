@@ -24,6 +24,114 @@ const transcript = { type: 'transcript', role: 'user', final: true, text: '你�
 const sentence = { type: 'sentence-start', text: '你好呀。', questionId: 'q1', replyId: 'r1', segmentId: 's1' };
 const audio = { type: 'audio', bytes: Buffer.alloc(480), sampleRate: 24000, format: 'pcm_s16le', replyId: 'r1', segmentId: 's1' };
 
+test('native history discards an incomplete pair and never splices two calls or two source ids', () => {
+  const recent_context = [
+    { actor: 'USER', text: '被遗漏的问题' },
+    { actor: 'USER', text: '甲'.repeat(2001) },
+    { actor: 'ASSISTANT', text: '不能错配给上一条' },
+    { actor: 'USER', text: '甲通话', call_session_id: 'a' },
+    { actor: 'ASSISTANT', text: '乙通话', call_session_id: 'b' },
+    { actor: 'USER', message_id: 'm1', text: '甲问题', memory_turn: { source_id: 'm1', completed: true } },
+    { actor: 'USER', message_id: 'm2', text: '乙问题', memory_turn: { source_id: 'm2', completed: true } },
+    { actor: 'ASSISTANT', text: '甲的回复', memory_turn: { source_id: 'm1', completed: true } }
+  ];
+  const mapped = providerSessionContext({ recent_context });
+  assert.deepEqual(mapped.context, [{ role: 'user', text: '甲问题' }, { role: 'assistant', text: '甲的回复' }]);
+  assert.deepEqual(mapped.sourceSelection.recentIndices, [5, 7]);
+});
+
+test('mismatched PCM question cannot borrow a valid reply and segment when speech-start is absent', async () => {
+  const f = fixture(); await new Promise(setImmediate);
+  await f.send(transcript); await f.send(sentence);
+  await f.send({ ...audio, questionId: 'different' });
+  assert.equal(f.events.some(entry => entry.event === 'realtime.audio'), false);
+  assert.equal(f.item.closed, true);
+  await f.connection;
+});
+
+test('revocation notification stops pending moderation and ignores all subsequent provider events', async () => {
+  const f = fixture(); await new Promise(setImmediate);
+  await f.send(transcript);
+  const audit = Promise.withResolvers();
+  const transact = f.registry.transact;
+  f.registry.transact = async (...args) => {
+    if (args[1] === 'output') await audit.promise;
+    return transact(...args);
+  };
+  const pending = f.send(sentence);
+  await new Promise(setImmediate);
+  await f.registry.invalidate('bob');
+  assert.equal(f.item.closed, false);
+  const closing = f.registry.invalidate('alice');
+  assert.equal(f.sockets[0].closed, true);
+  audit.resolve();
+  await Promise.all([pending, closing, f.connection]);
+  await f.send({ type: 'speech-start', questionId: 'late' });
+  await f.send(audio);
+  assert.equal(f.events.at(-1).data.reason, 'REALTIME_CONTEXT_CHANGED');
+  assert.equal(f.events.some(entry => ['realtime.text', 'realtime.audio', 'realtime.speech-start'].includes(entry.event)), false);
+  assert.equal(f.actions.filter(action => action === 'settle').length, 1);
+  assert.equal(f.item.pendingBytes, 0);
+});
+
+test('an injected automatic memory expiring during a native call closes the session before further audio', async () => {
+  let now = 1000;
+  const f = fixture({ now: () => now });
+  await new Promise(setImmediate);
+  f.item.memoryValidUntil = 1100;
+  now = 1100;
+  await assert.rejects(f.registry.audio(f.item, 0, Buffer.alloc(3200)), { code: 'REALTIME_CONTEXT_CHANGED' });
+  await f.connection;
+  assert.equal(f.item.closed, true);
+  assert.equal(f.sockets[0].inputs.length, 0);
+});
+
+for (const direction of ['upload', 'playback', 'awaiting authorization', 'database ahead']) {
+  test(`native rollback cannot extend bound memory during ${direction}`, async t => {
+    const { bindRealtimeSources } = require('../src/domain/realtime-sources');
+    const { bindAssetClock } = require('../src/domain/memory-validity');
+    const start = Date.parse('2026-12-25T12:00:00.000Z');
+    let wall = start, tick = 2000;
+    t.mock.method(Date, 'now', () => wall);
+    t.mock.method(performance, 'now', () => tick);
+    const terminal = t.mock.method(console, 'info', () => {});
+    const f = fixture();
+    t.after(() => f.registry.close(f.item));
+    await new Promise(setImmediate);
+    const row = { version: 1, valid_until: new Date(start + 1500).toISOString() };
+    const ahead = direction === 'database ahead' ? 1000 : 0;
+    if (ahead) bindAssetClock(row, { observed_at: new Date(start + ahead), started: true });
+    bindRealtimeSources({ assets: new Map([['a', row]]), conversations: new Map() }, f.item,
+      { assets: [{ asset_id: 'a', version: 1 }], events: [], bridge: [], recentIndices: [] });
+    if (direction === 'playback') { await f.send(transcript); await f.send(sentence); }
+    wall -= 2000;
+    tick += 1499 - ahead;
+    await f.registry.audio(f.item, 0, Buffer.alloc(3200));
+    assert.equal(f.sockets[0].inputs.length, 1);
+    if (direction === 'awaiting authorization') {
+      const transact = f.registry.transact;
+      f.item.accessSnapshot = {};
+      f.registry.transact = async (...args) => {
+        await transact(...args);
+        if (args[1] === 'check') tick++;
+      };
+    } else tick++;
+    if (direction === 'playback') {
+      await f.send(audio);
+      assert.equal(f.events.some(e => e.event === 'realtime.audio'), false);
+    } else {
+      await assert.rejects(f.registry.audio(f.item, 1, Buffer.alloc(3200)), { code: 'REALTIME_CONTEXT_CHANGED' });
+    }
+    assert.equal(f.item.closed, true);
+    assert.equal(f.events.at(-1).data.reason, 'REALTIME_CONTEXT_CHANGED');
+    assert.equal(f.sockets[0].inputs.length, 1);
+    assert.equal(f.actions.filter(a => a === 'settle').length, 1);
+    assert.equal(terminal.mock.callCount(), 1);
+    assert.equal(JSON.parse(terminal.mock.calls[0].arguments[0]).duration_ms, 1500 - ahead);
+    await f.connection;
+  });
+}
+
 test('native registry passes normalized saved character gender to the provider', async () => {
   for (const [character, expected] of [
     [{ persona: { gender: 'male' } }, 'MALE'],
@@ -51,6 +159,48 @@ test('unconfirmed ASR releases a silent turn and preserves the same connection f
   assert.equal(f.events.filter(e => e.event === 'realtime.audio').length, 1);
   assert.equal(f.actions.filter(action => action === 'interrupt').length, 1);
   await f.registry.close(f.item); await f.connection;
+});
+
+test('late transcripts cannot reopen an unconfirmed or already completed question', async () => {
+  const f = fixture(); await new Promise(setImmediate);
+  await f.send({ type: 'speech-start', questionId: 'empty' });
+  await f.send({ type: 'speech-end', questionId: 'empty', empty: true, reason: 'ASR_UNCONFIRMED' });
+  await f.send({ ...transcript, questionId: 'empty' });
+  assert.equal(f.actions.includes('input'), false);
+  await f.send({ type: 'speech-start', questionId: 'q1' });
+  await f.send(transcript); await f.send(sentence); await f.send({ ...audio, questionId: 'q1' });
+  await f.send({ type: 'sentence-end', questionId: 'q1', replyId: 'r1', segmentId: 's1' });
+  await f.send({ type: 'response-complete', questionId: 'q1', replyId: 'r1' });
+  await f.send(transcript);
+  assert.equal(f.actions.filter(action => action === 'input').length, 1);
+  assert.equal(f.item.completedRounds, 1);
+  await f.registry.close(f.item); await f.connection;
+});
+
+test('lost revocation channel interrupts the client before settlement and waits for the committed reservation', async () => {
+  const f = fixture(); await new Promise(setImmediate);
+  await f.send(transcript); await f.send(sentence); await f.send(audio);
+  await f.send({ type: 'sentence-end', replyId: 'r1', segmentId: 's1' });
+  const write = Promise.withResolvers(), entered = Promise.withResolvers();
+  const order = [];
+  f.registry.transact = async (item, action) => {
+    if (action === 'complete') {
+      entered.resolve();
+      await write.promise;
+      order.push('committed');
+    }
+    if (action === 'settle') order.push('settled');
+  };
+  const done = f.send({ type: 'response-complete', questionId: 'q1', replyId: 'r1' });
+  await entered.promise;
+  const invalidated = f.registry.invalidate();
+  const stopped = f.events.at(-1).event;
+  write.resolve();
+  await Promise.all([done, invalidated, f.connection]);
+  assert.equal(stopped, 'realtime.interrupt');
+  assert.deepEqual(order, ['committed', 'settled']);
+  assert.equal(f.events.at(-1).data.reason, 'REALTIME_CONTEXT_CHANGED');
+  assert.equal(f.events.some(entry => entry.event === 'realtime.response-completed'), false);
 });
 
 test('terminal provider branch diagnostics use a fixed whitelist and survive queued close races', async (t) => {
@@ -127,6 +277,24 @@ test('abort during provider handshake closes late socket and no ready event leak
   const pending = registry.connect(item, (name) => events.push(name), controller.signal);
   await new Promise(setImmediate); controller.abort(); release(); await pending;
   assert.equal(socket.closed, true); assert.equal(events.includes('realtime.ready'), false);
+});
+
+test('source invalidation aborts an in-flight provider handshake before it can preload history', async () => {
+  const handshake = Promise.withResolvers(), events = [];
+  let signal;
+  const registry = new RealtimeCallRegistry({ provider: { createSession(options) {
+    signal = options.signal;
+    return handshake.promise;
+  } }, transact: async () => {} });
+  const item = registry.create({ accountId: 'a', conversationId: 'c', context: {}, reservation: {} });
+  const pending = registry.connect(item, event => events.push(event));
+  await new Promise(setImmediate);
+  await registry.invalidate('a');
+  const aborted = signal?.aborted;
+  handshake.resolve({ close() {} }); await pending;
+  assert.equal(aborted, true);
+  assert.equal(events.includes('realtime.ready'), false);
+  assert.equal(events.filter(event => event === 'realtime.closed').length, 1);
 });
 
 test('one concurrent native connection per account and hard expiry', async () => {

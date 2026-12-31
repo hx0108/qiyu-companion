@@ -1,5 +1,7 @@
 # 栖语 PostgreSQL 基础设施
 
+2026-12-30 国内邮箱站本地候选从已核对的 146 之后按[月卡迁移顺序](../../development/cn-membership/README.md)增量执行至 [150](migrations/150_cn_month_sales.sql)。150 新增协议快照与每日预占，旧订单不补造同意记录。不得用下方历史迁移范围判断现网版本。[验证与恢复记录](../../development/cn-membership/sales-review.md)仅针对隔离库。
+
 更新：2026-10-22。[当前状态](../../development/CURRENT_PRODUCT_STATUS.md)。当前迁移 001–069；069 为人格历史恢复持久化、来源约束与历史状态兼容修复。不得用旧迁移数量判断已具备最新恢复能力。
 
 这是生产持久化的本地、合成数据基础：PostgreSQL 16 + pgvector、版本化/软删除实体、RLS 第二道租户隔离，以及幂等、删除、Outbox 和追加式审计表。`age_decisions` 只保存最小判定、理由码、方法、交易引用、策略版本与时间边界；禁止保存证件图、人脸模板、生物样本、出生日期或供应商原始载荷。它不连接模型、年龄核验、支付或媒体供应商，也不包含任何真实密钥。
@@ -7,7 +9,7 @@
 ## 本地启动
 
 ```powershell
-cd C:\Users\ASUS\Desktop\AI社交\infra\postgres
+cd infra/postgres
 Copy-Item .env.example .env
 # 将 .env 中的 POSTGRES_PASSWORD 改为本地开发密码
 docker compose up -d

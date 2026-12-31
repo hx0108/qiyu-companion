@@ -1,0 +1,18 @@
+[
+  {"id":"dev-plan-direct","turns":["我准备启辰数据分析师面试","我完成了启辰数据分析师面试"],"signals":[["启辰数据分析师面试","PLANNED"],["启辰数据分析师面试","COMPLETED"]],"link":true},
+  {"id":"dev-pass-round","turns":["我在准备岚桥客服主管面试","我昨天通过了岚桥客服主管面试的一面"],"signals":[["岚桥客服主管面试","PLANNED"],["岚桥客服主管面试","IN_PROGRESS"]],"link":true},
+  {"id":"dev-offer","turns":["我最近在准备长屿产品运营面试","我拿到了长屿产品运营面试的录用通知"],"signals":[["长屿产品运营面试","PLANNED"],["长屿产品运营面试","COMPLETED"]],"link":true},
+  {"id":"dev-possessive","turns":["我计划参加冬禾设计岗面试","我的冬禾设计岗面试已经结束了"],"signals":[["冬禾设计岗面试","PLANNED"],["冬禾设计岗面试","COMPLETED"]],"link":true},
+  {"id":"dev-cancel","turns":["我准备南湾志愿者面试","我已经取消了南湾志愿者面试"],"signals":[["南湾志愿者面试","PLANNED"],["南湾志愿者面试","CANCELLED"]],"link":true},
+  {"id":"dev-start","turns":["我计划参加木棉杯编程比赛","我正在参加木棉杯编程比赛"],"signals":[["木棉杯编程比赛","PLANNED"],["木棉杯编程比赛","IN_PROGRESS"]],"link":true},
+  {"id":"dev-parallel-company","turns":["我准备青岑产品经理面试","我完成了海桐产品经理面试"],"signals":[["青岑产品经理面试","PLANNED"],["海桐产品经理面试","COMPLETED"]],"link":false},
+  {"id":"dev-parallel-role","turns":["我准备轻舟后端开发面试","我完成了轻舟数据工程面试"],"signals":[["轻舟后端开发面试","PLANNED"],["轻舟数据工程面试","COMPLETED"]],"link":false},
+  {"id":"dev-negation","turns":["我准备映山管培生面试","我没有完成映山管培生面试"],"signals":[["映山管培生面试","PLANNED"],null],"link":false},
+  {"id":"dev-third-party","turns":["我准备白榆测试岗面试","我朋友完成了白榆测试岗面试"],"signals":[["白榆测试岗面试","PLANNED"],null],"link":false},
+  {"id":"dev-counterfactual","turns":["我准备溪石教务岗面试","我完成了溪石教务岗面试的话就能休息"],"signals":[["溪石教务岗面试","PLANNED"],null],"link":false},
+  {"id":"dev-ambiguous-pronoun","turns":["我准备临江研究助理面试","我完成了这次面试"],"signals":[["临江研究助理面试","PLANNED"],null],"link":false},
+  {"id":"dev-refusing-to-attend","turns":["我准备延河行政岗面试","我准备不参加延河行政岗面试"],"signals":[["延河行政岗面试","PLANNED"],null],"link":false},
+  {"id":"dev-no-literal-source","turns":["我准备新原校招面试","我完成了新原校招面试"],"missingSourceAt":1,"signals":[["新原校招面试","PLANNED"],null],"link":false},
+  {"id":"dev-not-the-candidate","turns":["我准备给朋友模拟星野咨询面试","我完成了星野咨询面试"],"signals":[null,["星野咨询面试","COMPLETED"]],"link":false},
+  {"id":"dev-conditional-anchor","turns":["我准备沐桥编辑岗面试","我准备如果通过沐桥编辑岗面试"],"signals":[["沐桥编辑岗面试","PLANNED"],null],"link":false}
+]

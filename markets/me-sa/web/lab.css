@@ -1,0 +1,174 @@
+#app {background:#fff8ec}
+#app header {border-bottom:1px solid #7d66351a;background:#fffaf1;position:sticky;top:0;z-index:5}
+#app.welcome header {background:none;border:none}
+#app.welcome header,#app:is([data-view=browse],[data-view=preview]) header {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+#app.welcome header button,#app:is([data-view=browse],[data-view=preview]) header button {padding-inline:10px;overflow-wrap:anywhere}
+#app:is([data-view=browse],[data-view=preview]) header button:last-child {margin-inline-start:auto}
+.meet-brand:lang(ar) {letter-spacing:normal}
+.meet-brand {display:inline-flex;gap:7px;align-items:center;color:#005c58;letter-spacing:-.055em;font:bold 1.6rem/1 Georgia,serif;margin-inline:auto 0}
+:dir(ltr).welcome .meet-brand {margin-inline:0 auto}
+.sunrise {display:flex;align-items:center;justify-content:center;gap:8px;color:#a65626;margin-bottom:6px}
+.sunrise:before,.sunrise:after {content:"";width:28px;height:1px;background:linear-gradient(90deg,#c78a4e,transparent)}
+.sunrise:after {transform:scaleX(-1)}
+#app.welcome footer {padding-inline:4.5cqw}
+#app.welcome footer .primary {background:#fffaf1;color:#064c48;min-height:52px;margin-block:0;font-weight:600}
+#app.welcome footer .invite-link {color:white;text-decoration:underline;text-underline-offset:4px;text-shadow:0 1px 4px #321909}
+#app.welcome footer small {margin-top:0}
+#app:is([data-view=preview],[data-view=browse]) {background:#fcf9f2;color:#113934}
+#app:is([data-view=preview],[data-view=browse]) .panel {padding-inline:4.5cqw;margin-block:18px 0}
+.meet {overflow-wrap:anywhere}
+.meet .choices {justify-content:start;gap:6px}
+.meet .choices button {background:#fffefa;border-color:#ddd9c9;padding-inline:12px}
+#app[data-view=browse] .choices {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,max(5.3rem,28%)),1fr))}
+#app[data-view=browse] .choices button {padding-inline:6px;overflow-wrap:anywhere}
+.meet .choices button[aria-pressed=true] {background:#005a55;color:#fff}
+.meet-why {min-height:58px;display:flex;align-items:center}
+.meet-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,max(8rem,42%)),1fr));gap:10px;margin-bottom:14px}
+.meet-tile {position:relative;display:flex;align-items:end;text-align:start;background:#153c37;color:white;isolation:isolate;
+  border-radius:20px;overflow:hidden;padding:16px;min-height:clamp(148px,50cqw,205px);box-shadow:0 4px 12px #37190012}
+.meet-tile:first-child {grid-column:1/-1;min-height:clamp(134px,40cqw,175px)}
+.meet-tile .art,.meet-scene .art {position:absolute;inset:0;aspect-ratio:auto;border-radius:0;z-index:-2}
+.meet-tile:first-child .art:before,.meet-scene .art:before {background-position-y:52%}
+.meet-tile:after {content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(transparent 16%,#12161155 48%,#081916ed 100%)}
+.meet-info {display:block;margin-top:48px;text-shadow:0 1px 5px #201304}
+.meet-info strong {font-size:1.5rem;line-height:1.1}
+.meet-info span {font-size:.88rem}
+.meet-tile:not(:first-child) .meet-info span {display:block}
+.meet-info small {display:block;color:white;font-size:.97rem;line-height:1.37;margin-top:4px}
+.meet-arrow {position:absolute;inset-block-start:10px;inset-inline-end:10px;border:1px solid #fff8;
+  background:#14292477;display:grid;place-items:center;border-radius:100%;height:34px;width:34px;font:1.25rem/1 system-ui}
+.meet .link {display:block;margin:auto;text-decoration:underline;text-underline-offset:4px}
+.meet-scene {position:relative;isolation:isolate;aspect-ratio:1.86;overflow:hidden;border-radius:20px}
+.meet-person {display:flex;flex-wrap:wrap;align-items:baseline;gap:9px;margin-block:16px 4px}
+.meet .messages {margin-bottom:16px}
+.meet .messages p {line-height:1.55}
+@media(max-width:355px) {
+  .meet-tile {padding:12px}
+  .meet-info span {display:block}
+}
+@media(max-height:760px) {
+  .sunrise {display:none}
+}
+#app.welcome .prints {padding-bottom:36px}
+#app header strong {font-weight:normal;font-size:1.17rem}
+#app .panel {text-align:start;margin-top:24px}
+.panel .lede {color:#8c6035;font:600 .84rem/1.6 system-ui;margin-bottom:5px}
+.panel>p {margin:8px 0 18px}
+.panel h1 {font-size:1.82rem;line-height:1.26}
+small {color:#705842}
+.panel .lead {background:#e9eee2;border-radius:18px;padding:16px;color:#194b41}
+.email-entry {overflow-wrap:anywhere}
+.email-entry h1 {margin:14px 0 6px;text-align:center}
+.email-entry h1+p {text-align:center;color:#765237;margin-bottom:24px}
+.email-entry input[type=email] {font:1rem/1.5 system-ui;margin-bottom:4px;min-width:0}
+.email-entry input[type=email]:focus {outline:2px solid #0a665f;outline-offset:2px}
+.email-entry small {display:block;font-size:.88rem}
+.email-entry .shared {display:flex;align-items:center;gap:8px;min-height:48px;margin-block:12px 6px}
+.email-entry .shared input {margin:0;flex:none}
+.email-entry .lead {font-size:.95rem;margin-block:16px}
+.email-entry .link {width:100%;margin-top:12px;text-decoration:underline;text-underline-offset:4px}
+.field,select,input {font:inherit;min-height:48px;width:100%;border:1px solid #dec8a7;background:#fffdf7;
+border-radius:14px;padding:10px 14px;margin-block:6px 12px;display:block;overflow-wrap:anywhere}
+input[type=checkbox] {width:21px;min-height:21px;display:inline-block;vertical-align:middle;accent-color:#124b42}
+button:disabled {opacity:.6}
+#app[aria-busy=true] button:not([data-do=hide]) {opacity:.55;cursor:wait}
+#app[aria-busy=true]:is([data-view=invite],[data-view=login],[data-view=private],[data-view=confirm-mail],[data-view=chat]) [data-do=help],
+#app[aria-busy=true][data-view=chat] :is([data-do=sample7],[data-do=cancel-turn]) {opacity:1;cursor:pointer}
+#app[data-view=chat] header {position:sticky;justify-content:space-between}
+#app[data-view=chat] header button {padding-inline:6px;overflow-wrap:anywhere;max-width:100%}
+.row {display:block;text-align:start;width:100%;background:#fffdf6;border:1px solid #dac7ad;border-radius:15px;
+padding:12px 15px;min-height:50px;margin:10px 0;overflow-wrap:anywhere}
+.row.selected {background:#dfeee6;border-color:#477266}
+.danger {color:#983c20}
+nav {position:sticky;bottom:0;background:#fffaf1;border-top:1px solid #70584229;display:grid;grid-template-columns:repeat(4,1fr);
+padding:8px 6px max(env(safe-area-inset-bottom),8px);z-index:3;margin-top:auto}
+nav button {font-size:.96rem;padding:0 2px;border-radius:14px}
+nav button.current {background:#16483f;color:white}
+.art.banner {width:100%;height:clamp(130px,27vh,244px);aspect-ratio:auto;border-radius:40% 40% 13px 13px;margin:0 0 20px}
+.deck {margin-top:18px;display:grid;gap:6px}
+.card {background:#fffdf7;border:1px solid #eadcc4;border-radius:18px;padding:16px;margin-block:16px}
+.card b,.card p {display:block;margin-bottom:6px}
+.choice {margin-block:16px;padding:16px;background:#fffdf7;border:1px solid #e4d6bc;border-radius:20px;overflow-wrap:anywhere}
+.choice h2 {font-size:1.18rem;margin:0 0 5px;color:#194b41}
+.choice small,.disclosure small {display:block;font-size:.86rem;color:#52655b;line-height:1.6}
+.disclosure {margin-block:14px 18px}
+.disclosure p {margin:0 0 6px;line-height:1.65;color:#253f37}
+.choice .disclosure {border-top:1px solid #e8decb;padding-block-start:10px}
+.card bdi {display:block;overflow-wrap:anywhere;direction:ltr;text-align:start;font: .85rem/1.4 system-ui}
+.messages {gap:8px;margin-bottom:18px}
+.messages p {margin:0;overflow-wrap:anywhere}
+.messages button {align-self:end;color:#00625a;text-decoration:underline}
+.messages .theirs {border-end-start-radius:4px}
+.messages .mine {border-end-end-radius:4px}
+.prompt {display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.more {margin-block:16px}
+.review blockquote {overflow-wrap:anywhere;color:#704523}
+.review b {color:#16483f}
+.review .lead {font-size:.94rem;padding:12px}
+.prompt button {background:#fffef8;border:1px solid #dbc6a7;border-radius:18px;font-size:.95rem;text-align:start;padding:8px 12px}
+.starter {margin-bottom:1.5rem;overflow-wrap:anywhere}
+.starter .prompt {margin-block:10px}
+.starter .prompt button[aria-pressed=true] {border-color:#005a55;background:#e2eee6;color:#004644}
+.starter p {font-size:.9rem;color:#67553e}
+#app .panel:has(.composer) {margin-block:16px 0}
+.panel:has(.composer) .choices {justify-content:start;margin-top:6px}
+.panel:has(.composer)>p {margin-block:4px 8px}
+.panel:has(.composer) .messages:empty,.panel:has(.composer)+.labfoot {display:none}
+.composer {border:1px solid #92ab9b;padding:14px;background:#fffef9;box-shadow:0 4px 14px #5b34090c;
+  border-radius:20px;margin:16px 0;scroll-margin-block:86px 96px;overflow-wrap:anywhere}
+.composer:focus-within {border-color:#185a4d;box-shadow:0 0 0 2px #166e551c}
+.composer label {font-size:.9rem;color:#705842}
+.composer textarea {display:block;resize:vertical;border:0;background:transparent;color:#193c33;
+  width:100%;min-height:78px;max-height:42vh;padding:9px 0;font:inherit;line-height:1.5;unicode-bidi:plaintext}
+.composer textarea:focus {outline:none}
+.composer textarea::placeholder {color:#6d716c}
+.composer .input-tools {display:flex;flex-wrap:wrap;align-items:center;gap:6px;justify-content:flex-end}
+.input-tools bdi {font: .8rem/1.5 system-ui;color:#56675f}
+.input-tools [data-do=clear-input] {margin-inline-start:auto}
+.composer textarea[aria-invalid=true]~.input-tools bdi,#input-warning {color:#8a3416}
+#input-warning {font-size:.92rem}
+#app .composer .primary {margin:0;min-height:44px;width:auto;padding:8px 20px;font-size:1rem}
+.composer button {max-width:100%;overflow-wrap:anywhere}
+.composer .primary span {margin-inline-start:.3em}
+.messages .mine,.review blockquote {white-space:pre-wrap;unicode-bidi:plaintext;overflow-wrap:anywhere}
+.suggestions {margin-top:12px}
+.draft {padding:14px 16px 4px;background:#fffef9;border:1px solid #8faf9e;border-radius:18px}
+.draft output {display:block;white-space:pre-wrap;overflow-wrap:anywhere;text-align:start}
+.draft>div {display:flex;gap:6px;justify-content:flex-end;align-items:center;flex-wrap:wrap}
+#app .draft .primary {min-height:44px;width:auto;padding:6px 22px;font-size:1rem}
+.labfoot {display:flex;align-items:center;justify-content:space-between;color:#725739;padding:0 6cqw;font-size:.83rem}
+.labfoot button {padding:0}
+ol {padding-inline-start:24px}
+[role=alert] {padding:10px;background:#fee8da;color:#802c1b}
+#app .primary {margin:8px 0}
+.welcome footer small {color:#fff}
+#app .panel .code {font:min(1.6rem,9cqw)/1.5 monospace;letter-spacing:3px;text-align:center}
+#app[data-view=login] bdi {overflow-wrap:anywhere}
+#app:is([data-view=private],[data-view=login],[data-view=confirm-mail]) header {display:flex;justify-content:space-between;flex-wrap:wrap}
+#app:is([data-view=private],[data-view=login],[data-view=confirm-mail]) header button {padding-inline:6px}
+.panel code {overflow-wrap:anywhere;user-select:all}
+.proof {margin-block:14px}
+[data-reference] bdi {display:inline-block;max-width:100%;overflow-wrap:anywhere;font: .9rem/1.5 monospace}
+.proof p {font-size:.9rem;color:#6b573c}
+summary {min-height:42px;padding:10px 2px;cursor:pointer;color:#285d52}
+.messages details {align-self:start;width:100%;font-size:.92rem}
+.messages details button {padding-inline:8px}
+blockquote {margin:12px 0;padding-inline-start:10px;border-inline-start:3px solid #aa7d48}
+.panel label {display:block}
+.version-card {display:flex;align-items:center;gap:12px;padding:14px;margin:12px 0;overflow-wrap:anywhere;
+  background:#fffdf6;border:1px solid #e6d7bd;border-radius:18px;line-height:1.55}
+.version-card + .version-card {background:#ebf1e5;border-color:#93a990}
+.version-card .art {flex:0 0 min(18cqw,76px);border-radius:50% 50% 10px 10px}
+.version-card small,.version-card span {display:block}
+.version-card small {color:#805329}
+.version-card strong {color:#104c45;font-size:1.18em}
+#app[data-view="persona-review"] .primary:disabled {background:#536b64;box-shadow:none}
+#app[data-view="persona-review"] select,#app[data-view="tone"] select {max-width:100%;min-width:0}
+aside {padding:12px 6cqw}
+@media(max-width:360px){
+  nav {grid-template-columns:repeat(auto-fit,minmax(min(100%,4.4rem),1fr));gap:2px}
+  .panel h1,nav button,.panel p {overflow-wrap:anywhere}
+  #app:not(.welcome) header {display:flex;justify-content:space-between;flex-wrap:wrap}
+  #app:not(.welcome) header button {overflow-wrap:anywhere;max-width:100%}
+}
+@media(max-height:500px){#app header,nav{position:static}}

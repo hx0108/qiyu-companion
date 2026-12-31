@@ -126,19 +126,19 @@ async function main() {
       steps.push({ name, status: 'FAIL', detail: String(error?.message || error).slice(0, 300) });
       // Preserve the failed UI before browser teardown. Synthetic E2E content
       // contains no account credentials; do not capture request headers/storage.
-      const evidenceDir = path.resolve(__dirname, '../../../output/playwright');
+      const evidenceDir = browserEvidenceDirectory();
       fs.mkdirSync(evidenceDir, { recursive: true });
       const evidenceName = `browser-e2e-failure-${new Date().toISOString().replace(/[:.]/g, '-')}`;
       await page.screenshot({ path: path.join(evidenceDir, `${evidenceName}.png`), fullPage: true }).catch(() => {});
       const ui = await page.evaluate(() => ({ title: document.querySelector('#app-title')?.textContent ?? null, body: document.body.innerText.slice(0, 18000), buttons: [...document.querySelectorAll('[data-action]')].map((button) => ({ action: button.dataset.action, disabled: button.disabled, text: button.textContent?.trim().slice(0, 80) })) })).catch(() => null);
       fs.writeFileSync(path.join(evidenceDir, `${evidenceName}.json`), JSON.stringify({ failed_step: name, error: String(error?.stack || error), ui, console_errors: consoleErrors, server_errors: expectedFailures, steps }, null, 2), 'utf8');
-      const failedReportDir = path.resolve(__dirname, '../../../development/eval');
+      const failedReportDir = browserReportDirectory();
       fs.mkdirSync(failedReportDir, { recursive: true });
       fs.writeFileSync(path.join(failedReportDir, `browser-e2e-${new Date().toISOString().slice(0, 10)}.md`), renderReport(steps, consoleErrors, expectedFailures, false, realQwen, realTencentMedia), 'utf8');
       throw error;
     }
   };
-  const screenshotDir = path.resolve(__dirname, '../../../output/playwright');
+  const screenshotDir = browserEvidenceDirectory();
   fs.mkdirSync(screenshotDir, { recursive: true });
 
   try {
@@ -446,7 +446,13 @@ async function main() {
       assert(revised?.version === 2, `修订后投影版本应为 2，实际 ${revised?.version}`);
       assert(revised?.scheduled_at === '2026-10-05T01:00:00.000Z', `改期应固化为 UTC ISO，实际 ${revised?.scheduled_at}`);
 
-      await page.locator('[data-entry-type="LIFE_EVENT"] [data-action="delete-event"]').click();
+      // The UI fetches the impact preview before it asks for confirmation.
+      const [deletion] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === 'DELETE' &&
+          new URL(res.url()).pathname.endsWith('/life-events/' + revised.event_id), { timeout: 10_000 }),
+        await page.locator('[data-entry-type="LIFE_EVENT"] [data-action="delete-event"]').click()
+      ]);
+      assert(deletion.ok(), '事件删除需要成功回执，实际 HTTP ' + deletion.status());
       assert([...store.lifeEvents.values()].every((event) => event.deleted_at), '删除后所有事件投影都应标记 deleted');
       await page.waitForFunction(() => !document.querySelector('[data-entry-type="LIFE_EVENT"]'), null, { timeout: 10_000 });
     });
@@ -812,7 +818,7 @@ async function main() {
     });
 
     await step('数据中心：安全中心与站内通知入口可达', async () => {
-      await page.locator('[data-action="open-safety"]').click();
+      await page.locator('.list-row[data-action="open-safety"]').click();
       await page.waitForFunction(() => /安全中心|安全/.test(document.body.innerText), null, { timeout: 10_000 });
       // 当前二级页返回真实入口；用返回图标从帮助页回到数据页。
       await page.locator('[data-action="back-chat"]').click();
@@ -839,6 +845,49 @@ async function main() {
       }, beforeTheme, { timeout: 10_000 });
     });
 
+    if (!realQwen && !realTencentMedia) await step('记忆 V3：事件进展、专题、原话与撤销回退（合成接口）', async () => {
+      const current = { stage: 'COMPLETED', display_text: '我完成了腾讯产品经理面试', asset_id: 'thread-asset-done',
+        message_id: 'thread-message-done', expressed_at: '2026-10-03T03:00:00.000Z', effective_date: '2026-10-02' };
+      const previous = { stage: 'PLANNED', display_text: '我准备腾讯产品经理面试', asset_id: 'thread-asset-plan',
+        message_id: 'thread-message-plan', expressed_at: '2026-10-02T03:00:00.000Z', effective_date: null };
+      let revoked = false;
+      await page.route(/\/api\/v1\/memory-topics\?/, (route) => route.fulfill({ json: {
+        topics: revoked ? [] : [{ topic_key: 'recent', version: '1', entries: [current] }]
+      } }));
+      await page.route(/\/api\/v1\/memory-threads(?:\/thread-ui)?\?/, async (route) => {
+        const url = new URL(route.request().url());
+        assert(url.searchParams.get('character_id'), '事件查询必须携带角色 ID');
+        const thread = { thread_id: 'thread-ui', current: revoked ? previous : current };
+        if (url.pathname.endsWith('/memory-threads')) return route.fulfill({ json: { threads: [thread], next_cursor: null } });
+        const earlier = url.searchParams.has('cursor');
+        return route.fulfill({ json: { thread, entries: [earlier ? previous : thread.current], next_cursor: earlier || revoked ? null : current.asset_id } });
+      });
+      await page.route('**/api/v1/messages/thread-message-done', (route) => revoked
+        ? route.fulfill({ status: 404, json: { message: '来源已删除' } })
+        : route.fulfill({ json: { message: { text: '<原话> 我完成了腾讯产品经理面试' } } }));
+      await page.locator('.apricot-nav [data-action="open-assets"]').click();
+      const topic = page.locator('[data-entry-type="MEMORY_TOPIC"]');
+      await topic.getByRole('button', { name: '近期事项 · 1 条' }).click();
+      await topic.getByRole('button', { name: '查看原话' }).click();
+      await topic.getByText('<原话> 我完成了腾讯产品经理面试').waitFor();
+      const thread = page.locator('[data-entry-type="MEMORY_THREAD"]');
+      await thread.getByText('已完成 · 自动整理').waitFor();
+      await thread.getByRole('button', { name: '查看进展' }).click();
+      await thread.getByText('已完成 · 2026-10-02', { exact: true }).waitFor();
+      await thread.getByRole('button', { name: '更早的进展' }).click();
+      await thread.getByText(previous.display_text).waitFor();
+      await thread.getByText(/计划中 · 提及于/u).waitFor();
+      const source = thread.locator('[data-message-id="thread-message-done"]');
+      await source.click();
+      await thread.getByText('<原话> 我完成了腾讯产品经理面试').waitFor();
+      revoked = true;
+      await source.click();
+      await thread.getByText('计划中 · 自动整理').waitFor();
+      assert(await thread.getByText(current.display_text, { exact: true }).count() === 0, '已撤销的进展仍显示');
+      assert(await topic.count() === 0, '来源已撤销的专题仍显示');
+      await backToChat();
+    });
+
     await page.screenshot({ path: path.join(screenshotDir, 'browser-e2e-final.png'), fullPage: true });
   } finally {
     a1Worker.stop();
@@ -854,7 +903,7 @@ async function main() {
   const passed = steps.every((item) => item.status !== 'FAIL') && unexpectedConsoleErrors.length === 0 && unexpectedServerErrors.length === 0;
   const report = renderReport(steps, unexpectedConsoleErrors, unexpectedServerErrors, passed, realQwen, realTencentMedia);
   console.log(report);
-  const outputDir = path.resolve(__dirname, '../../../development/eval');
+  const outputDir = browserReportDirectory();
   fs.mkdirSync(outputDir, { recursive: true });
   const outputFile = path.join(outputDir, `browser-e2e-${new Date().toISOString().slice(0, 10)}.md`);
   fs.writeFileSync(outputFile, report, 'utf8');
@@ -862,14 +911,22 @@ async function main() {
   process.exitCode = passed ? 0 : 1;
 }
 
+function browserEvidenceDirectory() {
+  return process.env.QIYU_E2E_OUTPUT_DIRECTORY ? path.resolve(process.env.QIYU_E2E_OUTPUT_DIRECTORY) : path.resolve(__dirname, '../../../output/playwright');
+}
+
+function browserReportDirectory() {
+  return process.env.QIYU_E2E_OUTPUT_DIRECTORY ? path.resolve(process.env.QIYU_E2E_OUTPUT_DIRECTORY) : path.resolve(__dirname, '../../../development/eval');
+}
+
 function renderReport(steps, consoleErrors, serverErrors, passed, realQwen, realTencentMedia) {
   const lines = [
     '# 浏览器全链路 E2E 回归报告',
     '',
     `- 运行时间：${new Date().toISOString()}`,
-    `- 环境：内存开发 Store + ${realQwen ? '真实 Qwen 回复' : 'Mock 回复'}${realTencentMedia ? ' + 真实腾讯 TTS/ASR/IMS/混元/COS' : ' + Mock 图片审核/私有对象库'}；系统 Edge 无头（channel: msedge，不下载 Chromium）。`,
+    `- 环境：内存开发 Store + ${realQwen ? '真实 Qwen 回复' : 'Mock 回复'}${realTencentMedia ? ' + 真实腾讯 TTS/ASR/IMS/混元/COS' : ' + Mock 图片审核/私有对象库'}；系统浏览器无头模式（channel: ${process.env.QIYU_E2E_BROWSER_CHANNEL || 'msedge'}）。`,
     `- 覆盖：必要告知 → 年龄声明 → 角色创建 → 对话 SSE 回放 → ${realTencentMedia ? '真实 TTS → 真实 ASR → 真实受控图片' : '聊天图片上传/气泡/删除 → TTS 未启用降级'} → 时间线 → 数据中心保留期切换 → 安全中心/通知入口 → 日夜主题。`,
-    realTencentMedia ? '- 边界：媒体由同一浏览器会话触发并使用受控资产；账户/权益仍为内存开发态，支付、第三方年龄核验和生产删除不在本链路。' : realQwen ? '- 边界：本轮仅把浏览器聊天替换为真实 Qwen；TTS/ASR/图片仍须由各自腾讯验收脚本覆盖，支付、增强年龄核验和生产删除不在本链路。' : '- 边界：该脚本仍是内存开发 Store + Mock；外部供应商、支付、增强年龄核验和生产删除不在本链路。23项中22项是正常用户流程，1项旧通话兼容测试通过本地模块替换构造器完成，不是公开通话入口；公开原生直拨由 verify-native-call-browser.js 单独覆盖。',
+    realTencentMedia ? '- 边界：媒体由同一浏览器会话触发并使用受控资产；账户/权益仍为内存开发态，支付、第三方年龄核验和生产删除不在本链路。' : realQwen ? '- 边界：本轮仅把浏览器聊天替换为真实 Qwen；TTS/ASR/图片仍须由各自腾讯验收脚本覆盖，支付、增强年龄核验和生产删除不在本链路。' : '- 边界：该脚本仍是内存开发 Store + Mock；外部供应商、支付、增强年龄核验和生产删除不在本链路。旧通话兼容测试通过本地模块替换构造器完成，不是公开通话入口；公开原生直拨由 verify-native-call-browser.js 单独覆盖。',
     '',
     '| 步骤 | 结论 | 说明 |',
     '|---|---|---|'
@@ -915,8 +972,10 @@ async function openMemoryReview(page) {
   await page.locator('#app:not([aria-busy="true"])').waitFor();
   assert(await page.locator('.chat-scroll .apricot-candidate').count() === 0, '聊天消息不应插入候选卡');
   await page.locator('.apricot-nav [data-action="open-assets"]').click();
-  const toggle = page.locator('[data-action="toggle-memory-review"][aria-expanded="false"]');
-  if (await toggle.count()) await toggle.click();
+  // Refresh temporarily clears the list. Wait for the new toggle before checking its state.
+  const toggle = page.locator('[data-action="toggle-memory-review"]');
+  await toggle.waitFor({state:'visible'});
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
 }
 
 async function openPendingLifeEvent(page, store) {
@@ -924,8 +983,10 @@ async function openPendingLifeEvent(page, store) {
   await openMemoryReview(page);
   await page.locator('summary', { hasText: '更多回忆管理' }).click();
   await page.locator('[data-action="refresh-assets"]').click();
-  const toggle = page.locator('[data-action="toggle-memory-review"][aria-expanded="false"]');
-  if (await toggle.count()) await toggle.click();
+  // Refresh temporarily clears the list. Wait for the new toggle before checking its state.
+  const toggle = page.locator('[data-action="toggle-memory-review"]');
+  await toggle.waitFor({state:'visible'});
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
   await page.locator(`[data-action="open-candidate"][data-candidate-id="${candidate.candidate_id}"]`).click();
 }
 
@@ -977,7 +1038,7 @@ main().then(() => process.exit(process.exitCode || 0)).catch((error) => {
   // 工具/终端偶尔会吞掉浏览器子进程 stderr；保留无凭据失败摘要，避免把
   // “没有报告”误判为通过或网络问题。
   try {
-    const outputDir = path.resolve(__dirname, '../../../development/eval');
+    const outputDir = browserReportDirectory();
     fs.mkdirSync(outputDir, { recursive: true });
     fs.writeFileSync(path.join(outputDir, `browser-e2e-failure-${new Date().toISOString().slice(0, 10)}.txt`), String(error?.stack || error).slice(0, 4000), 'utf8');
   } catch { /* failure evidence must not mask the original error */ }

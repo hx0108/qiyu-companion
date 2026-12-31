@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="description" content="栖语，和你喜欢的 AI 角色聊日常，一起走进故事。浏览陪伴和剧场的界面示例。">
+  <meta name="theme-color" content="#fbf8f1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>栖语 · 有些话，总有人愿意听。</title>
+  <link rel="canonical" href="https://qiyu.qualisense.top/join/">
+  <link rel="icon" href="{{mint}}">
+  <link rel="stylesheet" href="{{style}}">
+  <script defer src="{{join}}"></script>
+</head>
+<body id="top">
+  <header>
+    <div class="brand"><img src="{{mint}}" width="46" height="46" alt="">栖语</div>
+    <button id="share" hidden aria-haspopup="dialog">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10H3v11h18V10h-2M12 15V2m-5 5 5-5 5 5"/></svg>分享
+    </button>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div class="intro">
+        <h1 id="title">有些话，<br>总有人愿意听。</h1>
+        <p>在栖语，和你喜欢的 AI 角色聊聊今天，<br>也可以一起走进故事里。</p>
+      </div>
+      <div class="album">
+        <img fetchpriority="high" width="882" height="1784" src="{{sun}}" alt="两张相片，一张是洒满阳光的阳台，另一张是虚构角色林默">
+      </div>
+      <div class="action">
+        <a class="primary" href="#preview">翻开栖语
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></svg>
+        </a>
+        <span id="availability">邀请测试暂未开放</span>
+      </div>
+    </section>
+    <section id="preview" aria-label="栖语界面示例" tabindex="-1">
+      <div class="switch" hidden role="group" aria-label="查看不同界面">
+        <button aria-controls="talk" aria-pressed="true">陪伴</button>
+        <button aria-controls="theatre" aria-pressed="false">剧场</button>
+      </div>
+      <article class="scene" id="talk">
+        <div>
+          <h2>接着昨天，<br>说说今天。</h2>
+          <p>那家一直想去的面包店，今天终于排到了。这样的小事，也值得说给喜欢的角色听。</p>
+          <p>想保留哪些回忆，由你决定。你可以开启自动记忆，也可以随时暂停、修改或删除。</p>
+        </div>
+        <img loading="lazy" src="{{chat}}" width="402" height="874" alt="陪伴界面示例，AI 角色知秋发来问候">
+      </article>
+      <article class="scene" id="theatre">
+        <div>
+          <h2>下一幕，<br>你来选。</h2>
+          <p>雨夜，你在旧书店里找到一张明天出发的车票，检票时间却是昨天。</p>
+          <p>带上喜欢的角色走进《雨夜书店》，一起寻找线索。每次选择，都可能走向不同的结局。</p>
+        </div>
+        <img loading="lazy" src="{{stage}}" width="390" height="844" alt="栖语剧场界面示例，雨夜书店与其他故事">
+      </article>
+      <p class="note">界面示例 · 仅供浏览</p>
+    </section>
+  </main>
+  <footer><span>AI 虚拟角色陪伴 · 仅面向年满 18 岁的用户</span><a href="#top">返回顶部 ↑</a></footer>
+  <dialog aria-labelledby="sheet-title">
+    <section>
+      <button id="close" aria-label="关闭分享"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+      <h2 id="sheet-title">分享栖语</h2>
+      <p>扫码浏览产品预览</p>
+      <img loading="lazy" src="{{qr}}" width="200" height="200" alt="栖语预览页二维码">
+      <p class="address">https://qiyu.qualisense.top/join/</p>
+      <button class="primary" id="copy">复制链接</button>
+      <p id="status" role="status"></p>
+    </section>
+  </dialog>
+</body>
+</html>

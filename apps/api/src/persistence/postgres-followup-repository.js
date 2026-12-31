@@ -16,6 +16,14 @@ const DEFAULT_LEASE_SECONDS = 300;
 const MAX_FOLLOWUP_ATTEMPTS = 3;
 const MEMORY_REFS_VERSION = 'memory-refs.v1';
 
+// 144 has neither the scope table nor the guard function. If the table is
+// present, a missing function or privilege must fail the transaction.
+async function hasScope(client) {
+  const { rows: [meta] } = await client.query(
+    "SELECT to_regclass('public.memory_v41_scope') IS NOT NULL AS scoped");
+  return meta.scoped;
+}
+
 class PostgresFollowupRepository {
   constructor({ pool, leaseSeconds = DEFAULT_LEASE_SECONDS }) {
     if (!pool || typeof pool.connect !== 'function') throw new TypeError('A PostgreSQL pool is required');
@@ -25,12 +33,15 @@ class PostgresFollowupRepository {
 
   // 领取到期批量：PENDING 已到期（due_at 与 next_attempt_at 都已到）或 LEASED
   // 租约过期（Worker 崩溃后的重启恢复）。附带事件标题与角色名供事务外措辞。
-  async claimDueBatch({ workerId, limit = 50, now = new Date() } = {}) {
+  async claimDueBatch({ workerId = 'followup-worker', limit = 50, now = new Date() } = {}) {
+    if (typeof workerId !== 'string' || !workerId.trim()) throw new TypeError('workerId is required');
     return this.withWorkerScope(async (client) => {
+      const guarded = await hasScope(client);
       const claimed = await client.query(`WITH next_job AS (
         SELECT job_id FROM followup_jobs
-         WHERE (state = 'PENDING' AND next_attempt_at <= $1::timestamptz AND due_at <= $1::timestamptz)
-            OR (state = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz)
+         WHERE EXISTS (SELECT 1 FROM characters ch WHERE ch.character_id=followup_jobs.character_id AND ch.account_id=followup_jobs.account_id AND ch.status='ACTIVE' AND ch.deleted_at IS NULL) AND ((state = 'PENDING' AND next_attempt_at <= $1::timestamptz AND due_at <= $1::timestamptz)
+            OR (state = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz))
+           ${guarded?'AND app.v41_followup_allowed(job_id,account_id,false)':''}
          ORDER BY next_attempt_at ASC, created_at ASC
          FOR UPDATE SKIP LOCKED LIMIT $2
       ) UPDATE followup_jobs AS job
@@ -38,9 +49,13 @@ class PostgresFollowupRepository {
              lease_expires_at = $1::timestamptz + ($4 * INTERVAL '1 second'), last_error = NULL
         FROM next_job WHERE job.job_id = next_job.job_id
       RETURNING job.job_id, job.account_id, job.character_id, job.event_id, job.event_version, job.grant_id,
-        job.followup_kind, job.due_at, job.expires_at, job.local_date, job.attempts,
-        (SELECT e.title FROM life_events e WHERE e.event_id = job.event_id AND e.account_id = job.account_id) AS event_title,
-        (SELECT c.display_name FROM characters c WHERE c.character_id = job.character_id AND c.account_id = job.account_id) AS character_name`,
+        job.followup_kind, job.due_at, job.expires_at, job.local_date, job.attempts, job.lease_owner,
+        (SELECT e.title FROM life_events e JOIN followup_grants g ON g.event_id = e.event_id
+          AND g.account_id = e.account_id AND g.character_id = e.character_id AND g.event_version = e.version
+         WHERE e.event_id = job.event_id AND e.account_id = job.account_id AND e.character_id = job.character_id
+           AND e.version = job.event_version AND e.deleted_at IS NULL AND e.domain = 'REAL_LIFE' AND e.status <> 'CANCELLED'
+           AND g.grant_id = job.grant_id AND g.state = 'ACTIVE') AS event_title,
+        (SELECT c.display_name FROM characters c WHERE c.character_id = job.character_id AND c.account_id = job.account_id) AS character_name, (SELECT c.version FROM characters c WHERE c.character_id=job.character_id AND c.account_id=job.account_id) AS captured_character_version`,
       [now.toISOString(), limit, workerId, this.leaseSeconds]);
       return claimed.rows.map(mapJobRow);
     });
@@ -52,22 +67,50 @@ class PostgresFollowupRepository {
   async publish(job, composed, { now = new Date() } = {}) {
     return this.withWorkerScope(async (client) => {
       const nowIso = now.toISOString();
-      // 并发串行化不靠账户行锁（worker 角色最小授权无 UPDATE，FOR UPDATE 会
-      // 被拒）——真正的闸门是每日槽位 ON CONFLICT 原子竞争：双 Worker 同投
-      // 恰一胜，输家 EXPIRED。这里只读决策快照。
+      if (await hasScope(client)) {
+        const {rows:[proof]} = await client.query(`SELECT app.v41_followup_allowed(job_id,account_id,true) AS allowed
+          FROM followup_jobs WHERE job_id=$1 AND account_id=$2 AND character_id=$3 AND state='LEASED'
+          AND lease_owner=$4 AND attempts=$5`,[job.job_id,job.account_id,job.character_id,job.lease_owner,job.attempts]);
+        if (!proof) return {state:'SUPERSEDED',job_id:job.job_id};
+        // Re-read after waiting for the account lock. A lease can have been
+        // reclaimed while the control check was waiting for a user edit.
+        const lease = await client.query(`SELECT 1 FROM followup_jobs
+          WHERE job_id=$1 AND state='LEASED' AND lease_owner=$2 AND attempts=$3 FOR UPDATE`,
+          [job.job_id,job.lease_owner,job.attempts]);
+        if (!lease.rowCount) return {state:'SUPERSEDED',job_id:job.job_id};
+        if (proof.allowed !== true) {
+          const stopped = await client.query(`UPDATE followup_jobs SET state='CANCELLED',lease_owner=NULL,
+            lease_expires_at=NULL,last_error='memory restricted'
+            WHERE job_id=$1 AND state='LEASED' AND lease_owner=$2 AND attempts=$3`,
+            [job.job_id,job.lease_owner,job.attempts]);
+          return {state:stopped.rowCount?'CANCELLED':'SUPERSEDED',job_id:job.job_id,reason:'MEMORY_RESTRICTED'};
+        }
+      }
+      const scope = await client.query('SELECT status, deleted_at, version FROM characters WHERE character_id=$1 AND account_id=$2', [job.character_id, job.account_id]);
+      const character = scope.rows[0];
+      if (!character || character.status !== 'ACTIVE' || character.deleted_at || Number(character.version) !== Number(job.captured_character_version)) {
+        await client.query("UPDATE followup_jobs SET state='CANCELLED', lease_owner=NULL, lease_expires_at=NULL, last_error='character revoked' WHERE job_id=$1 AND state='LEASED'", [job.job_id]);
+        return { state: 'CANCELLED', job_id: job.job_id };
+      }
+      // 145 由受限函数串行化用户控制，worker 无账户 UPDATE 权限。
+      // 同日投递仍由每日槽位 ON CONFLICT 原子竞争，输家 EXPIRED。
       const accountRows = await client.query(`SELECT a.account_id, a.account_status, a.age_status, a.retention_policy_id, a.proactive_preferences_json,
         c.user_pause_state, c.safety_mode,
         (SELECT state FROM required_notices n WHERE n.account_id = a.account_id AND n.deleted_at IS NULL ORDER BY n.due_at ASC LIMIT 1) AS notice_state
         FROM accounts a LEFT JOIN account_interaction_controls c ON c.account_id = a.account_id
        WHERE a.account_id = $1`, [job.account_id]);
       const accountRow = accountRows.rows[0] ?? null;
-      const eventRows = await client.query(`SELECT version, deleted_at, title FROM life_events WHERE event_id = $1 AND account_id = $2`, [job.event_id, job.account_id]);
+      const eventRows = await client.query(`SELECT version, deleted_at, title, domain, status FROM life_events
+        WHERE event_id = $1 AND account_id = $2 AND character_id = $3`, [job.event_id, job.account_id, job.character_id]);
       const eventRow = eventRows.rows[0] ?? null;
-      const grantRows = await client.query(`SELECT state FROM followup_grants WHERE grant_id = $1 AND account_id = $2`, [job.grant_id, job.account_id]);
+      const grantRows = await client.query(`SELECT state FROM followup_grants WHERE grant_id = $1 AND account_id = $2
+        AND character_id = $3 AND event_id = $4 AND event_version = $5`,
+      [job.grant_id, job.account_id, job.character_id, job.event_id, job.event_version]);
       const grantRow = grantRows.rows[0] ?? null;
       const sentRows = await client.query(`SELECT sent_at FROM proactive_messages WHERE account_id = $1 AND kind = 'NORMAL'`, [job.account_id]);
       const decision = evaluateFollowupPublish({
-        event: eventRow ? { version: Number(eventRow.version), deleted_at: eventRow.deleted_at ? dateTimeValue(eventRow.deleted_at) : null, title: eventRow.title } : null,
+        event: eventRow ? { version: Number(eventRow.version), deleted_at: eventRow.deleted_at ? dateTimeValue(eventRow.deleted_at) : null,
+          title: eventRow.title, domain: eventRow.domain, status: eventRow.status } : null,
         grant: grantRow ? { state: grantRow.state } : null,
         job,
         account: accountRow ? {
@@ -104,11 +147,11 @@ class PostgresFollowupRepository {
       const messageId = randomUUID();
       // provider 固定 proactive-followup（与内存 Worker 对齐，前端据此打「主动」
       // 角标）；模型来源记 model_version 与 operation_metrics，不进 provider。
-      await client.query(`INSERT INTO messages (message_id, conversation_id, actor, content_ciphertext, created_at, retention_expires_at, provider, model_version, ai_generated, attachments)
-        VALUES ($1, $2, 'ASSISTANT', convert_to($3, 'UTF8'), $4::timestamptz, $4::timestamptz + make_interval(days => $5), $6, $7, $8, '[]'::jsonb)`, [
+      await client.query(`INSERT INTO messages (message_id, conversation_id, actor, content_ciphertext, created_at, retention_expires_at, provider, model_version, ai_generated, attachments, shared_dependencies)
+        VALUES ($1, $2, 'ASSISTANT', convert_to($3, 'UTF8'), $4::timestamptz, $4::timestamptz + make_interval(days => $5), $6, $7, $8, '[]'::jsonb, $9::jsonb)`, [
         messageId, conversation.conversation_id, composed.text, nowIso, retentionDays(accountRow?.retention_policy_id),
         'proactive-followup', composed.model_version ?? 'followup-template-v1',
-        composed.provider !== 'template' && composed.provider !== 'template-fallback'
+        composed.provider !== 'template' && composed.provider !== 'template-fallback', JSON.stringify(composed.shared_dependencies ?? [])
       ]);
       await client.query(`INSERT INTO message_memory_refs (ref_id, message_id, account_id, character_id, conversation_id, refs_json, context_bundle_version, created_at)
         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::timestamptz)`, [
@@ -123,7 +166,7 @@ class PostgresFollowupRepository {
       // → throw 回滚整个事务，消息与审计一并消失（零投递）。
       const published = await client.query(`UPDATE followup_jobs SET state = 'PUBLISHED', lease_owner = NULL,
         lease_expires_at = NULL, published_at = $2::timestamptz
-        WHERE job_id = $1 AND state = 'LEASED'`, [job.job_id, nowIso]);
+        WHERE job_id = $1 AND state = 'LEASED' AND attempts = $3`, [job.job_id, nowIso, job.attempts]);
       if (published.rowCount !== 1) throw new Error(`followup job ${job.job_id} is not leased by this worker`);
       await client.query(`INSERT INTO operation_metrics (metric_id, account_id, capability, provider, model_version, input_tokens, output_tokens, latency_ms, outcome)
         VALUES ($1, $2, 'FOLLOWUP_DISPATCH', $3, $4, 0, 0, 0, 'COMPLETED')`, [
@@ -157,6 +200,12 @@ class PostgresFollowupRepository {
   async runNext({ composer = null, workerId = 'followup-worker', now = new Date() } = {}) {
     const [job] = await this.claimDueBatch({ workerId, limit: 1, now });
     if (!job) return { state: 'IDLE' };
+    if (!job.event_title) {
+      const result = await this.withWorkerScope(client => client.query(`UPDATE followup_jobs SET state='CANCELLED',
+        lease_owner=NULL, lease_expires_at=NULL, last_error='event or grant unavailable'
+        WHERE job_id=$1 AND state='LEASED' AND attempts=$2 AND lease_owner=$3`, [job.job_id, job.attempts, workerId]));
+      return { state: result.rowCount ? 'CANCELLED' : 'SUPERSEDED', job_id: job.job_id };
+    }
     try {
       const composed = await composeFollowupText({
         event: { title: job.event_title ?? '你确认过的事', scheduled_at: null },
@@ -221,8 +270,8 @@ function mapJobRow(row) {
     job_id: row.job_id, account_id: row.account_id, character_id: row.character_id,
     event_id: row.event_id, event_version: Number(row.event_version), grant_id: row.grant_id,
     followup_kind: row.followup_kind, due_at: dateTimeValue(row.due_at), expires_at: dateTimeValue(row.expires_at),
-    local_date: databaseDate(row.local_date), attempts: Number(row.attempts),
-    event_title: row.event_title ?? null, character_name: row.character_name ?? null
+    local_date: databaseDate(row.local_date), attempts: Number(row.attempts), lease_owner: row.lease_owner,
+    captured_character_version: Number(row.captured_character_version), event_title: row.event_title ?? null, character_name: row.character_name ?? null
   };
 }
 

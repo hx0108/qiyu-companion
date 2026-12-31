@@ -14,7 +14,7 @@ export function shouldCancelHold(startY, currentY) { return startY - currentY >=
 // （isTypeSupported 全为 false），但 getUserMedia + AudioContext 可用（通话页
 // 同一栈已真机验证）：直接从麦克风采 PCM 自封 WAV，不经 MediaRecorder 容器
 // 与 decodeAudioData，任何能开麦的 WebView 都能产出服务端原生支持的 audio/wav。
-export async function createPcmWavRecorder(stream) {
+export async function createPcmWavRecorder(stream, { maxDurationSeconds } = {}) {
   const AudioContextCtor = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (!AudioContextCtor) throw new Error('AUDIO_CAPTURE_UNAVAILABLE');
   const audioContext = new AudioContextCtor();
@@ -22,7 +22,9 @@ export async function createPcmWavRecorder(stream) {
   const source = audioContext.createMediaStreamSource(stream);
   const processor = audioContext.createScriptProcessor(4096, 1, 1);
   const chunks = [];
-  processor.onaudioprocess = (event) => { chunks.push(new Float32Array(event.inputBuffer.getChannelData(0))); };
+  let capturedSamples = 0;
+  const maxSamples = Number.isFinite(maxDurationSeconds) && maxDurationSeconds > 0 ? Math.floor(audioContext.sampleRate * maxDurationSeconds) : Infinity;
+  processor.onaudioprocess = (event) => { const input = event.inputBuffer.getChannelData(0), take = Math.min(input.length, maxSamples - capturedSamples); if (take > 0) { chunks.push(new Float32Array(input.subarray(0, take))); capturedSamples += take; } };
   source.connect(processor);
   // ScriptProcessor 必须连到 destination 才会被驱动；直连会外放录音形成回声，
   // 中间串一个零增益 GainNode 静音输出。

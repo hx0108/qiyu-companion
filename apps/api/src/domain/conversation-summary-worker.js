@@ -1,20 +1,46 @@
 'use strict';
+const { retentionExpired } = require('./memory-validity');
+const legacy = require('./legacy-memory-worker-scope');
 
 const { createSummary, supersedeActiveSummaries, validSummary } = require('./conversation-summary');
 
-const SUMMARY_PROMPT_VERSION = 'conversation-summary.v2';
+const { completedSources, compareMessages, generationAllowed, summaryReadAllowed } = require('./summary-sources');
+const { captureScope, dispatchKey, dispatchPolicy, eligibleInput, invokeSummary, planDispatch, PROMPT:SUMMARY_PROMPT_VERSION } = require('./summary-dispatch');
 const COMPLETED_TURN_MESSAGE_THRESHOLD = 60;
 const MAX_SUMMARY_JOB_ATTEMPTS = 8;
 
-function enqueueConversationSummary({ store, account, conversation, now = new Date() }) {
-  const messages = messagesForConversation(store, conversation.conversation_id);
+function enqueueConversationSummary({ store, account, conversation, summaryGenerator, now = new Date(), allowPrevious = true, estimatedTokens, budgetTokens = Number(process.env.QIYU_MEMORY_SUMMARY_INPUT_BUDGET) }) {
+  const policy = dispatchPolicy(summaryGenerator);
+  if (!policy || account?.account_status !== 'OPEN' || account.deleted_at || legacy.blocked(store,account.account_id) || !generationAllowed(account.account_id)) return null;
+  if (!validCharacter(store, conversation, account.account_id)) return null;
+  const messages = messagesForConversation(store, conversation.conversation_id, now);
+  const canReadPrevious = allowPrevious && summaryReadAllowed(account.account_id);
+  // The source boundary remains usable without permission to read its derived text.
   const previous = validSummary([...store.conversationSummaries.values()], messages, conversation.conversation_id, account.revocation_epoch, now.toISOString());
   const pending = previous ? messagesAfter(messages, previous.source_to_id) : messages;
-  if (pending.length < COMPLETED_TURN_MESSAGE_THRESHOLD || pending.length % COMPLETED_TURN_MESSAGE_THRESHOLD !== 0) return null;
-  const sourceToId = pending.at(-1).message_id;
-  const existing = [...store.conversationSummaryJobs.values()].find((job) => job.conversation_id === conversation.conversation_id && job.source_to_id === sourceToId && ['PENDING', 'PROCESSING'].includes(job.state));
+  if (!pending.length) return null;
+  const budgeted = Number.isFinite(budgetTokens) && budgetTokens > 0;
+  const used = estimatedTokens ?? (budgeted ? require('./daily-chat-usage').estimateInputTokens(
+    [canReadPrevious ? previous?.text || '' : '', ...pending.map(item => item.text)].join('\n')) : 0);
+  const rebuild = !previous && [...store.conversationSummaries.values()].some(s =>
+    s.conversation_id === conversation.conversation_id && s.state === 'INVALIDATED');
+  if (pending.length < COMPLETED_TURN_MESSAGE_THRESHOLD && !rebuild && !(budgeted && used * 5 > budgetTokens * 4)) return null;
+  const sourceToId = pending[Math.min(pending.length, COMPLETED_TURN_MESSAGE_THRESHOLD) - 1].message_id;
+  // SSE completes an already persisted user message in this transaction. Its
+  // UPDATE will increment the PG row version after the queue record is flushed.
+  const sources = messages.slice(0,messages.findIndex(m=>m.message_id === sourceToId)+1).map(message=>{
+    const before = store.baseline?.messages.get(message.message_id);
+    if (!before?.source_version || JSON.stringify(before) === JSON.stringify(message)) return message;
+    return {...message,source_version:String(BigInt(before.source_version)+1n)};
+  });
+  const scope = captureScope(policy, conversation.character_id, sources, previous, canReadPrevious);
+  const existing = [...store.conversationSummaryJobs.values()].find(job =>
+    job.conversation_id === conversation.conversation_id && job.captured_revocation_epoch === account.revocation_epoch &&
+    job.captured_character_version === store.characters.get(conversation.character_id).version &&
+    (['PENDING','PROCESSING'].includes(job.state) ||
+      (!canReadPrevious && job.state === 'COMPLETED' && job.source_to_id === sourceToId)));
   if (existing) return existing;
-  const job = Object.freeze({ job_id: store.next('sumjob'), account_id: account.account_id, conversation_id: conversation.conversation_id, source_to_id: sourceToId, captured_revocation_epoch: account.revocation_epoch, state: 'PENDING', attempt_count: 0, next_attempt_at: now.toISOString(), last_error: null, created_at: now.toISOString(), completed_at: null });
+  const job = Object.freeze({ summary_scope:scope, allow_previous_summary:canReadPrevious, job_id: store.next('sumjob'), account_id: account.account_id, conversation_id: conversation.conversation_id, source_to_id: sourceToId, captured_revocation_epoch: account.revocation_epoch, captured_character_version: store.characters.get(conversation.character_id).version, state: 'PENDING', attempt_count: 0, next_attempt_at: now.toISOString(), last_error: null, created_at: now.toISOString(), completed_at: null });
   store.conversationSummaryJobs.set(job.job_id, job);
   if (store.outboxEvents) {
     const event = Object.freeze({ event_id: store.next('evt'), account_id: account.account_id, character_id: conversation.character_id || null, aggregate_type: 'CONVERSATION_SUMMARY_JOB', aggregate_id: job.job_id, event_type: 'conversation.summary_requested.v1', payload: { conversation_id: conversation.conversation_id, source_to_id: sourceToId, captured_revocation_epoch: account.revocation_epoch }, occurred_at: now.toISOString() });
@@ -23,34 +49,46 @@ function enqueueConversationSummary({ store, account, conversation, now = new Da
   return job;
 }
 
-async function runNextConversationSummaryJob({ store, summaryGenerator, now = new Date() }) {
-  if (typeof summaryGenerator !== 'function') return { state: 'DISABLED' };
-  const job = [...store.conversationSummaryJobs.values()].filter((item) => item.state === 'PENDING' && !item.exhausted_at && item.next_attempt_at <= now.toISOString()).sort((a, b) => a.created_at < b.created_at ? -1 : 1)[0];
-  if (!job) return { state: 'IDLE' };
-  store.conversationSummaryJobs.set(job.job_id, Object.freeze({ ...job, state: 'PROCESSING', attempt_count: job.attempt_count + 1, last_error: null }));
-  try {
-    const summary = await createSummaryForJob({ store, job, summaryGenerator, now });
-    if (!summary) {
-      const cancelled = Object.freeze({ ...store.conversationSummaryJobs.get(job.job_id), state: 'CANCELLED', completed_at: now.toISOString() });
-      store.conversationSummaryJobs.set(job.job_id, cancelled);
-      return { state: 'CANCELLED', job_id: job.job_id };
-    }
-    const completed = Object.freeze({ ...store.conversationSummaryJobs.get(job.job_id), state: 'COMPLETED', completed_at: now.toISOString() });
-    store.conversationSummaryJobs.set(job.job_id, completed);
-    return { state: 'COMPLETED', job_id: job.job_id, summary, provider: summary.provider, modelVersion: summary.modelVersion, usage: summary.usage || null };
-  } catch (error) {
-    const current = store.conversationSummaryJobs.get(job.job_id);
-    if (current.attempt_count >= MAX_SUMMARY_JOB_ATTEMPTS) {
-      const exhaustedAt = now.toISOString();
-      const exhausted = Object.freeze({ ...current, state: 'PENDING', exhausted_at: exhaustedAt, next_attempt_at: exhaustedAt, last_error: safeError(error) });
-      store.conversationSummaryJobs.set(job.job_id, exhausted);
-      recordSummaryDeadLetter(store, exhausted, exhaustedAt);
-      return { state: 'DLQ', job_id: job.job_id };
-    }
-    const retrySeconds = Math.min(3600, 2 ** Math.min(current.attempt_count, 12));
-    store.conversationSummaryJobs.set(job.job_id, Object.freeze({ ...current, state: 'PENDING', next_attempt_at: new Date(now.getTime() + retrySeconds * 1000).toISOString(), last_error: safeError(error) }));
-    return { state: 'RETRY_SCHEDULED', job_id: job.job_id };
+async function runNextConversationSummaryJob({ store, summaryGenerator, now, clock = () => now || new Date() }) {
+  if (!generationAllowed() || typeof summaryGenerator !== 'function') return { state:'DISABLED' };
+  if (store.client) throw new Error('USE_PERSISTENT_SUMMARY_REPOSITORY');
+  const started = clock();
+  const due = started.toISOString();
+  const next = [...store.conversationSummaryJobs.values()].filter(item => !item.exhausted_at &&
+    ((item.state === 'PENDING' && item.next_attempt_at <= due) ||
+     (item.state === 'PROCESSING' && item.lease_expires_at <= due)))
+    .sort((a,b) => a.created_at.localeCompare(b.created_at))[0];
+  if (!next) return { state:'IDLE' };
+  const job = Object.freeze({ ...next, state:'PROCESSING', attempt_count:next.attempt_count+1,
+    lease_expires_at:new Date(+started+300000).toISOString(), last_error:null });
+  store.conversationSummaryJobs.set(job.job_id, job);
+  return createSummaryForJob({store,job,summaryGenerator,now:started,clock});
+}
+
+function updateJob(store, job, fields, state = fields.state) {
+  store.conversationSummaryJobs.set(job.job_id, Object.freeze({...job,lease_expires_at:null,...fields}));
+  return {state,job_id:job.job_id};
+}
+
+function retryJob(store,job,now,code) {
+  if (job.attempt_count >= MAX_SUMMARY_JOB_ATTEMPTS) {
+    const exhaustedAt = now.toISOString();
+    recordSummaryDeadLetter(store, job, exhaustedAt);
+    return updateJob(store,job,{state:'PENDING',exhausted_at:exhaustedAt,next_attempt_at:exhaustedAt,last_error:code},'DLQ');
   }
+  const nextAttempt = new Date(+now + (2 ** job.attempt_count)*1000);
+  return updateJob(store,job,{state:'PENDING',next_attempt_at:nextAttempt.toISOString(),last_error:code},'RETRY_SCHEDULED');
+}
+
+function stopJob(store,job,now,reason) {
+  if (reason === 'RECONCILIATION_REQUIRED') return updateJob(store,job,{state:'PENDING',exhausted_at:now.toISOString(),
+    last_error:'SUMMARY_RECONCILIATION_REQUIRED'},reason);
+  if (reason === 'BUDGET_EXHAUSTED') {
+    const tomorrow = new Date(now);
+    tomorrow.setUTCHours(24,0,0,0);
+    return updateJob(store,job,{state:'PENDING',next_attempt_at:tomorrow.toISOString(),last_error:'SUMMARY_BUDGET_EXHAUSTED'},reason);
+  }
+  return updateJob(store,job,{state:'CANCELLED',completed_at:now.toISOString(),last_error:reason});
 }
 
 function recordSummaryDeadLetter(store, job, occurredAt) {
@@ -66,13 +104,13 @@ function recordSummaryDeadLetter(store, job, occurredAt) {
   return deadLetter;
 }
 
-function replayConversationSummaryDeadLetter({ store, jobId, reviewerId, reasonHash, now = new Date() }) {
+function replayConversationSummaryDeadLetter({ store, jobId, reviewerId, reasonHash, summaryGenerator, now = new Date() }) {
   const deadLetter = [...store.conversationSummaryDeadLetters.values()].find((item) => item.job_id === jobId);
   if (!deadLetter) return { state: 'NOT_FOUND' };
   if (deadLetter.replay_count >= 1) return { state: 'REPLAY_LIMIT_REACHED', dead_letter: deadLetter };
   const job = store.conversationSummaryJobs.get(jobId);
   if (!job || !job.exhausted_at) return { state: 'NOT_EXHAUSTED', dead_letter: deadLetter };
-  if (!validReplaySource(store, job)) return { state: 'SOURCE_REVOKED', dead_letter: deadLetter };
+  if (!currentInput(store, job, summaryGenerator, now) || job.last_error === 'SUMMARY_RECONCILIATION_REQUIRED') return { state: 'SOURCE_REVOKED', dead_letter: deadLetter };
   const replayedAt = now.toISOString();
   const replayed = Object.freeze({ ...job, state: 'PENDING', exhausted_at: null, completed_at: null, next_attempt_at: replayedAt, last_error: 'manual summary DLQ replay requested' });
   const updatedDeadLetter = Object.freeze({
@@ -93,55 +131,83 @@ function replayConversationSummaryDeadLetter({ store, jobId, reviewerId, reasonH
   return { state: 'REPLAY_SCHEDULED', summary_job: replayed, dead_letter: updatedDeadLetter };
 }
 
-function validReplaySource(store, job) {
+function currentInput(store, job, summaryGenerator, now) {
+  if (legacy.blocked(store,job.account_id)) return null;
   const account = store.accounts.get(job.account_id);
   const conversation = store.conversations.get(job.conversation_id);
-  if (!account || account.account_status !== 'OPEN' || !conversation || conversation.status === 'DELETED' || account.revocation_epoch !== job.captured_revocation_epoch) return false;
-  return [...store.messages.values()].some((message) => message.conversation_id === job.conversation_id && message.message_id === job.source_to_id && !message.deleted_at);
+  if (account?.account_status !== 'OPEN' || account.deleted_at || account.revocation_epoch !== job.captured_revocation_epoch ||
+      !validCharacter(store, conversation, job.account_id, job.captured_character_version)) return null;
+  const all = messagesForConversation(store, job.conversation_id, now);
+  const source = all.slice(0, all.findIndex(m=>m.message_id === job.source_to_id)+1);
+  const previous = validSummary([...store.conversationSummaries.values()], all, job.conversation_id, account.revocation_epoch, now.toISOString());
+  return eligibleInput(job,conversation.character_id,source,previous,summaryGenerator);
 }
 
-async function createSummaryForJob({ store, job, summaryGenerator, now }) {
+async function createSummaryForJob({ store, job, summaryGenerator, now, clock = () => now || new Date() }) {
+  const ownsLease = time => {
+    const current = store.conversationSummaryJobs.get(job.job_id);
+    return current === job && current.state === 'PROCESSING' && current.lease_expires_at > time.toISOString();
+  };
+  const stale = {state:'CANCELLED',job_id:job.job_id};
+  if (!ownsLease(now)) return stale;
+  const input = currentInput(store,job,summaryGenerator,now);
+  if (!input) return stopJob(store,job,now,'SUMMARY_SCOPE_REVOKED');
+  const ledger = store.conversationSummaryDispatches ??= new Map();
+  const key = dispatchKey(job);
+  const rows = [...ledger.values()].filter(row => row.account_id === job.account_id && row.state !== 'LOCAL_FAILURE');
+  const used = rows.filter(row => row.reserved_at.slice(0,10) === now.toISOString().slice(0,10)).length;
+  const plan = planDispatch(job,input,rows.filter(row=>row.input_key===key),used);
+  if (!plan.call) return stopJob(store,job,now,plan.state);
+  const call = Object.freeze({...plan.call,reserved_at:now.toISOString()});
+  ledger.set(call.call_id,call);
+  const {receipt,generated} = await invokeSummary(job,input,call,summaryGenerator);
+  const finished = clock();
+  const createdAt = finished.toISOString();
+  ledger.set(call.call_id,Object.freeze({...call,...receipt,responded_at:createdAt}));
+  if (!ownsLease(finished)) return stale;
+  if (receipt.state === 'UNKNOWN') return stopJob(store,job,finished,'RECONCILIATION_REQUIRED');
+  const refreshed = currentInput(store,job,summaryGenerator,finished);
+  if (!refreshed) return stopJob(store,job,finished,'SUMMARY_SCOPE_REVOKED');
+  if (receipt.state === 'LOCAL_FAILURE' || (receipt.state === 'INVALID' && call.call_number < 2))
+    return retryJob(store,job,finished,'SUMMARY_'+receipt.state);
+  if (receipt.state !== 'RETURNED') return stopJob(store,job,finished,'SUMMARY_'+receipt.state);
   const account = store.accounts.get(job.account_id);
-  const conversation = store.conversations.get(job.conversation_id);
-  if (!account || !conversation || account.account_status !== 'OPEN' || conversation.status === 'DELETED' || account.revocation_epoch !== job.captured_revocation_epoch) return null;
-  const allMessages = messagesForConversation(store, job.conversation_id);
-  const endIndex = allMessages.findIndex((message) => message.message_id === job.source_to_id);
-  if (endIndex < 0) return null;
-  const source = allMessages.slice(0, endIndex + 1);
-  const previous = validSummary([...store.conversationSummaries.values()], allMessages, job.conversation_id, account.revocation_epoch, now.toISOString());
-  const pending = previous ? messagesAfter(source, previous.source_to_id) : source;
-  if (pending.length !== COMPLETED_TURN_MESSAGE_THRESHOLD) return null;
-  const sourceSnapshot = JSON.stringify(source.map(({ message_id, actor, text }) => ({ message_id, actor, text })));
-  const result = await summaryGenerator({
-    conversationId: job.conversation_id,
-    previousSummary: previous ? previous.text : null,
-    messages: pending.map(({ message_id, actor, text }) => ({ message_id, actor, text }))
-  });
-  if (!result || typeof result.text !== 'string' || !result.text.trim() || !result.provider || !result.modelVersion) throw new TypeError('conversation summary generator returned invalid result');
-  // Commit-time checks are deliberate: a summary is derived data and must lose
-  // to a deletion/revocation which happened while its model call was in flight.
-  const current = messagesForConversation(store, job.conversation_id);
-  if (account.account_status !== 'OPEN' || account.revocation_epoch !== job.captured_revocation_epoch || conversation.status === 'DELETED' || current.findIndex((message) => message.message_id === job.source_to_id) < 0) return null;
-  const createdAt = now.toISOString();
-  const currentSource = current.slice(0, current.findIndex((message) => message.message_id === job.source_to_id) + 1);
-  if (sourceSnapshot !== JSON.stringify(currentSource.map(({ message_id, actor, text }) => ({ message_id, actor, text })))) return null;
-  const retentionExpiresAt = earliestRetentionExpiry(currentSource, account.raw_interaction_retention_days, now);
   const summary = createSummary({
-    summaryId: store.next('sum'), accountId: account.account_id, conversationId: job.conversation_id,
-    messages: currentSource, revocationEpoch: job.captured_revocation_epoch, text: result.text,
-    modelRouteId: result.modelVersion, promptVersion: result.promptVersion || SUMMARY_PROMPT_VERSION,
-    retentionExpiresAt, createdAt
+    summaryId:store.next('sum'), accountId:job.account_id, conversationId:job.conversation_id,
+    messages:refreshed.included, revocationEpoch:job.captured_revocation_epoch, text:generated.text,
+    modelRouteId:generated.modelVersion, promptVersion:generated.promptVersion || SUMMARY_PROMPT_VERSION,
+    retentionExpiresAt:earliestRetentionExpiry(refreshed.included,account.raw_interaction_retention_days,finished), createdAt
   });
   for (const superseded of supersedeActiveSummaries([...store.conversationSummaries.values()], job.conversation_id, createdAt)) {
-    store.conversationSummaries.set(superseded.summary_id, superseded);
+    store.conversationSummaries.set(superseded.summary_id,superseded);
   }
-  store.conversationSummaries.set(summary.summary_id, summary);
-  return { summary, provider: result.provider, modelVersion: result.modelVersion, usage: result.usage || null };
+  store.conversationSummaries.set(summary.summary_id,summary);
+  const completed = updateJob(store,job,{state:'COMPLETED',completed_at:createdAt});
+  enqueueConversationSummary({store,account,conversation:store.conversations.get(job.conversation_id),
+    summaryGenerator,allowPrevious:job.allow_previous_summary,now:finished});
+  const metadata = {provider:generated.provider,modelVersion:generated.modelVersion,usage:generated.usage || null};
+  return {...completed,...metadata,summary:{summary,...metadata}};
 }
 
-function messagesForConversation(store, conversationId) {
-  return [...store.messages.values()].filter((message) => message.conversation_id === conversationId && !message.deleted_at)
-    .sort((a, b) => a.created_at === b.created_at ? String(a.message_id).localeCompare(String(b.message_id)) : a.created_at < b.created_at ? -1 : 1);
+function validCharacter(store, conversation, accountId, version) {
+  const character = store.characters?.get(conversation?.character_id);
+  return Boolean(privateSummarySource(conversation) && !conversation.deleted_at && conversation.status !== 'DELETED' &&
+    character && character.account_id === accountId && conversation.account_id === accountId && character.status === 'ACTIVE' &&
+    !character.deleted_at && Number.isSafeInteger(character.version) && (version === undefined || character.version === version));
+}
+
+function privateSummarySource(item) {
+  return Boolean(item && (item.domain === undefined || item.domain === 'PRIVATE_REAL') &&
+    (item.surface === undefined || item.surface === 'PRIVATE') && !item.room_id && !item.activity_id);
+}
+
+function messagesForConversation(store, conversationId, now) {
+  const conversation = store.conversations.get(conversationId);
+  const policy = require('./memory-fact-controls').factRecallFilter(store,conversation.account_id,conversation.character_id,'');
+  return completedSources([...store.messages.values()].filter(message =>
+    message.conversation_id === conversationId && privateSummarySource(message) && !legacy.scopedSource(message) &&
+    !retentionExpired(message, now.getTime()) &&
+    policy.allowMessage(message)).sort(compareMessages));
 }
 function messagesAfter(messages, messageId) {
   const index = messages.findIndex((message) => message.message_id === messageId);
@@ -151,7 +217,6 @@ function earliestRetentionExpiry(messages, days, now) {
   const expiries = messages.map((message) => message.retention_expires_at).filter(Boolean).sort();
   return expiries[0] || new Date(now.getTime() + (Number.isInteger(days) ? days : 90) * 86400000).toISOString();
 }
-function safeError(error) { return String(error?.message || 'conversation summary worker failed').replace(/[\r\n\t]+/g, ' ').slice(0, 1000); }
 function cancelConversationSummaryJobs(store, conversationId, now = new Date().toISOString()) {
   for (const job of store.conversationSummaryJobs.values()) {
     if (job.conversation_id !== conversationId || !['PENDING', 'PROCESSING'].includes(job.state)) continue;
@@ -160,7 +225,10 @@ function cancelConversationSummaryJobs(store, conversationId, now = new Date().t
 }
 function startConversationSummaryWorker(store, summaryGenerator, { intervalMs = 5_000, clock = () => new Date() } = {}) {
   if (typeof summaryGenerator !== 'function') return { stop() {} };
-  const run = () => runNextConversationSummaryJob({ store, summaryGenerator, now: clock() }).catch(() => {});
+  const run = () => runNextConversationSummaryJob({ store, summaryGenerator, clock }).catch(() => {
+    console.error('SUMMARY_WORKER_FAILED');
+    return {state:'FAILED'};
+  });
   const timer = setInterval(run, intervalMs);
   timer.unref();
   return { stop: () => clearInterval(timer), runOnce: run };

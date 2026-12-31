@@ -1,0 +1,1238 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "栖语国内版 V4.1 隔离增量契约",
+    "version": "4.1.0-rc.local",
+    "description": "供隔离模式和命中范围的本地账号验证。与 openapi.yaml 共用路径定义。角色和账号由服务端核验，客户端能力头不能授权。旧候选、事件、点赞及消息引用的兼容条款见主契约。"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:3000"
+    }
+  ],
+  "security": [
+    {
+      "syntheticBearer": []
+    }
+  ],
+  "paths": {
+    "/api/v1/privacy/automatic-memory": {
+      "get": {
+        "operationId": "memory41_getScope",
+        "summary": "读取声明、实际允许类别和范围凭据",
+        "parameters": [
+          {
+            "name": "conversation_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {"$ref": "#/components/parameters/Client"}
+        ],
+        "responses": {
+          "200": {
+            "description": "读取声明、实际允许类别和范围凭据",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ReadPreferences"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "memory41_setScope",
+        "summary": "选择记忆类别、暂停使用或停止新增",
+        "parameters": [
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Settings"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "选择记忆类别、暂停使用或停止新增",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Preferences"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{conversationId}/memory-mode": {
+      "post": {
+        "operationId": "memory41_setMode",
+        "summary": "切换临时聊天区间",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ChooseMode"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "切换临时聊天区间",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Mode"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/relationship-assets/{assetId}/usage": {
+      "post": {
+        "operationId": "memory41_changeUse",
+        "summary": "更新具体来源的使用限制",
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ChangeUse"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新具体来源的使用限制",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Usage"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/memory-controls": {
+      "get": {
+        "operationId": "memory41_getControls",
+        "summary": "读取当前角色可解除的限制",
+        "parameters": [
+          {
+            "name": "character_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {"$ref": "#/components/parameters/Client"}
+        ],
+        "responses": {
+          "200": {
+            "description": "读取当前角色可解除的限制",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Controls"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/memory-controls/{controlId}/release": {
+      "post": {
+        "operationId": "memory41_release",
+        "summary": "解除指定限制",
+        "parameters": [
+          {
+            "name": "controlId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Release"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "解除指定限制",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Released"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/relationship-assets/{assetId}/continuation-actions": {
+      "post": {
+        "operationId": "memory41_transition",
+        "summary": "结束、取消或改期",
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ChangeContinuation"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "结束、取消或改期",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Transition"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{messageId}/memory-presentation": {
+      "post": {
+        "operationId": "memory41_observePresentation",
+        "summary": "记录本地轻问已呈现",
+        "parameters": [
+          {
+            "name": "messageId",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Presentation"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "记录本地轻问已呈现",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Presented"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/memory-clear/preview": {
+      "post": {
+        "operationId": "memory41_preview",
+        "summary": "预览清除范围与保留项",
+        "parameters": [
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/PreviewRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "预览清除范围与保留项",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Preview"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/memory-clear/commit": {
+      "post": {
+        "operationId": "memory41_commit",
+        "summary": "确认清除与领取清理回执",
+        "parameters": [
+          {"$ref": "#/components/parameters/Client"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/CommitRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "确认清除与领取清理回执",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Commit"}
+              }
+            }
+          },
+          "default": {
+            "description": "请求无效、尚未授权、目标不可用、状态变化或控制不可验证",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Fault"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "syntheticBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "parameters": {
+      "Client": {
+        "name": "X-Memory-Scope",
+        "in": "header",
+        "description": "声明能展示 V4.1。旧端省略后无权展示新类别。",
+        "schema": {"const": "v4.1"}
+      },
+      "Idempotency": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "schemas": {
+      "Preferences": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "source",
+          "version",
+          "scope_version",
+          "read_paused",
+          "allowed_categories",
+          "available_categories",
+          "control_revision",
+          "capabilities"
+        ],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "scope_version": {"const": "v4.1"},
+          "read_paused": {"type": "boolean"},
+          "allowed_categories": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "Q1",
+                "Q2",
+                "Q3",
+                "Q4",
+                "Q5",
+                "Q6",
+                "Q7",
+                "Q8"
+              ]
+            }
+          },
+          "available_categories": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "Q1",
+                "Q2",
+                "Q3",
+                "Q4",
+                "Q5",
+                "Q6",
+                "Q7",
+                "Q8"
+              ]
+            }
+          },
+          "control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "ReadPreferences": {
+        "allOf": [
+          {"$ref": "#/components/schemas/Preferences"},
+          {
+            "type": "object",
+            "required": [
+              "scope_token"
+            ],
+            "properties": {
+              "scope_token": {
+                "type": "string",
+                "minLength": 1
+              },
+              "memory_mode": {"$ref": "#/components/schemas/Mode"}
+            }
+          }
+        ]
+      },
+      "Settings": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "expected_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "read_paused": {"type": "boolean"},
+          "scope_token": {
+            "type": "string",
+            "minLength": 1
+          },
+          "scope_version": {"const": "v4.1"},
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "Q1",
+                "Q2",
+                "Q3",
+                "Q4",
+                "Q5",
+                "Q6",
+                "Q7",
+                "Q8"
+              ]
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
+        "additionalProperties": false,
+        "dependentRequired": {
+          "read_paused": [
+            "expected_version"
+          ],
+          "scope_version": [
+            "scope_token",
+            "categories",
+            "expected_version"
+          ],
+          "scope_token": [
+            "scope_version",
+            "categories",
+            "expected_version"
+          ],
+          "categories": [
+            "scope_version",
+            "scope_token",
+            "expected_version"
+          ]
+        },
+        "if": {
+          "required": [
+            "categories"
+          ]
+        },
+        "then": {
+          "properties": {
+            "enabled": {"const": true}
+          }
+        }
+      },
+      "Mode": {
+        "type": "object",
+        "required": [
+          "mode",
+          "version"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "TEMPORARY",
+              "RESUME"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "ChooseMode": {
+        "type": "object",
+        "required": [
+          "mode",
+          "expected_version"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "TEMPORARY",
+              "RESUME"
+            ]
+          },
+          "expected_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChangeUse": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "expected_control_revision",
+          "action"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected_control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "SUPPRESS",
+              "RESTORE",
+              "NO_PROMPT",
+              "ALLOW_PROMPT"
+            ]
+          },
+          "message_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reply_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "additionalProperties": false,
+        "dependentRequired": {
+          "message_id": [
+            "reply_version"
+          ],
+          "reply_version": [
+            "message_id"
+          ]
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "required": [
+          "result",
+          "control_revision",
+          "usage_state",
+          "restrictions",
+          "allowed_actions"
+        ],
+        "properties": {
+          "result": {"const": "APPLIED"},
+          "control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "usage_state": {
+            "type": "string",
+            "minLength": 1
+          },
+          "restrictions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "allowed_actions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "Controls": {
+        "type": "object",
+        "required": [
+          "control_revision",
+          "controls"
+        ],
+        "properties": {
+          "control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "control_id",
+                "character_id",
+                "kind",
+                "version",
+                "can_release",
+                "control_revision"
+              ],
+              "properties": {
+                "control_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "character_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "kind": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "can_release": {"type": "boolean"},
+                "control_revision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "Release": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "expected_control_revision"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected_control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "additionalProperties": false
+      },
+      "Released": {
+        "type": "object",
+        "required": [
+          "result",
+          "control_revision"
+        ],
+        "properties": {
+          "result": {"const": "RELEASED"},
+          "control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "ChangeContinuation": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "expected_control_revision",
+          "action",
+          "expected_continuation_revision"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected_control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "CANCEL",
+              "COMPLETE",
+              "RESCHEDULE"
+            ]
+          },
+          "expected_continuation_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "scheduled_at": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "Z$"
+          }
+        },
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "action": {"const": "RESCHEDULE"}
+          }
+        },
+        "then": {
+          "required": [
+            "scheduled_at"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "scheduled_at"
+            ]
+          }
+        }
+      },
+      "Transition": {
+        "type": "object",
+        "required": [
+          "result",
+          "task_state",
+          "opportunity_state",
+          "can_prompt",
+          "continuation_revision",
+          "control_revision",
+          "independent_moment_unchanged"
+        ],
+        "properties": {
+          "result": {"const": "APPLIED"},
+          "task_state": {
+            "type": "string",
+            "enum": [
+              "DONE",
+              "CANCELLED",
+              "OPEN"
+            ]
+          },
+          "opportunity_state": {
+            "type": "string",
+            "enum": [
+              "WAITING",
+              "CLOSED"
+            ]
+          },
+          "can_prompt": {"const": false},
+          "continuation_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "independent_moment_unchanged": {"const": true}
+        }
+      },
+      "Presentation": {
+        "type": "object",
+        "required": [
+          "token",
+          "version",
+          "segment"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "segment": {"const": "LOCAL_RENDER"}
+        },
+        "additionalProperties": false
+      },
+      "Presented": {
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {"const": "PRESENTED"}
+        },
+        "additionalProperties": false
+      },
+      "PreviewRequest": {
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "CHARACTER",
+              "ACCOUNT"
+            ]
+          },
+          "character_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "scope": {"const": "CHARACTER"}
+          }
+        },
+        "then": {
+          "required": [
+            "character_id"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "character_id"
+            ]
+          }
+        }
+      },
+      "Preview": {
+        "type": "object",
+        "required": [
+          "scope",
+          "character_id",
+          "impact_version",
+          "history_visible",
+          "affected",
+          "retained",
+          "preview_token"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "CHARACTER",
+              "ACCOUNT"
+            ]
+          },
+          "character_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "impact_version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "history_visible": {"const": true},
+          "affected": {
+            "type": "object",
+            "required": [
+              "assets",
+              "candidates",
+              "life_events"
+            ],
+            "properties": {
+              "assets": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "candidates": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "life_events": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            }
+          },
+          "retained": {
+            "type": "object",
+            "required": [
+              "chat_history",
+              "account"
+            ],
+            "properties": {
+              "chat_history": {"const": true},
+              "account": {"const": true}
+            }
+          },
+          "preview_token": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "CommitRequest": {
+        "type": "object",
+        "required": [
+          "scope",
+          "impact_version",
+          "preview_token",
+          "confirm"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "CHARACTER",
+              "ACCOUNT"
+            ]
+          },
+          "character_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "impact_version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "preview_token": {
+            "type": "string",
+            "minLength": 1
+          },
+          "confirm": {"const": true}
+        },
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "scope": {"const": "CHARACTER"}
+          }
+        },
+        "then": {
+          "required": [
+            "character_id"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "character_id"
+            ]
+          }
+        }
+      },
+      "Commit": {
+        "type": "object",
+        "required": [
+          "scope",
+          "character_id",
+          "impact_version",
+          "history_visible",
+          "affected",
+          "retained",
+          "control_revision",
+          "read_paused",
+          "deletion_job",
+          "deletion_jobs"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "CHARACTER",
+              "ACCOUNT"
+            ]
+          },
+          "character_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "impact_version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "history_visible": {"const": true},
+          "affected": {
+            "type": "object",
+            "required": [
+              "assets",
+              "candidates",
+              "life_events"
+            ],
+            "properties": {
+              "assets": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "candidates": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "life_events": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            }
+          },
+          "retained": {
+            "type": "object",
+            "required": [
+              "chat_history",
+              "account"
+            ],
+            "properties": {
+              "chat_history": {"const": true},
+              "account": {"const": true}
+            }
+          },
+          "control_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "read_paused": {"type": "boolean"},
+          "deletion_job": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "deletion_jobs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "deletion_job_id",
+                "state"
+              ],
+              "properties": {
+                "deletion_job_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "state": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "Fault": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

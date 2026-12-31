@@ -36,6 +36,32 @@ function seededStore({ scheduledAt = DUE, preferences } = {}) {
   return { store, event, job };
 }
 
+test('worker：暂停或同一角色禁提时不取标题，独立许可和其他角色不受影响', async () => {
+  const now = new Date('2026-10-02T06:31:00.000Z');
+  for (const kind of ['PAUSE','NO_PROMPT','SUPPRESS','ROLE_PAUSE','TEMPORARY','OTHER']) {
+    const {store} = seededStore();
+    const controls = new Map([['rule',{kind,active:kind!=='TEMPORARY' && kind!=='PAUSE',
+      character_id:kind==='OTHER'?'different':CHARACTER}]]);
+    const modes = new Map([['cnv_1',{mode:kind==='TEMPORARY'?'TEMPORARY':'RESUME'}]]);
+    store.memoryV41State=new Map([[ACCOUNT,{controls,modes,paused:kind==='PAUSE'}]]);
+    let calls=0;
+    const result=await runNextFollowupJob({store,now,composer:async()=>{calls++;return {text:'提醒'}}});
+    assert.equal(result.state,kind==='OTHER'?'PUBLISHED':'IDLE',kind);
+    assert.equal(calls,kind==='OTHER'?1:0,kind);
+  }
+});
+
+test('worker：措辞期间暂停时不发送、不占每日槽位', async () => {
+  const {store} = seededStore();
+  const result=await runNextFollowupJob({store,now:new Date('2026-10-02T06:31:00.000Z'),composer:async()=>{
+    store.memoryV41State=new Map([[ACCOUNT,{paused:true}]]);
+    return {text:'延迟返回的跟进'};
+  }});
+  assert.equal(result.state,'CANCELLED');
+  assert.equal(store.proactiveMessages.size,0);
+  assert.equal(store.proactiveDailySlots.size,0);
+});
+
 test('worker：双 Worker 并发恰一胜——慢 composer 下仅一条 PUBLISHED 消息', async () => {
   const { store } = seededStore();
   const slowComposer = async () => { await new Promise((resolve) => setTimeout(resolve, 30)); return { text: '「周五的产品经理面试」到时间啦，按你练过的来就好。', provider: 'qwen', modelVersion: 'm' }; };
@@ -163,4 +189,19 @@ test('worker：失败退避 3 次后 FAILED；调度偏差 P95 ≤10min', async 
   assert.equal(drifts.length, 1, `states: ${[...batchStore.followupJobs.values()].map((item) => item.state).join(',')}`);
   assert.ok(drifts[0] <= 10 * 60 * 1000, `P95 调度偏差 ${drifts[0]}ms ≤ 10min`);
   assert.equal([...batchStore.followupJobs.values()].filter((item) => item.state === 'EXPIRED').length, 99, '同日其余任务全部 EXPIRED');
+});
+
+test('archive or archive-restore during composition cancels followup without claiming quota', async () => {
+  for (const restore of [false, true]) {
+    const { store } = seededStore();
+    store.characters.get(CHARACTER).version = 1;
+    const result = await runNextFollowupJob({ store, now: new Date('2026-10-02T06:31:00.000Z'), composer: async () => {
+      store.characters.get(CHARACTER).status = restore ? 'ACTIVE' : 'ARCHIVED';
+      store.characters.get(CHARACTER).version = restore ? 3 : 2;
+      return { text: '晚到内容', provider: 'test', modelVersion: 'test' };
+    } });
+    assert.equal(result.state, 'CANCELLED');
+    assert.equal(store.proactiveMessages.size, 0);
+    assert.equal(store.proactiveDailySlots.size, 0);
+  }
 });

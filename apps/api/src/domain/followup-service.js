@@ -28,6 +28,11 @@ function computeLocalDateInZone(iso, timeZone) {
 // 开启一次跟进（幂等）：同 (event_id, event_version, kind, due_at) 已有在途
 // 任务时返回既有行（PUT 重放语义）。字段合法性由 followup-schema 校验。
 function grantFollowup({ store, account, event, validated, now = new Date() } = {}) {
+  const current = store.lifeEvents.get(event.event_id);
+  if ((event.domain !== undefined && event.domain !== 'REAL_LIFE') ||
+      (current && (current.deleted_at || current.version !== event.version || current.domain !== event.domain))) {
+    throw Object.assign(new Error('请重新确认现实事件后再开启提醒'), { status: 409, code: 'STATE_TRANSITION_INVALID' });
+  }
   const existing = [...store.followupJobs.values()].find((job) =>
     job.event_id === event.event_id && job.event_version === event.version
     && job.followup_kind === validated.followup_kind && job.due_at === validated.due_at
@@ -79,20 +84,33 @@ function grantFollowup({ store, account, event, validated, now = new Date() } = 
 // 撤销许可 + 取消在途任务（同一次调用=同事务语义；HTTP DELETE 与删除事件联动共用）。
 function revokeFollowup({ store, accountId, eventId, now = new Date() } = {}) {
   let grantsRevoked = 0;
-  let jobsCancelled = 0;
   for (const grant of store.followupGrants.values()) {
     if (grant.account_id === accountId && grant.event_id === eventId && grant.state === 'ACTIVE') {
       store.followupGrants.set(grant.grant_id, Object.freeze({ ...grant, state: 'REVOKED', revoked_at: now.toISOString(), version: grant.version + 1 }));
       grantsRevoked += 1;
     }
   }
+  const jobsCancelled = cancelPendingJobs(store, accountId, eventId, 'followup revoked');
+  return { grants_revoked: grantsRevoked, jobs_cancelled: jobsCancelled };
+}
+
+function cancelPendingJobs(store, accountId, eventId, reason) {
+  let jobsCancelled = 0;
   for (const job of store.followupJobs.values()) {
     if (job.account_id === accountId && job.event_id === eventId && FOLLOWUP_JOB_IN_FLIGHT_STATES.includes(job.state)) {
-      store.followupJobs.set(job.job_id, Object.freeze({ ...job, state: 'CANCELLED', lease_owner: null, lease_expires_at: null, last_error: 'followup revoked' }));
+      store.followupJobs.set(job.job_id, Object.freeze({ ...job, state: 'CANCELLED', lease_owner: null, lease_expires_at: null, last_error: reason }));
       jobsCancelled += 1;
     }
   }
-  return { grants_revoked: grantsRevoked, jobs_cancelled: jobsCancelled };
+  return jobsCancelled;
+}
+
+// A pending correction stops delivery immediately, including outstanding
+// leases. Confirmation invalidates the previous grant through event revision.
+function blockFollowupsForDomainChange({ store, accountId, eventId }) {
+  const event = store.lifeEvents.get(eventId);
+  if (!event || event.account_id !== accountId || event.deleted_at) return { jobs_cancelled: 0 };
+  return { jobs_cancelled: cancelPendingJobs(store, accountId, eventId, 'domain confirmation pending') };
 }
 
 // A3 计划联动：按 grant_id 精确撤销一条许可（含其在途任务）。计划暂停/取消
@@ -173,6 +191,8 @@ function revokeFollowupsOnDeletion({ store, event, now = new Date() } = {}) {
 function evaluateFollowupPublish({ event, grant, job, account, preferences, sentAt = [], now = new Date() } = {}) {
   const fail = (action, reason, extra = {}) => ({ action, reason, ...extra });
   if (!event || event.deleted_at) return fail('CANCEL', 'EVENT_DELETED');
+  if (event.domain !== undefined && event.domain !== 'REAL_LIFE') return fail('CANCEL', 'EVENT_NOT_REAL');
+  if (event.status === 'CANCELLED') return fail('CANCEL', 'EVENT_CANCELLED');
   if (!grant || grant.state !== 'ACTIVE') return fail('CANCEL', 'GRANT_NOT_ACTIVE');
   if (job.event_version !== event.version) return fail('CANCEL', 'EVENT_VERSION_MISMATCH');
   if (!account || account.account_status !== 'OPEN') return fail('CANCEL', 'ACCOUNT_NOT_OPEN');
@@ -259,7 +279,7 @@ function publicFollowupJob(job) {
 module.exports = {
   FOLLOWUP_JOB_IN_FLIGHT_STATES,
   computeLocalDateInZone, grantFollowup, revokeFollowup, revokeFollowupGrantById, listFollowupStatus, bumpFollowupSuppression,
-  invalidateFollowupsOnRevision, revokeFollowupsOnDeletion,
+  invalidateFollowupsOnRevision, revokeFollowupsOnDeletion, blockFollowupsForDomainChange,
   evaluateFollowupPublish, claimDailySlot, transitionFollowupJob,
   publicFollowupGrant, publicFollowupJob
 };

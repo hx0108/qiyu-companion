@@ -1,0 +1,22 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const reservePath=require.resolve('../src/persistence/postgres-room-input-reserve');
+const finalizePath=require.resolve('../src/persistence/postgres-room-input-finalize');
+const repoPath=require.resolve('../src/persistence/postgres-room-input-moderation');
+let initial,finalized,unknown;
+require(reservePath);require(finalizePath);require(repoPath);
+require.cache[reservePath].exports={reserveRoomInputRequest:async()=>initial};
+require.cache[finalizePath].exports={finalizeRoomInputRequest:async args=>{finalized=args;return args.result||{replayed:true};}};
+require.cache[repoPath].exports={markRoomInputModerationUnknown:async(_client,args)=>{unknown=args;}};
+const {processRoomInputRequest}=require('../src/persistence/postgres-room-input-service');
+test('service prioritizes safety, preserves outcomes, and does not retry unknown',async()=>{
+ let calls=0;const store={withAccountTransaction:async(_id,fn)=>fn({client:{}})};
+ const args={store,accountId:'a',roomId:'r',requestKey:'k',body:{text:'hello',client_message_id:'x'},moderate:async()=>{calls++;return {decision:'REVIEW'};},execute:async()=>{},authorizeReplay:async()=>{}};
+ initial={safety:{code:'CRISIS'},room:{}};assert.equal((await processRoomInputRequest(args)).safety.code,'CRISIS');assert.equal(calls,0);
+ initial={reservation:{created:true,record:{request_key:'k'}},requestHash:'h',clientActionId:'x'};
+ assert.equal((await processRoomInputRequest(args)).decision,'REVIEW');assert.equal(finalized.requestHash,'h');
+ assert.equal((await processRoomInputRequest({...args,moderate:async()=>({decision:'BLOCK'})})).decision,'BLOCK');
+ await assert.rejects(processRoomInputRequest({...args,moderate:async()=>{throw Error('provider');}}),/provider/);assert.equal(unknown.requestKey,'k');
+ initial.reservation={created:false,record:{state:'APPROVED',request_key:'k'}};assert.deepEqual(await processRoomInputRequest(args),{replayed:true});assert.equal(calls,1);
+ initial.reservation.record.state='UNKNOWN';await assert.rejects(processRoomInputRequest(args),{message:'ROOM_MODERATION_OUTCOME_PENDING'});assert.equal(calls,1);
+});
