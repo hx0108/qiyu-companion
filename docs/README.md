@@ -6,6 +6,8 @@
 
 | 工作内容 | 入口 | 适用范围 |
 | --- | --- | --- |
+| 看产品取舍 | [产品策略](strategy/README.md) · [角色与记忆](product/decisions.md) · [双语首屏](product/samarna.md) | 从目标场景、备选方案和代价，追溯到交互、实现与验收。 |
+| 看效果与业务验证 | [AI 评测](ai-evaluation/README.md) · [用户研究与指标](research/README.md) · [商业化](business/README.md) | 区分模型历史样本、可复跑的本地测试与待验证的业务假设。 |
 | 查需求、交互与验收条件 | [产品文档中心](product/README.md) · [设计规范](design/DESIGN.md) | 国内、沙特分开维护。各专项同时列出需求与实现。 |
 | 跑本地演示 | [启动命令](../README.md#本机体验) · [邀请演示 Web](../apps/web/README.md) · [沙特站](../markets/me-sa/README.md) | 使用合成数据。邀请演示和国内邮箱入口各有独立前端。 |
 | 接入国内服务 | [API](../apps/api/README.md) · [OpenAPI](../contracts/openapi.yaml) · [邮箱站](../development/.email-release/candidate/apps/web/app.js) · [运营台](../apps/ops/README.md) | 核对精确路由、资格和同意状态。 |

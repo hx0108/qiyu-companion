@@ -23,6 +23,8 @@ output/
 build_pricing_notebook.py
 外部验证包/02_供应商询价包.md
 外部验证包/02A_供应商报价回填.csv
+docs/research/02_供应商询价包.md
+docs/research/02A_供应商报价回填.csv
 
 # 系统文件
 .DS_Store

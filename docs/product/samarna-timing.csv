@@ -1,0 +1,5 @@
+build,language,email_mounted_ms,ready_ms,welcome_images_bytes,scripts_and_styles_bytes,images_ready_at_mount
+059-v9,ar,2495,3626,1306206,201481,false
+059-v9,en,2110,3267,1306206,201481,false
+060-v10,ar,2412,2412,217996,64009,true
+060-v10,en,2079,2079,217996,64009,true

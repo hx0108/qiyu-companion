@@ -1,5 +1,37 @@
 # 双版本仓库验证 · 2026-12-31
 
+## 产品案例专项复测
+
+这些检查在同一份公开工程中分别执行，存在重叠，不能与下方整套测试相加。使用合成数据，未调用付费模型或支付渠道。
+
+| 本地检查 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| [角色创建评测](ai-evaluation/README.md#如何复核) · 提示词 `role-creation.v9.1.3` | 160 条用例，308 次执行 | 0 | 0 |
+| 输出策略、记忆控制和来源撤回 | 28 | 0 | 0 |
+| 沙特剧场路径与选择 | 6 | 0 | 0 |
+| 角色、记忆、剧场、指标、月卡等十个测试文件，显式指定 PGlite | 95 | 0 | 0 |
+
+最后一组初次执行时通过 86 项，失败 0 项，两组数据库测试跳过。指定项目已安装的 PGlite 后，数据库组内用例也参与执行，最终计数以第二次为准。安装两站依赖后，在仓库根目录执行以下 PowerShell 命令，可在本机复核这组结果。
+
+```powershell
+$env:QIYU_ANALYTICS_PGLITE_MODULE=(Resolve-Path 'apps/api/node_modules/@electric-sql/pglite').Path
+node --test `
+  apps/api/test/role-creation-http.test.js `
+  apps/api/test/memory-v41-controls.test.js `
+  apps/api/test/story-v2.test.js `
+  apps/api/test/continuity-d30-report.test.js `
+  apps/api/test/model-output-policy.test.js `
+  apps/api/test/cn-membership.test.js `
+  apps/api/test/cn-membership-usage.test.js `
+  apps/api/test/cn-month-sales.test.js `
+  markets/me-sa/test/story-graph.test.mjs `
+  markets/me-sa/test/story-clock.test.mjs
+```
+
+前三组命令见[评测方法](ai-evaluation/README.md#如何复核)。[持续集成](../.github/workflows/ci.yml)单独运行角色创建合成评测，结果中同时记录用例集摘要、开发样本属性与真实模型调用数。
+
+## 双站完整回归记录
+
 在 Windows、Node.js 22.16.0 与本机隔离浏览器中运行。安装 API 和沙特站各自锁定的 npm 依赖后执行下列命令。所有测试使用合成数据。下表按命令分列，避免把重跑或重叠检查累加。
 
 | 工作目录 | 命令 | 通过 | 失败 | 跳过 |

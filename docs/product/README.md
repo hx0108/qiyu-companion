@@ -2,7 +2,16 @@
 
 [项目首页](../../README.md) · [产品决策](decisions.md) · [界面图集](../screenshots/README.md) · [版本状态](../../development/CURRENT_PRODUCT_STATUS.md) · [工程文档](../README.md)
 
-想了解栖语的核心体验，可以先看[一个角色怎样接续上次的对话](decisions.md#主动提起与主动查询)，再看[同一个角色怎样进入剧场](decisions.md#停止之后)。下表将每项需求、技术方案和可复核的行为放在一起。
+## 产品判断与验证
+
+| 我关心的问题 | 案例与依据 |
+| --- | --- |
+| 为什么从长期角色切入，怎样划分两个市场的需求？ | [定位、竞品研究与我的分工](../strategy/README.md) |
+| 试聊、日常对话和故事各自能留下什么？ | [角色与记忆的使用边界](decisions.md) |
+| 阿语和英语欢迎页，怎样才算加载完成？ | [Samarna 首屏复盘](samarna.md) · [四条计时记录](samarna-timing.csv) |
+| 模型答应模仿第三人，自动检查为什么给了通过？ | [误判复盘、记忆流程与评测方法](../ai-evaluation/README.md) |
+| 回访是否来自更好的连续性，应该把谁算进分母？ | [研究任务、D30 口径与合成回放](../research/README.md) |
+| 国内月卡怎样配额，何时才值得扩大收费？ | [价格假设、成本与复购](../business/README.md) |
 
 ## 产品与实现
 
