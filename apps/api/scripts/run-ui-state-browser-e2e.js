@@ -40,7 +40,10 @@ async function main() {
     if (expectedText) assert.ok(metrics.text.includes(expectedText), `${id}: missing ${expectedText}`);
     results.push({ id, passed: true }); console.log('PASS ' + id);
   }
-  const nav = name => page.getByRole('button', { name, exact: true }).click();
+  // The message form can render before character creation has released the busy guard.
+  // Match the actual navigation only when its click handler can accept input.
+  const nav = name => page.locator('#app:not([aria-busy="true"]) nav.apricot-nav')
+    .getByRole('button', { name, exact: true }).click();
   try {
     await page.goto(origin);
     await check('login', '#trial-login-form', '邀请码');
@@ -62,11 +65,13 @@ async function main() {
     await page.locator('[name="rights_confirmed"]').check();
     await check('character-ready', '#character-form');
     await page.locator('#character-form .btn-primary').click();
-    await page.locator('#message-form').waitFor();
+    await page.locator('#app[data-route="chat"][aria-busy="false"] #message-form').waitFor();
     for (const theme of ['day', 'night']) {
       if (theme === 'night') { await nav('我的'); await action('toggle-theme'); }
       for (const [label, route] of [['此刻','home'],['陪伴','chat'],['回忆','assets'],['我的','profile']]) {
-        await nav(label); await check(`${theme}-${route}`, `.apricot-${route === 'chat' ? 'chat' : 'screen'}`, label);
+        await nav(label);
+        await page.waitForFunction(value => document.querySelector('#app')?.dataset.route === value, route);
+        await check(`${theme}-${route}`, `.apricot-${route === 'chat' ? 'chat' : 'screen'}`, label);
         assert.equal(await page.locator('nav.apricot-nav [aria-current="page"]').count(), 1);
       }
       for (const [name, route, title] of [['open-character-profile','character-profile','角色档案'],['open-persona-versions','persona-versions','人格版本'],['open-proactive','proactive','主动消息与静默时间'],['open-subscription','subscription','试用与可用能力'],['open-data','data','数据与隐私'],['open-safety','safety','帮助与反馈'],['open-plans','plans','陪伴计划']]) {
